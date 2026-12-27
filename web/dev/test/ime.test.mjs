@@ -117,6 +117,65 @@ test('a Process/229 keyup ends the gesture immediately', () => {
   assert.equal(g.pending(), false);
 });
 
+for (const code of ['Enter', 'NumpadEnter']) test(`an explicit ${code} Process/229 keyup keeps the carry until the final Enter or next frame`, () => {
+  const redispatch = guard();
+  redispatch.g.start();
+  redispatch.g.ownsKeyDown(ev({ key: 'Process', code, keyCode: 229, isComposing: true }));
+  redispatch.g.end();
+  redispatch.g.onKeyUp(ev({ key: 'Process', code, keyCode: 229 }));
+  assert.equal(redispatch.g.pending(), true, 'the final Enter may follow the Process keyup in the same frame');
+  const finalEnter = ev({ key: 'Enter', code, keyCode: 13 });
+  assert.equal(redispatch.g.ownsKeyDown(finalEnter), true, 'the final Enter must not submit');
+  assert.equal(finalEnter.prevented, true);
+  assert.equal(redispatch.g.pending(), false);
+
+  const noRedispatch = guard();
+  noRedispatch.g.start();
+  noRedispatch.g.ownsKeyDown(ev({ key: 'Process', code, keyCode: 229, isComposing: true }));
+  noRedispatch.g.end();
+  noRedispatch.g.onKeyUp(ev({ key: 'Process', code, keyCode: 229 }));
+  assert.equal(noRedispatch.g.pending(), true);
+  noRedispatch.runFrame();
+  assert.equal(noRedispatch.g.pending(), false, 'without a redispatch the next deliberate Enter is not eaten');
+  assert.equal(noRedispatch.g.ownsKeyDown(ev({ key: 'Enter', code, keyCode: 13 })), false);
+});
+
+test('explicit Process/229 keyup deferral preserves Shift, shortcuts, and non-Enter keys', () => {
+  const shift = guard();
+  shift.g.start();
+  const shiftConfirm = ev({ key: 'Process', code: 'Enter', keyCode: 229, isComposing: true, shiftKey: true });
+  assert.equal(shift.g.ownsKeyDown(shiftConfirm), true);
+  assert.equal(shift.g.pending(), false, 'Shift+Enter never arms a carry');
+  shift.g.end();
+  shift.g.onKeyUp(ev({ key: 'Process', code: 'Enter', keyCode: 229, shiftKey: true }));
+  const newline = ev({ key: 'Enter', code: 'Enter', keyCode: 13, shiftKey: true });
+  assert.equal(shift.g.ownsKeyDown(newline), false);
+  assert.equal(newline.prevented, false);
+
+  const chord = guard();
+  chord.g.start();
+  chord.g.ownsKeyDown(ev({ key: 'Process', code: 'Enter', keyCode: 229, isComposing: true, ctrlKey: true }));
+  chord.g.end();
+  chord.g.onKeyUp(ev({ key: 'Process', code: 'Enter', keyCode: 229, ctrlKey: true }));
+  assert.equal(chord.g.pending(), true);
+  const shortcut = ev({ key: 'Enter', code: 'Enter', keyCode: 13, ctrlKey: true });
+  assert.equal(chord.g.ownsKeyDown(shortcut), false, 'the user chord passes through');
+  assert.equal(shortcut.prevented, false);
+  assert.equal(chord.g.pending(), false);
+
+  for (const code of ['Comma', 'Digit1', 'Space']) {
+    const nonEnter = guard();
+    nonEnter.g.start();
+    nonEnter.g.ownsKeyDown(ev({ key: 'Process', code: 'Enter', keyCode: 229, isComposing: true }));
+    nonEnter.g.end();
+    nonEnter.g.onKeyUp(ev({ key: 'Process', code, keyCode: 229 }));
+    assert.equal(nonEnter.g.pending(), false, `${code} keeps the original immediate release`);
+    const enter = ev({ key: 'Enter', code: 'Enter', keyCode: 13 });
+    assert.equal(nonEnter.g.ownsKeyDown(enter), false, `${code} must not make the next Enter get swallowed`);
+    assert.equal(enter.prevented, false);
+  }
+});
+
 test('plain typing and shortcuts are not IME-owned', () => {
   const { g } = guard();
   assert.equal(g.ownsKeyDown(ev({ key: 'a', keyCode: 65 })), false);

@@ -2,6 +2,7 @@ package browser
 
 import (
 	"log"
+	"slices"
 	"strings"
 	"time"
 )
@@ -20,21 +21,81 @@ func (h *Hub) AgentTerminalClosed(ws, run string) {
 	h.closeSession(ws, ws+"/run/"+run, "agent:"+run)
 }
 
+// sessionOwner derives the tab owner string corresponding to a session key.
+// It returns "" for unknown/empty keys so closeSession never falls back to
+// matching user-owned tabs.
+func sessionOwner(ws, session string) string {
+	if run, ok := strings.CutPrefix(session, ws+"/run/"); ok && run != "" {
+		return "agent:" + run
+	}
+	if terminal, ok := strings.CutPrefix(session, ws+"/terminal/"); ok && terminal != "" {
+		return "terminal:" + terminal
+	}
+	if s, ok := strings.CutPrefix(session, ws+"/session/"); ok && s != "" {
+		return "session:" + s
+	}
+	return ""
+}
+
 // TerminalClosed also covers Agents started manually in a normal terminal.
+// When ws is empty (an adopted external terminal with no fixed workspace), it
+// closes matching groups, tabs, and Current entries across every workspace.
 func (h *Hub) TerminalClosed(ws, terminal string) {
-	if ws == "" || terminal == "" {
+	if terminal == "" {
 		return
 	}
+	type target struct{ ws, key string }
+	var targets []target
+	seen := map[target]bool{}
+	add := func(w, key string) {
+		if w == "" || key == "" {
+			return
+		}
+		t := target{ws: w, key: key}
+		if !seen[t] {
+			seen[t] = true
+			targets = append(targets, t)
+		}
+	}
 	h.mu.Lock()
-	keys := []string{ws + "/terminal/" + terminal}
-	for _, g := range h.state.Groups {
-		if g.WS == ws && g.Terminal == terminal && g.Session != "" && g.Session != keys[0] {
-			keys = append(keys, g.Session)
+	if ws != "" {
+		add(ws, ws+"/terminal/"+terminal)
+		for _, g := range h.state.Groups {
+			if g.WS == ws && g.Terminal == terminal && g.Session != "" {
+				add(ws, g.Session)
+			}
+		}
+	} else {
+		owner := "terminal:" + terminal
+		suffix := "/terminal/" + terminal
+		for _, g := range h.state.Groups {
+			if g.WS == "" || g.Session == "" {
+				continue
+			}
+			if g.Terminal == terminal || g.Session == g.WS+suffix {
+				add(g.WS, g.Session)
+			}
+		}
+		for _, t := range h.state.Tabs {
+			if t.WS != "" && t.Owner == owner {
+				add(t.WS, t.WS+suffix)
+			}
+		}
+		var curKeys []string
+		for key := range h.state.Current {
+			if w, ok := strings.CutSuffix(key, suffix); ok && w != "" && !strings.Contains(w, "/") {
+				curKeys = append(curKeys, key)
+			}
+		}
+		slices.Sort(curKeys)
+		for _, key := range curKeys {
+			w, _ := strings.CutSuffix(key, suffix)
+			add(w, key)
 		}
 	}
 	h.mu.Unlock()
-	for _, key := range keys {
-		h.closeSession(ws, key, "terminal:"+terminal)
+	for _, t := range targets {
+		h.closeSession(t.ws, t.key, sessionOwner(t.ws, t.key))
 	}
 }
 
@@ -97,7 +158,8 @@ func (h *Hub) closeSession(ws, session, owner string) {
 	changed := false
 	for i := range h.state.Tabs {
 		t := &h.state.Tabs[i]
-		if t.WS != ws || (t.Owner != owner && !groupIDs[t.Group]) {
+		ownerMatch := owner != "" && t.Owner == owner
+		if t.WS != ws || (!ownerMatch && !groupIDs[t.Group]) {
 			continue
 		}
 		if t.Takeover {
@@ -132,18 +194,40 @@ func (h *Hub) closeSession(ws, session, owner string) {
 		}
 		changed = true
 	}
-	// The run's "current tab" no longer names anything of its own.
+	var revokedTabs []Tab
+	run, hasRun := strings.CutPrefix(session, ws+"/run/")
+	if hasRun && run != "" {
+		for i := range h.state.Tabs {
+			t := &h.state.Tabs[i]
+			if t.WS != ws {
+				continue
+			}
+			if len(h.revokeGrantsLocked(t, run)) > 0 {
+				revokedTabs = append(revokedTabs, *t)
+				changed = true
+			}
+		}
+	}
+	// The run's "current tab" no longer names anything of its own or granted to it.
+	if _, ok := h.state.Current[session]; ok {
+		delete(h.state.Current, session)
+		changed = true
+	}
 	var err error
 	if changed {
-		delete(h.state.Current, session)
 		h.state.Revision++
 		err = h.saveLocked()
+		if err == nil {
+			for i := range revokedTabs {
+				h.queueCatalogAuditLocked(Caller{WS: ws, Run: run}, &revokedTabs[i], "revoke")
+			}
+		}
 	}
 	h.mu.Unlock()
 	if err != nil {
 		log.Printf("浏览器标签清理失败（%s）：%v", session, err)
 	}
-	if !changed {
+	if !changed || err != nil {
 		return
 	}
 	h.publishTabs(ws)

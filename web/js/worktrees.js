@@ -3,7 +3,7 @@
 // filters, safe batch deletion, a confirmation that lists exactly what a
 // forced delete loses, and stale-record pruning.
 import { h, icon, basename, asset, ensureStylesheet, bus, timeTag, store, morph, memoChildren } from './util.js';
-import { apiFor, api } from './api.js';
+import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app, hostFocused, whileRemovingRoots, refreshProjectViews } from './state.js';
 import { register } from './commands.js';
@@ -17,7 +17,6 @@ import { errorLine } from './error-model.js';
 import { rootKey, contextRoots, contextLabel } from './contexts.js';
 import { storageSlot, LAYOUT_WS } from './host-storage.js';
 import { upgradeUi } from './layout-model.js';
-import { hasCap, CAP } from './caps.js';
 
 const removalPlanCache = new WeakMap();
 function removalPlanOf(e) {
@@ -72,24 +71,26 @@ function projectName(id) {
   return (app.projects || []).find((p) => p.id === id)?.name || id;
 }
 
-let mrSource = null;
-// main owns the optional integration boundary and injects the same read-only
-// badge source the overview uses. Without it, cleanup simply has no MR facet.
-export function initWorktreeProtection({ mr } = {}) { mrSource = mr || null; }
+let mrSource, draftSource;
+export function initWorktreeProtection({ mr, drafts }) {
+  mrSource = mr;
+  draftSource = drafts;
+}
 
 // Browser-owned context is read on demand from the current page and the saved
 // layouts of this host. MR badges are the sidebar's already-read cache: opening
 // cleanup never triggers a remote request or a directory scan.
-function localProtection() {
-  const layouts = (app.workspaces || []).map((ws) => {
+function localProtection(hostID = activeHostID()) {
+  const focused = hostFocused(hostID);
+  const drafts = draftSource ? draftSource(hostID) : [];
+  const layouts = focused ? (app.workspaces || []).map((ws) => {
     if (ws.id === app.wsId) return { ws, ui: app.ui };
-    const raw = store.peek(storageSlot(LAYOUT_WS, activeHostID(), ws.id), null);
+    const raw = store.peek(storageSlot(LAYOUT_WS, hostID, ws.id), null);
     if (!raw) return null;
     const upgraded = upgradeUi(raw);
     return upgraded && !upgraded.newer ? { ws, ui: upgraded.value } : null;
-  }).filter(Boolean);
+  }).filter(Boolean) : [];
   const terminalByPath = new Map();
-  const editorByPath = new Map();
   for (const { ws, ui } of layouts) {
     for (const [key, c] of Object.entries(ui.contexts || {})) {
       if (!Array.isArray(c?.tabs) || !c.tabs.length) continue;
@@ -98,7 +99,7 @@ function localProtection() {
       const tabs = c.tabs;
       const current = ui.ctx === key && c.active;
       const item = {
-        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个终端标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
+        label: `${contextLabel(ws, key).name || key} · ${tabs.length} 个标签${c.active ? `（${c.active}）` : ''}${current ? ' · 当前上下文' : ''}`,
         stamp: JSON.stringify([ws.id, key, c.active, tabs.map((t) => [t.id, t.tree, t.focus])]),
       };
       for (const p of new Set(roots)) {
@@ -107,38 +108,21 @@ function localProtection() {
         bucket.push(item);
       }
     }
-    const editors = ui.editorTabs;
-    for (const tab of editors?.tabs || []) {
-      if (!(tab.roots?.length)) continue;
-      const item = {
-        label: `${tab.title || tab.id} · 编辑器标签${tab.id === editors.active ? ' · 当前' : ''}`,
-        stamp: JSON.stringify([ws.id, tab.id, tab.title, tab.context, tab.roots, editors.active]),
-      };
-      for (const p of new Set(tab.roots)) {
-        let bucket = editorByPath.get(p);
-        if (!bucket) { bucket = []; editorByPath.set(p, bucket); }
-        bucket.push(item);
-      }
-    }
   }
   const byLabel = (a, b) => a.label.localeCompare(b.label) || a.stamp.localeCompare(b.stamp);
   const terminalReasonByPath = new Map();
   for (const [p, items] of terminalByPath) {
     items.sort(byLabel);
-    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个终端上下文`, items });
-  }
-  const editorReasonByPath = new Map();
-  for (const [p, items] of editorByPath) {
-    items.sort(byLabel);
-    editorReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个编辑器上下文`, items });
+    terminalReasonByPath.set(p, { kind: 'context', label: `最近打开的 ${items.length} 个工作区上下文`, items });
   }
   return (path) => {
-    const info = mrSource?.available?.() ? mrSource.info(path) : null;
+    const info = focused && mrSource?.available?.() ? mrSource.info(path) : null;
     const mrReason = info?.mr ? M.mrKeepReason(info.mr) : null;
     const termReason = terminalReasonByPath.get(path);
-    const edReason = editorReasonByPath.get(path);
-    if (!mrReason && !termReason && !edReason) return { reasons: [], stamp: '[]' };
-    const reasons = [mrReason, termReason, edReason].filter(Boolean);
+    const reasons = [mrReason, termReason].filter(Boolean);
+    const items = drafts.filter(d => d.path.startsWith(path + '/'))
+      .map(d => ({ label: d.path.slice(path.length + 1), stamp: d.version }));
+    if (items.length) reasons.push({ kind: 'editor', label: `${items.length} 个未保存的文件`, items });
     return { reasons, stamp: JSON.stringify(reasons) };
   };
 }
@@ -581,21 +565,21 @@ export async function openWorktrees({ projectId, filter } = {}) {
 
   async function addScanRoot() {
     const paths = await pickFolder({ title: '添加外部工作树扫描根', multi: true });
-    if (!paths?.length) return;
+    if (!paths?.length || state.closed || !hostFocused(state.hostID)) return;
     for (const path of paths) {
       try {
         await dialogApi.addWorktreeScanRoot(state.project, path);
         toast(`已添加扫描根 ${path}`);
       } catch (e) { toastError('添加扫描根失败：', e); }
     }
-    await Promise.all([load(), refreshProjectViews().catch(() => { /* the next frame re-reads */ })]);
+    await Promise.all([load(), hostFocused(state.hostID) ? refreshProjectViews().catch(() => { /* the next frame re-reads */ }) : null]);
   }
 
   async function removeScanRoot(root) {
     try {
       await dialogApi.removeWorktreeScanRoot(state.project, root);
       toast(`已移除扫描根 ${root}（已显示/接管的工作树保留）`);
-      await Promise.all([load(), refreshProjectViews().catch(() => {})]);
+      await Promise.all([load(), hostFocused(state.hostID) ? refreshProjectViews().catch(() => {}) : null]);
     } catch (e) { toastError('移除扫描根失败：', e); }
   }
 
@@ -607,7 +591,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       // Showing/adopting adds a view-only sidebar root; hiding removes it.
       // Re-read the workspace views directly rather than waiting on the
       // debounced worktree watch frame.
-      await Promise.all([load(), refreshProjectViews().catch(() => {})]);
+      await Promise.all([load(), hostFocused(state.hostID) ? refreshProjectViews().catch(() => {}) : null]);
     } catch (e) { toastError('更新外部工作树失败：', e); }
   }
 
@@ -628,7 +612,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
         h('div.wt-reasons', M.rescueText(r))),
       h('td.wt-actions',
         h('button.btn.sm', { type: 'button', disabled: all, title: note || null, onclick: () => checkoutRescued(r) }, '新建 worktree…'),
-        hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => reviewRescued(r) }, '审阅提交') : null,
+        h('button.btn.sm', { type: 'button', onclick: () => reviewRescued(r) }, '审阅提交'),
         h('button.btn.sm.danger', { type: 'button', disabled: all, title: note || null, onclick: () => deleteRescued(r) }, '删除…')));
     const th = (t) => h('th', { scope: 'col' }, t);
     listEl.replaceChildren(h('div.wt-scroll', h('table.wt-table',
@@ -654,14 +638,17 @@ export async function openWorktrees({ projectId, filter } = {}) {
   }
 
   async function reviewRescued(r) {
+    if (state.closed || !hostFocused(state.hostID)) return;
+    const originWsId = app.wsId;
     if (!app.ws?.roots?.some((x) => x.path === r.repo)) { toast('当前工作区没有这个仓库，切到含有它的工作区再审阅', 'warn'); return; }
     try {
-      const found = await api.gitObjects({ ws: app.wsId, dir: r.repo, tokens: [r.commit] });
+      const found = await dialogApi.gitObjects({ ws: originWsId, dir: r.repo, tokens: [r.commit] });
+      if (state.closed || !hostFocused(state.hostID) || app.wsId !== originWsId) return;
       const commit = (found?.commits || [])[0];
       if (!commit) { toast('仓库里找不到这个提交', 'warn'); return; }
       state.ctl?.close(null);
-      bus.emit('commit-review', { ctx: rootKey(r.repo), dir: r.repo, commit });
-    } catch (e) { toastError('打开审阅失败：', e); }
+      bus.emit('commit-review', { hostID: state.hostID, ws: originWsId, ctx: rootKey(r.repo), dir: r.repo, commit });
+    } catch (e) { if (!state.closed && hostFocused(state.hostID)) toastError('打开审阅失败：', e); }
   }
 
   async function deleteRescued(r) {
@@ -726,10 +713,11 @@ export async function openWorktrees({ projectId, filter } = {}) {
   // refresh) is always dropped; in-flight requests are left to finish rather
   // than aborted, except when the dialog closes.
   async function load({ silent = false } = {}) {
+    if (state.closed || !hostFocused(state.hostID)) return;
     // A background round waits for the manual round (list and precheck) to
     // finish. Starting it now would bump seq and discard the user's answer.
-    if (silent && (state.manualInFlight || state.closed || activeHostID() !== state.hostID)) {
-      if (!state.closed && activeHostID() === state.hostID) scheduleBackground();
+    if (silent && state.manualInFlight) {
+      scheduleBackground();
       return;
     }
     const ctl = new AbortController();
@@ -748,8 +736,8 @@ export async function openWorktrees({ projectId, filter } = {}) {
     }
     try {
       const res = await dialogApi.worktrees(state.project, { signal: ctl.signal });
-      if (seq !== state.seq || state.closed) return;
-      const protect = localProtection();
+      if (seq !== state.seq || state.closed || !hostFocused(state.hostID)) return;
+      const protect = localProtection(state.hostID);
       state.list = (Array.isArray(res?.worktrees) ? res.worktrees : []).map((e) => enrichEntry(e, protect));
       state.warnings = Array.isArray(res?.warnings) ? res.warnings : [];
       state.repos = Array.isArray(res?.repos) ? res.repos : [];
@@ -779,7 +767,8 @@ export async function openWorktrees({ projectId, filter } = {}) {
       if (manual && state.closed) state.manualInFlight = false;
       if (manual && seq === state.manualSeq && seq !== state.seq) state.manualInFlight = false;
     }
-    if (seq === state.seq && !state.closed) loadPrecheck(seq, manual, startedAt, roundProject, roundHost);
+    if (seq === state.seq && !state.closed && hostFocused(state.hostID)) loadPrecheck(seq, manual, startedAt, roundProject, roundHost);
+    else if (manual && seq === state.manualSeq) state.manualInFlight = false;
   }
 
   // featscan4 #5: read-only merge prediction + same-file warnings. It runs
@@ -789,14 +778,18 @@ export async function openWorktrees({ projectId, filter } = {}) {
   // every late response, a late error included. The precheck owns its own
   // abort controller so closing the dialog cancels an in-flight one too.
   async function loadPrecheck(seq, manual, startedAt, roundProject, roundHost) {
+    if (state.closed || !hostFocused(state.hostID)) {
+      if (manual && seq === state.manualSeq) state.manualInFlight = false;
+      return;
+    }
     const ctl = new AbortController();
     state.controllers.add(ctl);
     try {
       const precheck = await dialogApi.worktreePrecheck(state.project, state.precheckBase, { signal: ctl.signal });
-      if (seq !== state.seq || state.closed) return;
+      if (seq !== state.seq || state.closed || !hostFocused(state.hostID)) return;
       setPrecheck(precheck, '');
     } catch (e) {
-      if (state.closed || ctl.signal.aborted || seq !== state.seq) return;
+      if (state.closed || !hostFocused(state.hostID) || ctl.signal.aborted || seq !== state.seq) return;
       setPrecheck(null, errorLine(e));
     } finally {
       state.controllers.delete(ctl);
@@ -804,7 +797,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
       // a background round cannot start before this point.
       if (manual && seq === state.manualSeq) state.manualInFlight = false;
     }
-    if (seq === state.seq && !state.closed) commitPaint({ manual, startedAt, project: roundProject, host: roundHost });
+    if (seq === state.seq && !state.closed && hostFocused(state.hostID)) commitPaint({ manual, startedAt, project: roundProject, host: roundHost });
   }
 
   function reloadAfter(message) {
@@ -823,8 +816,9 @@ export async function openWorktrees({ projectId, filter } = {}) {
   // batch. Protected rows start unchecked; every checked row is deleted with
   // its own expectedHead + fingerprint, so a moved branch is kept and named.
   async function openReview(entries, { changed = false, staleOnly = false } = {}) {
+    if (state.closed || !hostFocused(state.hostID)) return false;
     if (entries.some((e) => e._protectionStamp === undefined)) {
-      const protect = localProtection();
+      const protect = localProtection(state.hostID);
       entries = entries.map((e) => e._protectionStamp === undefined ? enrichEntry(e, protect) : e);
     }
     if (entries.length === 1 && removalPlanOf(entries[0]).blocked) { toast(removalPlanOf(entries[0]).blocked, 'warn'); return false; }
@@ -871,11 +865,14 @@ export async function openWorktrees({ projectId, filter } = {}) {
           if (!chosen.length) { err.textContent = '没有勾选要删除的工作树'; return false; }
           const outcome = await runReviewed(chosen, { staleOnly });
           if (outcome.fresh) {
-            const away = ctl.background;
+            const away = ctl.background || state.closed || !hostFocused(state.hostID);
             ctl.close(null);
             const fresh = outcome.fresh;
-            if (away) toast(`没有删除 ${basename(fresh.path)}：HEAD 或工作状态有变化，需要重新复核`, 'warn', { action: { label: '重新确认', run: () => openReview([fresh], { changed: true, staleOnly }) } });
-            else setTimeout(() => openReview([fresh], { changed: true, staleOnly }), 0);
+            if (away) {
+              toast(`没有删除 ${basename(fresh.path)}：HEAD 或工作状态有变化，需要重新复核`, 'warn', !state.closed && hostFocused(state.hostID) ? { action: { label: '重新确认', run: () => { if (!state.closed && hostFocused(state.hostID)) openReview([fresh], { changed: true, staleOnly }); } } } : undefined);
+            } else {
+              setTimeout(() => { if (!state.closed && hostFocused(state.hostID)) openReview([fresh], { changed: true, staleOnly }); }, 0);
+            }
           }
           return true;
         },
@@ -890,11 +887,16 @@ export async function openWorktrees({ projectId, filter } = {}) {
     const failed = [], removed = [];
     let fresh = null;
     const paths = entries.map((e) => e.path);
-    const currentLocal = localProtection();
     await whileRemovingRoots(paths, async () => {
       for (const entry of entries) {
-        if (localChanged(entry, currentLocal)) {
-          failed.push({ path: entry.path, error: '浏览器里的 MR 或最近上下文已变化，未删除，请重新复核' });
+        if (!hostFocused(state.hostID)) {
+          failed.push({ path: entry.path, error: '已切换到其他主机，无法核验保留状态，未继续删除' });
+          continue;
+        }
+        // Each preceding deletion awaited the server. A later row can
+        // have acquired a new draft while this dialog was in the background.
+        if (localChanged(entry, localProtection(state.hostID))) {
+          failed.push({ path: entry.path, error: '文件草稿、MR 或最近上下文已变化，未删除，请重新复核' });
           continue;
         }
         const pid = M.projectFor(entry, state.project);
@@ -909,17 +911,19 @@ export async function openWorktrees({ projectId, filter } = {}) {
           });
           removed.push(res);
         } catch (e) {
-          if (e?.status === 409 && e.body?.entry && !fresh) fresh = enrichEntry(e.body.entry);
+          if (e?.status === 409 && e.body?.entry && !fresh) {
+            fresh = hostFocused(state.hostID) ? enrichEntry(e.body.entry, localProtection(state.hostID)) : e.body.entry;
+          }
           const detail = archiveDetail(e);
           failed.push({ path: entry.path, error: errorLine(e), ...(detail ? { archive: detail } : {}) });
         }
       }
-    });
+    }, state.hostID);
     toast(`已删除 ${removed.length} 个${failed.length ? `，${failed.length} 个保留/失败` : ''}`, failed.length ? 'warn' : '');
     const archived = failed.filter((f) => f.archive);
-    if (archived.length) showArchiveFailures(archived);
+    if (archived.length && !state.closed && hostFocused(state.hostID)) showArchiveFailures(archived);
     else if (failed.length) toast(failed.map((f) => `${basename(f.path)}：${f.error}`).join('\n'), 'warn');
-    await load();
+    if (!state.closed && hostFocused(state.hostID)) await load();
     return { removed, failed, fresh };
   }
 
@@ -947,7 +951,11 @@ export async function openWorktrees({ projectId, filter } = {}) {
   async function removeOne(entry, force) {
     const pid = M.projectFor(entry, state.project);
     if (!pid) { toast('无法确定这个工作树属于哪个项目', 'err'); return; }
-    if (localChanged(entry)) { toast('MR 或最近上下文已变化，未删除，请重新复核', 'warn'); await load(); return; }
+    if (!hostFocused(state.hostID) || localChanged(entry, localProtection(state.hostID))) {
+      toast('文件草稿、MR 或最近上下文已变化，未删除，请重新复核', 'warn');
+      if (!state.closed && hostFocused(state.hostID)) await load();
+      return;
+    }
     if (!force) {
       if (!await confirmDelete(entry)) return;
       // A safe entry can still become unsafe between list and delete; the
@@ -957,12 +965,12 @@ export async function openWorktrees({ projectId, filter } = {}) {
         await whileRemovingRoots([entry.path], () => dialogApi.removeWorktree(pid, {
           path: entry.path, fingerprint: entry.fingerprint, deleteBranch: deleteBranch.checked,
           confirmIgnored: M.hasIgnored(entry),
-        }));
+        }), state.hostID);
         reloadAfter(`已删除 ${basename(entry.path)}`);
       } catch (e) {
         const detail = archiveDetail(e);
-        if (detail) showArchiveFailures([{ path: entry.path, archive: detail }]);
-        else if (e?.status === 409 && e.body?.entry) forceDialog(e.body.entry, { changed: !!e.body.changed });
+        if (detail && !state.closed && hostFocused(state.hostID)) showArchiveFailures([{ path: entry.path, archive: detail }]);
+        else if (e?.status === 409 && e.body?.entry && !state.closed && hostFocused(state.hostID)) forceDialog(e.body.entry, { changed: !!e.body.changed });
         else toastError('删除失败：', e);
       }
       return;
@@ -972,25 +980,29 @@ export async function openWorktrees({ projectId, filter } = {}) {
 
   // Only the entries the user just confirmed are sent; the server removes
   // nothing outside that list (WS-1).
-  async function runSafe(entries, includeIgnored, staleOnly) {
-    const currentLocal = localProtection();
+  async function runSafe(entries, includeIgnored, staleOnly, projectID = state.project) {
+    if (!hostFocused(state.hostID)) {
+      toast('已切换到其他主机，批量删除已取消', 'warn');
+      return;
+    }
+    const currentLocal = localProtection(state.hostID);
     if (entries.some((e) => localChanged(e, currentLocal))) {
-      toast('有工作树的 MR 或最近上下文已变化，整批未删除，请重新复核', 'warn');
+      toast('有工作树的文件草稿、MR 或最近上下文已变化，整批未删除，请重新复核', 'warn');
       await load();
       return;
     }
     try {
-      const res = await whileRemovingRoots(entries.map((e) => e.path), () => dialogApi.removeSafeWorktrees(state.project, M.batchRequest(entries, { deleteBranch: deleteBranch.checked, includeIgnored, staleOnly })));
+      const res = await whileRemovingRoots(entries.map((e) => e.path), () => dialogApi.removeSafeWorktrees(projectID, M.batchRequest(entries, { deleteBranch: deleteBranch.checked, includeIgnored, staleOnly })), state.hostID);
       const removed = res.removed?.length || 0;
       const failed = res.failed?.length || 0;
       toast(`已删除 ${removed} 个${failed ? `，${failed} 个失败` : ''}`);
       const archivedFailures = (res.failed || []).filter((f) => f.archive?.kind === 'archive');
-      if (archivedFailures.length) showArchiveFailures(archivedFailures);
+      if (archivedFailures.length && !state.closed && hostFocused(state.hostID)) showArchiveFailures(archivedFailures);
       else if (failed) toast(res.failed.map((f) => `${basename(f.path)}：${f.error}`).join('\n'), 'warn');
     } catch (e) {
       toastError('批量删除失败：', e);
     }
-    load();
+    if (!state.closed && hostFocused(state.hostID)) load();
   }
 
   // The safe batch runs in two steps: worktrees without ignored files keep the
@@ -999,6 +1011,7 @@ export async function openWorktrees({ projectId, filter } = {}) {
   // The 「陈旧可删」 preset runs the same two steps with staleOnly: the server
   // picks only stale entries and re-checks each one before removing it.
   async function safeRemove() {
+    const originProject = state.project;
     const batch = M.batchPlan(state.list || [], state.filter);
     if (batch.kind === 'none') return;
     const staleOnly = batch.kind === 'stale';
@@ -1014,10 +1027,10 @@ export async function openWorktrees({ projectId, filter } = {}) {
       const ok = await confirmDialog(staleOnly ? '批量删除陈旧的工作树？' : '批量删除可安全删除的工作树？',
         `将删除 ${plain.length} 个工作树：没有运行中的 Agent/终端、没有其他进程占用、没有改动、已合入 base、未锁定${staleOnly ? '，且最后提交和目录修改都在 14 天前' : ''}。${deleteBranch.checked ? '已合入的分支会一并删除' : '分支会保留'}。${archived ? `其中 ${archived} 个删除前会先运行归档命令。` : ''}${withIgnored.length ? `另有 ${withIgnored.length} 个含有被忽略文件的工作树，会在下一步单独确认。` : ''}`,
         { ok: `删除 ${plain.length} 个`, danger: true });
-      if (!ok) return;
-      await runSafe(plain, false, staleOnly);
+      if (!ok || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
+      await runSafe(plain, false, staleOnly, originProject);
     }
-    if (!withIgnored.length) return;
+    if (!withIgnored.length || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
     const rows = h('ul.wt-files', withIgnored.map((e) => h('li',
       h('code', e.path), h('div.wt-reasons.wt-ignored', M.ignoredText(e)))));
     const second = await modal({
@@ -1027,15 +1040,16 @@ export async function openWorktrees({ projectId, filter } = {}) {
         rows),
       buttons: [{ label: '保留它们', value: false }, { label: `仍然删除 ${withIgnored.length} 个`, value: true, danger: true }],
     });
-    if (second !== true) return;
-    await runSafe(withIgnored, true, staleOnly);
+    if (second !== true || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
+    await runSafe(withIgnored, true, staleOnly, originProject);
   }
 
   // BG80-01: list the records first, clear only the confirmed ones. A record
   // whose HEAD commit nothing else holds stays unless its 「先保存提交」 is
   // ticked (the server then creates refs/argo/rescue/… before clearing).
   async function prune() {
-    if (state.project === 'all') return;
+    const originProject = state.project;
+    if (originProject === 'all') return;
     const plan = M.prunePlan(state.list);
     if (!plan.length) return;
     const rescue = new Set();
@@ -1057,11 +1071,11 @@ export async function openWorktrees({ projectId, filter } = {}) {
       buttons: [{ label: '取消', value: false }, { label: `清理 ${count()} 个`, value: true, danger: true }],
       init: (ctl) => { okEl = ctl.box.querySelector('footer .danger'); update(); },
     });
-    if (ok !== true) return;
+    if (ok !== true || state.closed || !hostFocused(state.hostID) || state.project !== originProject) return;
     const body = M.pruneRequest(plan, rescue);
     if (!body.paths.length) return;
     try {
-      const res = await whileRemovingRoots(body.paths, () => dialogApi.pruneWorktrees(state.project, body));
+      const res = await whileRemovingRoots(body.paths, () => dialogApi.pruneWorktrees(originProject, body), state.hostID);
       const failed = res.failed || [];
       const saved = (res.rescued || []).map((r) => `${basename(r.path)} → ${r.ref}`);
       reloadAfter(`已清理 ${res.removedCount || 0} 个失效记录${saved.length ? `，已保存提交：${saved.join('、')}` : ''}`);

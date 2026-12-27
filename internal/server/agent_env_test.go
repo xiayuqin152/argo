@@ -52,26 +52,48 @@ func TestAgentEnvStartsFromTheLoginShell(t *testing.T) {
 	}
 }
 
+func (s *Server) fixtureLaunch(cwd string, p model.Profile, cli string) resolvedAgent {
+	env, note := s.agentEnv(cwd)
+	return resolvedAgent{profile: p, cli: cli, env: env, note: note}
+}
+
 // The session info shows the note of the run's current launch only.
 func TestEnvNoteBelongsToItsLaunch(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	m := model.Manifest{ID: "run-env", LaunchID: "l2", CWD: "/x"}
-	if err := store.Create(m); err != nil {
-		t.Fatal(err)
+	req := agentRequest{CWD: t.TempDir()}
+	stop := errors.New("fixture stopped before terminal creation")
+	var m model.Manifest
+	s := Server{AgentEnv: func(launch model.Manifest) ([]string, error) {
+		m = launch
+		return nil, stop
+	}}
+	launch := func() {
+		t.Helper()
+		// A pending launch retry reuses the run with a fresh launch ID.
+		if _, err := s.startAgent(t.Context(), "run-env", m.ID != "", req, s.fixtureLaunch(req.CWD, model.Profile{Engine: "other"}, "/bin/false")); !errors.Is(err, stop) {
+			t.Fatal(err)
+		}
+	}
+	launch()
+	if err := store.Read(m.ID, launchEnvFile, &launchEnvNote{}); !os.IsNotExist(err) {
+		t.Fatalf("expected no empty launch note, got %v", err)
 	}
 	if envNote(m) != "" {
 		t.Fatal("note without a record")
 	}
-	store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: "l1", Note: "older launch"})
+	s.LoginEnv = func() ([]string, error) { return nil, errors.New("fixture login failure") }
+	launch()
+	if note := envNote(m); !strings.Contains(note, "fixture login failure") {
+		t.Fatalf("note %q", note)
+	}
+	s.LoginEnv = nil
+	launch()
 	if envNote(m) != "" {
 		t.Fatal("a previous launch's note shown")
-	}
-	store.WriteCache(m.ID, launchEnvFile, launchEnvNote{Launch: "l2", Note: "没有读到登录 shell 的环境"})
-	if envNote(m) != "没有读到登录 shell 的环境" {
-		t.Fatalf("note %q", envNote(m))
 	}
 }
 

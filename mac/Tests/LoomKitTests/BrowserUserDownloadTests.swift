@@ -27,6 +27,75 @@ final class BrowserUserDownloadTests: XCTestCase {
         XCTAssertEqual(BrowserDownloadSend.refusal(size: FileTransferRelay.maxFileBytes), nil)
         XCTAssertNotNil(BrowserDownloadSend.refusal(size: FileTransferRelay.maxFileBytes + 1))
     }
+
+    func testAbortedFinishDispositionAndUploadCancellationError() throws {
+        // Normal finishes proceed without an aborted disposition.
+        XCTAssertNil(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: false, failure: nil))
+        XCTAssertNil(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: false, failure: nil))
+
+        // Agent download cancelled by user before downloadDidFinish arrives.
+        let agentCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: true, failure: nil))
+        XCTAssertEqual(agentCancelled.state, "failed")
+        XCTAssertEqual(agentCancelled.error, BrowserAgentDownload.cancelled)
+
+        // Agent download revoked or over-limit before downloadDidFinish arrives (failure wins over cancelled).
+        let agentRevoked = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: false, failure: BrowserAgentDownload.revoked))
+        XCTAssertEqual(agentRevoked.state, "failed")
+        XCTAssertEqual(agentRevoked.error, BrowserAgentDownload.revoked)
+
+        let agentRevokedAndCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: true, failure: BrowserAgentDownload.revoked))
+        XCTAssertEqual(agentRevokedAndCancelled.state, "failed")
+        XCTAssertEqual(agentRevokedAndCancelled.error, BrowserAgentDownload.revoked)
+
+        let agentOverLimit = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: true, cancelled: false, failure: "超过 200 MiB"))
+        XCTAssertEqual(agentOverLimit.state, "failed")
+        XCTAssertEqual(agentOverLimit.error, "超过 200 MiB")
+
+        // User download cancelled by user before downloadDidFinish arrives.
+        let userCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: true, failure: nil))
+        XCTAssertEqual(userCancelled.state, "canceled")
+        XCTAssertNil(userCancelled.error)
+
+        // User download failed (e.g. quarantine mark failure) before downloadDidFinish arrives.
+        let userFailed = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: false, failure: "无法把文件标记为下载文件"))
+        XCTAssertEqual(userFailed.state, "failed")
+        XCTAssertEqual(userFailed.error, "无法把文件标记为下载文件")
+
+        let userFailedAndCancelled = try XCTUnwrap(BrowserAgentDownload.abortedFinishDisposition(isAgent: false, cancelled: true, failure: "无法把文件标记为下载文件"))
+        XCTAssertEqual(userFailedAndCancelled.state, "failed")
+        XCTAssertEqual(userFailedAndCancelled.error, "无法把文件标记为下载文件")
+
+        // In-flight Agent upload cancellation distinguishes user cancel from grant revoke.
+        XCTAssertEqual(BrowserAgentDownload.uploadCancellationError(userCancelled: true), BrowserAgentDownload.cancelled)
+        XCTAssertEqual(BrowserAgentDownload.uploadCancellationError(userCancelled: false), BrowserAgentDownload.revoked)
+    }
+
+    func testClosedTabAgentDownloadEventForwardingAndWorkspaceResolution() {
+        // Live tabs forward every download state for both Agent and user downloads.
+        for agent in [false, true] {
+            for state in ["inProgress", "completed", "failed", "canceled"] {
+                XCTAssertTrue(BrowserAgentDownload.shouldForwardEvent(agent: agent, state: state, tabExists: true),
+                              "live tab must forward agent=\(agent) state=\(state)")
+            }
+        }
+
+        // Closed tabs forward ONLY terminal Agent failed/canceled notices (matching loomd handleEvent).
+        XCTAssertTrue(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "failed", tabExists: false))
+        XCTAssertTrue(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "canceled", tabExists: false))
+        XCTAssertFalse(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "inProgress", tabExists: false))
+        XCTAssertFalse(BrowserAgentDownload.shouldForwardEvent(agent: true, state: "completed", tabExists: false))
+        for state in ["inProgress", "completed", "failed", "canceled"] {
+            XCTAssertFalse(BrowserAgentDownload.shouldForwardEvent(agent: false, state: state, tabExists: false),
+                           "closed non-Agent tab must never forward state=\(state)")
+        }
+
+        // Upload workspace prefers live tab workspace and falls back to captured workspace when tab closed.
+        XCTAssertEqual(BrowserAgentDownload.uploadWorkspace(tabWorkspace: "ws1", capturedWorkspace: "ws1"), "ws1")
+        XCTAssertEqual(BrowserAgentDownload.uploadWorkspace(tabWorkspace: nil, capturedWorkspace: "ws1"), "ws1")
+        XCTAssertEqual(BrowserAgentDownload.uploadWorkspace(tabWorkspace: "", capturedWorkspace: "ws1"), "ws1")
+        XCTAssertNil(BrowserAgentDownload.uploadWorkspace(tabWorkspace: nil, capturedWorkspace: ""))
+        XCTAssertNil(BrowserAgentDownload.uploadWorkspace(tabWorkspace: "", capturedWorkspace: ""))
+    }
 }
 
 /// FT46-02: the web tabs the user closed, per workspace, newest first.

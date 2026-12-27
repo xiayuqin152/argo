@@ -6,6 +6,7 @@ import { activeHostID, pageHostID } from './host-client.js';
 import { forwardTarget, loopbackOpenPlan, LOOPBACK_UNREACHABLE } from './host-egress-model.js';
 import { hostView } from './hosts.js';
 import { contextMenu, toast } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { isHttpUrl, linkDestinations, terminalLinkHint, displayUrl, requestedLinkAction, isLoopbackUrl, remoteLoopbackLabels } from './link-routing.js';
 
 export { isHttpUrl, linkDestinations, terminalLinkHint };
@@ -61,15 +62,18 @@ function run(destination, raw, { ctx, key, hostID, claim, reuse, onArgo } = {}) 
   if (destination.kind === 'argo') {
     onArgo?.();
     // browser.js owns the pane wiring and will reject unsupported contexts.
-    bus.emit('open-url', { url: raw, force: 'argo', ctx, key, claim, reuse });
+    bus.emit('open-url', { url: raw, force: 'argo', ctx, key, hostID, claim, reuse });
     return;
   }
   openSystem(raw, hostID);
 }
 
 async function copy(raw) {
-  try { await navigator.clipboard.writeText(raw); toast('已复制链接'); return true; }
-  catch { toast('复制链接失败：浏览器不允许访问剪贴板', 'err'); return false; }
+  try {
+    await (typeof writeClipboard === 'function' ? writeClipboard(raw) : navigator.clipboard.writeText(raw));
+    toast('已复制链接');
+    return true;
+  } catch { toast('复制链接失败：浏览器不允许访问剪贴板', 'err'); return false; }
 }
 
 function restore(focusTerminal, reason) {
@@ -168,27 +172,30 @@ export function handleTerminalLink(raw, ev, opts = {}) {
 // it (an Agent with a page of its own gets the link there, not in one more
 // tab): the page then opens nothing and answers `reused`. Returns {opened,
 // reused}: what was done, and whether loomd was left to show it.
-export function openRequestedLink(raw, { native, swap, ctx, key, foreground, where, claim, reuse } = {}) {
+export function openRequestedLink(raw, { native, swap, ctx, key, hostID = activeHostID(), foreground, where, claim, reuse } = {}) {
   if (!isHttpUrl(raw)) throw new Error('只能打开 http(s) 链接');
+  const targetHost = hostID || activeHostID();
   const act = requestedLinkAction({ native, swap, foreground });
   if (act !== 'offer') {
     // A claim goes only with an immediate open: an offered link opens later, if
     // at all, and loomd withdraws its claim when it hears "offer".
-    const viaLoomd = act === 'argo' && !!reuse && !!claim && argoOpens(raw);
-    run({ kind: act }, raw, { ctx, key, claim, reuse: viaLoomd });
+    const viaLoomd = act === 'argo' && !!reuse && !!claim && argoOpens(raw, targetHost);
+    run({ kind: act }, raw, { ctx, key, hostID: targetHost, claim, reuse: viaLoomd });
     return { opened: act, reused: viaLoomd };
   }
   // Without a known context the Argo browser has no place to open it: the
   // system browser (or a new tab) does, never the context in view.
   const target = native && ctx ? linkDestinations({ native, swap }).primary : { kind: 'system' };
   const who = where ? `「${where}」里的程序要打开链接：` : '终端里的程序要打开链接：';
-  toast(who + displayUrl(raw), '', { action: { label: '打开', run: () => run(target, raw, { ctx, key }) } });
+  toast(who + displayUrl(raw), '', { action: { label: '打开', run: () => run(target, raw, { ctx, key, hostID: targetHost }) } });
   return { opened: act, reused: false };
 }
 
 // Whether the Argo browser opens raw at all (the page's loopback plan): only
 // then may loomd move the caller's page to it.
-function argoOpens(raw) {
-  const plan = loopbackOpenPlan({ url: raw, want: 'argo', view: hostView(activeHostID()), hostID: activeHostID(), pageHostID: pageHostID(), inShell: inNativeShell() });
+function argoOpens(raw, hostID = activeHostID()) {
+  const targetHost = hostID || activeHostID();
+  if (isLoopbackUrl(raw) && targetHost !== activeHostID()) return false;
+  const plan = loopbackOpenPlan({ url: raw, want: 'argo', view: hostView(targetHost), hostID: targetHost, pageHostID: pageHostID(), inShell: inNativeShell() });
   return plan === 'open' || plan === 'argo';
 }

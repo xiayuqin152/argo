@@ -286,3 +286,26 @@ test('UX-19: active edit survives background refreshes, failed saves, read error
     assert.match(f.body.textContent, /deferred third item/);
   } finally { await f.close(); }
 });
+
+test('a draft from the previous conversation stays readable and withdrawable but is never flushed', async () => {
+  const f = await fixture();
+  try {
+    const full = f.full();
+    full.item.parked = true;
+    f.setFull(full);
+    f.setView(v => { v.items[0].parked = true; v.hold = '消息仍归属原会话'; });
+    await f.refresh({ mutate: false });
+    const row = f.row();
+    assert.match(row.textContent, /保留在原会话/);
+    assert.ok(button(row, '撤回'));
+    assert.equal(button(row, '编辑'), null);
+    assert.equal(button(row, '立即发送'), null);
+    await button(row, '复制全文').props.onclick();
+    assert.deepEqual(f.copies, [original]);
+    await f.modalButton('全部立即发送').onClick();
+    assert.equal(f.calls.some(x => x[0] === 'send'), false);
+    assert.deepEqual(f.errors, []);
+    assert.equal(M.queuedActions({ parked: true, pasted: { at: 'now' } }).send, undefined);
+    assert.equal(M.queuedActions({ parked: true }).send, '立即发送');
+  } finally { await f.close(); }
+});

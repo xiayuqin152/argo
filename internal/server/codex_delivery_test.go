@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,19 @@ func fixtureDeliverer(t *testing.T, script string) *CodexDeliverer {
 	return &CodexDeliverer{Queue: codexqueue.NewWith(codexqueue.Options{
 		LookPath: func(string) (string, error) { return script, nil },
 	})}
+}
+
+func TestCodexQueueUsesDeclaredHomeBeforeBinding(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home, other := t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", other)
+	m := model.Manifest{Profile: model.Profile{Engine: "codex", NativeHome: home}}
+	env := codexEnvironment(m)
+	if !slices.Contains(env, "CODEX_HOME="+home) || slices.Contains(env, "CODEX_HOME="+other) {
+		t.Fatal("queue command did not use the declared Codex home")
+	}
 }
 
 func TestCodexDelivererUsesNativeQueue(t *testing.T) {
@@ -282,6 +296,70 @@ func TestCodexDelivererSessionIdentity(t *testing.T) {
 	}
 	if got := strings.Join(codexArgs(t, argsOut), " "); !strings.Contains(got, "--thread="+expected.Session) {
 		t.Fatalf("wrong native target: %s", got)
+	}
+}
+
+func TestCodexDelivererFollowsBoundHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	a, b := t.TempDir(), t.TempDir()
+	script := codexFake(t)
+	run := codexFixture(t, "codex", script, a, true)
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := managedOrigin(m)
+	var path string
+	for _, home := range []string{a, b} {
+		path = filepath.Join(home, "sessions", "rollout-"+original.Session+".jsonl")
+		write(t, path, `{"type":"session_meta","payload":{"id":"`+original.Session+`","cwd":"`+m.CWD+`"}}`+"\n")
+	}
+	if err := store.Write(run, "binding.json", providers.Binding{SessionID: original.Session, Transcript: path}); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "env")
+	t.Setenv("ARGS_OUT", filepath.Join(t.TempDir(), "args"))
+	t.Setenv("ENV_OUT", out)
+	d := fixtureDeliverer(t, script)
+	msg := NativeMessage{Run: run, Text: "selected home only", Submit: true, Target: &original, Home: a}
+	if sent, err := d.DeliverNative(context.Background(), msg); sent || !errors.Is(err, errWakeOrigin) {
+		t.Errorf("stale launch home accepted: sent=%v err=%v", sent, err)
+	}
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Error("stale destination executed codex queue")
+	}
+	msg.Home = b
+	if sent, err := d.DeliverNative(context.Background(), msg); sent || !errors.Is(err, errWakeOrigin) {
+		t.Fatalf("foreign binding overrode the launch home: sent=%v err=%v", sent, err)
+	}
+	if got := manifestTranscriptPath(m); got != "" {
+		t.Fatalf("queue cursor used rejected binding: %q", got)
+	}
+	// Reopening updates the launch home as well as the observed binding.
+	m.NativeHome = b
+	if err := store.Write(run, "manifest.json", m); err != nil {
+		t.Fatal(err)
+	}
+	if got := manifestTranscriptPath(m); got != path {
+		t.Fatalf("reopened queue cursor = %q, want %q", got, path)
+	}
+	hub := &queueHub{s: &Server{Native: d, agents: &agentHub{}}}
+	item := queueItem{ID: queueID(), Text: msg.Text, Submit: true, Target: &original}
+	var q runQueue
+	q.mu.Lock()
+	sent, _, err := hub.nativeDeliver(run, &q, target{run: run, engine: "codex"}, item)
+	q.mu.Unlock()
+	if !sent || err != nil {
+		t.Errorf("bound home refused: sent=%v err=%v", sent, err)
+	}
+	if got, err := os.ReadFile(out); err != nil || string(got) != b {
+		t.Errorf("queue CODEX_HOME = %q, want %q, err=%v", got, b, err)
+	}
+	var stored runQueue
+	if err := stored.loadSession(run); err != nil || len(stored.doc.Items) != 1 || !stored.doc.Items[0].nativeAccepted() || stored.doc.Items[0].Native.home != b {
+		t.Fatalf("queue receipt lost the selected home: %+v, %v", stored.doc.Items, err)
 	}
 }
 

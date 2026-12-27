@@ -133,21 +133,55 @@ func (s *Service) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, 
 	if strings.TrimSpace(req.Path) == "" || !filepath.IsAbs(req.Path) {
 		return RemoveResult{}, fmt.Errorf("%w：需要绝对路径", ErrInvalid)
 	}
+	if s.opts.Store == nil {
+		return RemoveResult{}, errors.New("worktrees: Store 未配置")
+	}
+	p, err := s.opts.Store.GetProject(req.Project)
+	if err != nil {
+		return RemoveResult{}, err
+	}
+	_, repos, _ := s.projectRepos([]workspace.Project{p})
+	if len(repos) == 0 {
+		return RemoveResult{}, ErrNotWorktree
+	}
+	lockTarget := req.Path
+	if len(repos) == 1 {
+		lockTarget = repos[0].Path
+	}
 	// Serialize with task-worktree creation and send/--again reuse. The lock
 	// is taken before lookup: otherwise a start could add a checkout and
 	// publish its task between our safety check and the deletion. When the
 	// lock file itself is unusable, still run lookup first so a broken task
 	// store keeps its actionable error; nothing is deleted without the lock.
-	unlock, lockErr := providers.LockWorktreeMutation(req.Path)
-	if lockErr == nil {
-		defer unlock()
-	}
+	lockedKey := providers.WorktreeMutationLockKey(lockTarget)
+	unlock, lockErr := providers.LockWorktreeMutationKey(lockedKey)
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	repo, raw, entry, err := s.lookup(ctx, req.Project, req.Path)
 	if err != nil {
 		return RemoveResult{}, err
 	}
 	if lockErr != nil {
 		return RemoveResult{}, fmt.Errorf("%w：无法锁定工作树变更，拒绝删除：%v", ErrTasksFail, lockErr)
+	}
+	if repoKey := providers.WorktreeMutationLockKey(repo.Path); repoKey != lockedKey {
+		unlock()
+		unlock = nil
+		unlock, lockErr = providers.LockWorktreeMutationKey(repoKey)
+		if lockErr != nil {
+			return RemoveResult{}, fmt.Errorf("%w：无法锁定工作树变更，拒绝删除：%v", ErrTasksFail, lockErr)
+		}
+		lockedKey = repoKey
+		repo, raw, entry, err = s.lookup(ctx, req.Project, req.Path)
+		if err != nil {
+			return RemoveResult{}, err
+		}
+		if providers.WorktreeMutationLockKey(repo.Path) != lockedKey {
+			return RemoveResult{}, fmt.Errorf("%w：无法锁定工作树变更，拒绝删除", ErrTasksFail)
+		}
 	}
 	if err := guardEntry(entry, req, req.ExpectedHead, req.Fingerprint); err != nil {
 		return RemoveResult{}, err
@@ -181,9 +215,15 @@ func (s *Service) Remove(ctx context.Context, req RemoveRequest) (RemoveResult, 
 		return RemoveResult{}, err
 	}
 	if s.opts.DetachShared != nil {
+		if err := gitx.CheckWorktreeID(raw.Path, entry.checkoutID); err != nil {
+			return RemoveResult{}, err
+		}
 		if err := s.opts.DetachShared(raw.Path); err != nil {
 			return RemoveResult{}, fmt.Errorf("共享路径解链失败，工作树未删除：%w", err)
 		}
+	}
+	if err := gitx.CheckWorktreeID(raw.Path, entry.checkoutID); err != nil {
+		return RemoveResult{}, err
 	}
 	args := []string{"worktree", "remove"}
 	if req.Force {
@@ -328,6 +368,14 @@ func (s *Service) deleteBranch(ctx context.Context, repo string, raw rawWorktree
 	if !e.Merged {
 		return false, "分支未合入 base，保留"
 	}
+	// The removal hook can move even a merged branch to another merged tip.
+	tip, target, err := gitx.BranchTip(ctx, repo, raw.Branch, e.checkoutID)
+	if err != nil {
+		return false, "无法核对分支，保留：" + err.Error()
+	}
+	if tip == "" || tip != raw.Head || target != "" {
+		return false, "工作树删除后分支已变化，保留"
+	}
 	if _, err := gitx.Run(ctx, repo, nil, "branch", "-d", "--", raw.Branch); err != nil {
 		return false, "git 拒绝删除分支：" + err.Error()
 	}
@@ -413,7 +461,7 @@ func (s *Service) RemoveSafe(ctx context.Context, project string, o BatchOptions
 		}
 		res, err := s.Remove(ctx, RemoveRequest{
 			Project: project, Path: e.Path, DeleteBranch: o.DeleteBranch, ConfirmIgnored: e.Ignored > 0,
-			RequireStale: o.StaleOnly, ExpectedHead: expected[key],
+			RequireStale: o.StaleOnly, ExpectedHead: expected[key], Fingerprint: e.Fingerprint,
 		})
 		if err != nil {
 			body := apierr.BodyOf(err)
@@ -845,6 +893,7 @@ func (s *Service) lookup(ctx context.Context, projectID, path string) (repoRef, 
 	_, repos, saved := s.projectRepos([]workspace.Project{p})
 	tasks, tasksErr := providers.ListTasks()
 	tasksByPath := tasksForPath(tasks)
+	taskMatcher := providers.NewTaskWorktreeMatcher(tasks)
 	terminals, terr := s.terminals()
 	aliveTerms := canonicalTerminals(terminals)
 	adopted, err := s.opts.Store.AdoptedWorktreePaths()
@@ -867,8 +916,8 @@ func (s *Service) lookup(ctx context.Context, projectID, path string) (repoRef, 
 				key := protectionKey(raw.Path)
 				protection = s.opts.Protect(ctx, []string{key})[key]
 			}
-			occ := s.scanOccupants(ctx, []string{filepath.Clean(raw.Path)}, terminals, tasks)
-			entry := s.describe(ctx, repo, raw, baseName, baseCommit, tasksByPath, aliveTerms, terr, tasksErr != nil, occ, protection, adopted, saved, nil, nil)
+			occ := s.scanOccupants(ctx, []string{filepath.Clean(raw.Path)}, terminals, tasksByPath, taskMatcher)
+			entry := s.describe(ctx, repo, raw, baseName, baseCommit, tasksByPath, taskMatcher, aliveTerms, terr, tasksErr != nil, occ, protection, adopted, saved, nil, nil)
 			if terr != nil && !raw.Main {
 				return repo, raw, entry, fmt.Errorf("%w：%v", ErrTerminalsFail, terr)
 			}

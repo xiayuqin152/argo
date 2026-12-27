@@ -28,12 +28,16 @@ type wakeupView struct {
 	Overdue bool      `json:"overdue,omitempty"`
 }
 
-// applyWakeup sets the card's wakeup and what it changes in the counts.
-func applyWakeup(v *teamView, now time.Time) {
+// applyWakeup sets the card's wakeup and what it changes in the counts. An
+// optional resetAt ignores a wakeup scheduled at or before the user's reset.
+func applyWakeup(v *teamView, now time.Time, resetAt ...time.Time) {
 	w := v.lastWake
 	// Only a CLI that still runs can wake up (BG118-01): a -p worker that
 	// scheduled a wakeup and exited just completed.
 	if w == nil || v.State != state.Done || v.Interrupted || v.processExited || !v.endedAt.IsZero() {
+		return
+	}
+	if len(resetAt) > 0 && !resetAt[0].IsZero() && !w.At.After(resetAt[0]) {
 		return
 	}
 	v.Wakeup = &wakeupView{At: w.At, Prompt: notify.Summary(firstSentence(w.Prompt), wakeupPromptMax)}

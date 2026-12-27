@@ -73,7 +73,7 @@ async function shot(name) {
   fs.writeFileSync(path.join(SHOTS, name + '.png'), Buffer.from(r.data, 'base64'));
 }
 // The empty pane's 「新建终端」 button, the user's own click.
-const clickNew = () => until(`(() => { const b = [...document.querySelectorAll('button.btn.primary')].find((x) => x.textContent.trim() === '新建终端' && x.checkVisibility()); if (!b) return false; b.click(); return true; })()`, '「新建终端」按钮');
+const clickNew = () => until(`(() => { const b = [...document.querySelectorAll('button.start-terminal')].find((x) => x.title === '新建终端' && x.checkVisibility()); if (!b) return false; b.click(); return true; })()`, '「新建终端」按钮');
 const SUMMARY = '找不到命令 foo，确认已经安装并在 PATH 里';
 const DETAIL = 'exec: "foo": executable file not found in $PATH';
 const toastJS = `(() => { const t = [...document.querySelectorAll('.toast.err')].find((x) => x.textContent.startsWith('新建终端失败')); if (!t) return null;

@@ -19,15 +19,29 @@ final class MacCapHostBridge {
     private let token: String
     private unowned let center: MacCapCenter
     private let transport: any MacCapChannelTransport
-    private lazy var channels = MacCapChannels(hostID: hostID, hostName: { [unowned self] in hostName }, transport: transport,
-        policy: { [unowned self] in center.policy(hostID) }, audit: { [weak self] action, spec, error in
-            guard let self, let op = MacCapOp.named(action) else { return }
+    private lazy var channels = MacCapChannels(hostID: hostID, hostName: { [weak self, connectName = self.connectName] in self?.hostName ?? connectName }, transport: transport,
+        policy: { [weak self] in
+            guard let self, !self.stopped, let policy = self.center.existingPolicy(self.hostID) else {
+                return MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)
+            }
+            return policy
+        }, audit: { [weak self] action, spec, error in
+            guard let self, !self.stopped, let op = MacCapOp.named(action) else { return }
             let request = MacCapRequest(id: 0, op: op, run: nil, terminal: nil, args: [:])
             let verb = action == "channel.close" ? "同步关闭" : "恢复"
             record(request, cap: .channels, target: "\(verb) \(spec.auditTarget)",
                    effect: error == nil ? MacCapEffect(.l0, "gateway") : nil, error: error)
+            if action == "channel.open", error == nil {
+                self.transport.publishChannelStats()
+            }
+        }, onRestoreErrorsChange: { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.sendMergedChannelStats()
+            self.transport.publishChannelStats()
         })
     private let session: URLSession
+    private let closeRelay: MacCapCloseRelay
+    private var sockets = BrowserSocketOwner()
     private var task: URLSessionWebSocketTask?
     private var generation = 0
     private let recovery: HostStreamRecovery
@@ -56,6 +70,7 @@ final class MacCapHostBridge {
     /// Capabilities whose first 「一直允许」 call was announced (PM-07).
     private var firstUse = MacCapFirstUse()
     private var simulatorOwner = UUID().uuidString
+    private var lastTransportStats: [MacCapChannelStats] = []
     private var lastSentStats: [MacCapChannelStats]?
 
     init(hostID: UUID, hostName: String, port: Int, token: String,
@@ -72,7 +87,10 @@ final class MacCapHostBridge {
         config.connectionProxyDictionary = [:]
         config.httpCookieStorage = nil
         config.urlCache = nil
-        session = URLSession(configuration: config)
+        let relay = MacCapCloseRelay()
+        self.closeRelay = relay
+        self.session = URLSession(configuration: config, delegate: relay, delegateQueue: nil)
+        relay.owner = self
         recovery.onExternalRestart = { [weak self] in
             Task { @MainActor in self?.restartAfterExternalEvent() }
         }
@@ -88,23 +106,31 @@ final class MacCapHostBridge {
             guard let self else { throw MacCapError(.denied, "Mac 授权会话已结束") }
             try await self.authorizePairRecord(id)
         }
-        connect()
         // Tunnel computes on its own queue and pushes here: the main thread
         // never waits behind splice traffic for a stats snapshot.
         transport.observeChannelStats { [weak self] stats in
             MainActor.assumeIsolated { self?.pushChannelStats(stats) }
         }
+        connect()
     }
 
     private func pushChannelStats(_ stats: [MacCapChannelStats]) {
+        lastTransportStats = stats
+        sendMergedChannelStats()
+    }
+
+    private func sendMergedChannelStats() {
         guard !stopped, task != nil else { return }
-        guard stats != lastSentStats else { return }
-        lastSentStats = stats
-        send(["type": "channel-stats", "channels": stats.map(\.json)])
+        let merged = MacCapChannelStats.merge(transport: lastTransportStats, restoreErrors: channels.restoreErrors)
+        guard merged != lastSentStats else { return }
+        lastSentStats = merged
+        send(["type": "channel-stats", "channels": merged.map(\.json)])
     }
 
     func stop(forTermination: Bool = false) {
+        guard !stopped else { return }
         stopped = true
+        sockets.clear()
         recovery.pause()
         transport.observeChannelStats(nil)
         generation += 1
@@ -112,6 +138,8 @@ final class MacCapHostBridge {
         pingTimer = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        lastTransportStats = []
+        lastSentStats = nil
         abortAll("Argo 与远程的连接已断开", closeChannels: !forTermination)
         clearRequestTracking()
         center.endSession(hostID)
@@ -215,6 +243,7 @@ final class MacCapHostBridge {
     }
 
     func pushState() {
+        guard !stopped, HostStore.shared.host(hostID) != nil else { return }
         send(["type": "status", "state": center.stateJSON(hostID)])
     }
 
@@ -226,10 +255,13 @@ final class MacCapHostBridge {
         if live {
             connect()
         } else {
+            sockets.clear()
             recovery.pause()
             generation += 1
             pingTimer?.invalidate(); pingTimer = nil
             task?.cancel(with: .goingAway, reason: nil); task = nil
+            lastTransportStats = []
+            lastSentStats = nil
             abortAll("远程连接中断")
             clearRequestTracking()
             center.endSession(hostID)
@@ -258,9 +290,12 @@ final class MacCapHostBridge {
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = MacCapLimits.maxFrame
         self.task = task
+        self.lastTransportStats = []
         self.lastSentStats = nil
         task.resume()
+        sockets.begin(generation: gen, taskIdentifier: task.taskIdentifier)
         send(["type": "status", "ops": MacCapOp.hostNames, "state": center.stateJSON(hostID)])
+        transport.publishChannelStats()
         receive(task, gen)
         pingTimer?.invalidate()
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
@@ -274,20 +309,22 @@ final class MacCapHostBridge {
     private func ping(_ gen: Int) {
         guard gen == generation, let task else { return }
         task.sendPing { [weak self] error in
+            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
-                if error != nil { self.dropped(gen) } else { self.recovery.validated() }
+                if error != nil { self.dropped(gen, code: code) } else { self.recovery.validated() }
             }
         }
     }
 
     private func receive(_ task: URLSessionWebSocketTask, _ gen: Int) {
         task.receive { [weak self] result in
+            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
                 switch result {
                 case .failure:
-                    self.dropped(gen)
+                    self.dropped(gen, code: code)
                 case .success(let message):
                     self.recovery.validated()
                     if case .string(let text) = message { self.handle(text) }
@@ -297,12 +334,37 @@ final class MacCapHostBridge {
         }
     }
 
-    private func dropped(_ gen: Int) {
+    /// Called by the URLSession WebSocket delegate. Close 4000 must stop even
+    /// when the preceding `replaced` JSON frame never reached this process or
+    /// an outbound send/ping failed first.
+    fileprivate func socketClosed(code: Int, taskIdentifier: Int) {
+        guard !stopped else { return }
+        if BrowserReconnectPolicy.isPermanentClose(code) {
+            if sockets.ownsPermanentClose(taskIdentifier: taskIdentifier) {
+                stop()
+            }
+            return
+        }
+        guard let owned = sockets.current, owned.taskIdentifier == taskIdentifier,
+              owned.generation == generation, let current = task,
+              current.taskIdentifier == taskIdentifier else { return }
+        dropped(generation, code: code)
+    }
+
+    private func dropped(_ gen: Int, code: Int? = nil) {
         guard gen == generation, !stopped else { return }
+        let taskCode = task.flatMap { $0.closeCode == .invalid ? nil : $0.closeCode.rawValue }
+        if BrowserReconnectPolicy.isPermanentClose(code) || BrowserReconnectPolicy.isPermanentClose(taskCode) {
+            stop()
+            return
+        }
         generation += 1
+        sockets.dropCurrent()
         pingTimer?.invalidate(); pingTimer = nil
         task?.cancel(with: .abnormalClosure, reason: nil)
         task = nil
+        lastTransportStats = []
+        lastSentStats = nil
         abortAll("连接中断")
         clearRequestTracking()
         center.endSession(hostID)
@@ -327,7 +389,8 @@ final class MacCapHostBridge {
         let gen = generation
         task.send(.string(text)) { [weak self] error in
             guard error != nil else { return }
-            Task { @MainActor in self?.dropped(gen) }
+            let code = task.closeCode == .invalid ? nil : task.closeCode.rawValue
+            Task { @MainActor in self?.dropped(gen, code: code) }
         }
     }
 
@@ -337,7 +400,16 @@ final class MacCapHostBridge {
         guard let object = MacCapJSON.decode(text) else { return }
         if (object["type"] as? String) == "channels" {
             do {
-                try channels.synchronize(MacCapChannelSpec.snapshot(object["channels"]))
+                let snapshot = try MacCapChannelSpec.snapshot(object["channels"])
+                do {
+                    if let revokeScope = try channels.synchronize(snapshot) {
+                        send(["type": "channels-revoked", "scope": revokeScope.rawValue])
+                    }
+                } catch {
+                    lastTransportStats = []
+                    channels.failSynchronize(snapshot, error: error)
+                    NSLog("Argo 通道清单同步失败（%@）：%@", hostName, String(describing: error))
+                }
             } catch {
                 channels.suspend()
                 NSLog("Argo 通道清单同步失败（%@）：%@", hostName, String(describing: error))
@@ -430,6 +502,9 @@ final class MacCapHostBridge {
 
     private func execute(_ r: MacCapRequest, gen: Int) async -> [String: Any] {
         if r.op.name == "status" {
+            guard !stopped, HostStore.shared.host(hostID) != nil else {
+                return MacCapJSON.error(r.id, MacCapError(.aborted, "Mac 能力已关闭"))
+            }
             var state = center.stateJSON(hostID)
             state["secureInput"] = MacCapInput.secureInputActive()
             state["ops"] = MacCapOp.hostNames
@@ -459,7 +534,7 @@ final class MacCapHostBridge {
         do {
             if r.op.name == "run" {
                 guard let argv = r.args["argv"] as? [String] else { throw MacCapError.usage("argv 必须是字符串数组") }
-                let policy = center.policy(hostID)
+                guard !stopped, let policy = center.existingPolicy(hostID) else { throw MacCapError(.aborted, "Mac 能力已关闭") }
                 _ = try MacCapToolRule.resolve(r.requiredString("tool"), args: argv, rules: policy.toolRules, allowAll: policy.allowAllTools)
             }
             if r.op.name == "open" {
@@ -481,7 +556,7 @@ final class MacCapHostBridge {
             var needs = [cap]
             if r.op.name == "simulator.install" { needs.append(.files) }
             if r.op.name == "channel.open", try MacCapChannelSpec(r).needsPhone { needs.append(.phone) }
-            guard gen == generation, !Task.isCancelled else { throw MacCapError(.aborted, "Mac 能力已关闭") }
+            guard !stopped, gen == generation, !Task.isCancelled, center.existingPolicy(hostID) != nil else { throw MacCapError(.aborted, "Mac 能力已关闭") }
             runningNeeds[r.id] = Set(needs)
             var asks: [MacCapability] = []
             for need in needs {
@@ -494,8 +569,8 @@ final class MacCapHostBridge {
             if !asks.isEmpty { try await ask(r, caps: asks, target: target) }
             // The switch or individual capability grants may have narrowed
             // while the non-modal approval card was open.
-            guard gen == generation, !Task.isCancelled else { throw MacCapError(.aborted, "Mac 能力已关闭") }
-            if let error = MacCapPolicyEngine.revalidateAfterAsk(needs: needs, asked: asks, policy: center.policy(hostID), session: sessionGrants, caller: r.grantee) {
+            guard !stopped, gen == generation, !Task.isCancelled, let currentPolicy = center.existingPolicy(hostID) else { throw MacCapError(.aborted, "Mac 能力已关闭") }
+            if let error = MacCapPolicyEngine.revalidateAfterAsk(needs: needs, asked: asks, policy: currentPolicy, session: sessionGrants, caller: r.grantee) {
                 throw error
             }
             // PM-07: nothing asks under 「一直允许」; say so once per connection.
@@ -504,11 +579,13 @@ final class MacCapHostBridge {
                 Notifier.post(title: notice.title, body: notice.body, hostName: hostName, hostID: hostID)
             }
         } catch let error as MacCapError {
-            let failure = center.policy(hostID).enabled ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
+            guard !stopped else { return MacCapJSON.error(r.id, error) }
+            let failure = (center.existingPolicy(hostID)?.enabled == true) ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
             record(r, cap: cap, target: target, effect: nil, error: failure)
             return MacCapJSON.error(r.id, failure)
         } catch {
             let wrapped = MacCapError(.failed, error.localizedDescription)
+            guard !stopped else { return MacCapJSON.error(r.id, wrapped) }
             record(r, cap: cap, target: target, effect: nil, error: wrapped)
             return MacCapJSON.error(r.id, wrapped)
         }
@@ -523,11 +600,13 @@ final class MacCapHostBridge {
             record(r, cap: cap, target: completedTarget, effect: effect, error: (result["exitCode"] as? Int).flatMap { $0 == 0 ? nil : MacCapError(.failed, "Mac 工具退出码 \($0)") }, overwrote: (result["overwrote"] as? Bool) == true, warning: result["warning"] as? String)
             return MacCapJSON.result(r.id, result, effect: effect)
         } catch let error as MacCapError {
-            let failure = center.policy(hostID).enabled ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
+            guard !stopped else { return MacCapJSON.error(r.id, error) }
+            let failure = (center.existingPolicy(hostID)?.enabled == true) ? error : MacCapError(.disabled, "Mac 能力已关闭，操作已中止")
             record(r, cap: cap, target: target, effect: nil, error: failure)
             return MacCapJSON.error(r.id, failure)
         } catch {
             let wrapped = MacCapError(.failed, error.localizedDescription)
+            guard !stopped else { return MacCapJSON.error(r.id, wrapped) }
             record(r, cap: cap, target: target, effect: nil, error: wrapped)
             return MacCapJSON.error(r.id, wrapped)
         }
@@ -538,7 +617,8 @@ final class MacCapHostBridge {
     private func copyBrowserScreenshot(_ r: MacCapRequest) -> [String: Any] {
         let target = "\(r.int("bytes") ?? 0) 字节 PNG"
         do {
-            try BrowserScreenshotCopy.authorize(center.policy(hostID))
+            guard !stopped, let policy = center.existingPolicy(hostID) else { throw MacCapError(.clipboardOff, "截图复制已取消") }
+            try BrowserScreenshotCopy.authorize(policy)
             guard !Task.isCancelled else { throw MacCapError(.clipboardOff, "截图复制已取消") }
             let png = try BrowserScreenshotCopy.png(r.args)
             guard let image = NSBitmapImageRep(data: png), image.pixelsWide > 0, image.pixelsHigh > 0 else {
@@ -564,7 +644,9 @@ final class MacCapHostBridge {
         let (title, detail) = MacCapAskText.card(caller: r.caller, caps: caps, action: "\(Self.describe(r.op.name)) \(target)",
                                                  hostName: hostName, opensChannel: r.op.name == "channel.open")
         let names = caps.map(\.title).joined(separator: "、")
-        Notifier.post(title: title, body: detail, hostName: hostName, hostID: hostID)
+        let noticeID = "loom.maccap.ask.\(hostID.uuidString).\(r.id)"
+        Notifier.post(title: title, body: detail, hostName: hostName, hostID: hostID, identifier: noticeID)
+        defer { Notifier.withdraw([noticeID]) }
         let card = MacCapCard(title: title, detail: detail, choices: [
             .init(title: "拒绝", value: "deny", isDestructive: true),
             .init(title: "本次会话允许", value: "session"),
@@ -574,8 +656,8 @@ final class MacCapHostBridge {
         let answer = await withTaskCancellationHandler { await running.value } onCancel: {
             Task { @MainActor in card.dismiss() }
         }
-        let current = center.policy(hostID)
-        guard current.enabled, !Task.isCancelled, caps.allSatisfy({ current.grant($0) != .off }) else {
+        guard !stopped, !Task.isCancelled, let current = center.existingPolicy(hostID),
+              current.enabled, caps.allSatisfy({ current.grant($0) != .off }) else {
             throw MacCapError(.aborted, "Mac 能力授权已收紧")
         }
         switch answer {
@@ -598,7 +680,7 @@ final class MacCapHostBridge {
         switch r.op.name {
         case "run":
             guard let argv = r.args["argv"] as? [String], let timeout = r.int("timeoutMs"), (1...3600000).contains(timeout) else { throw MacCapError.usage("Mac 工具参数或超时无效") }
-            let policy = center.policy(hostID)
+            guard !stopped, let policy = center.existingPolicy(hostID) else { throw MacCapError(.aborted, "操作已中止（连接中断）") }
             let path = try MacCapToolRule.resolve(r.requiredString("tool"), args: argv, rules: policy.toolRules, allowAll: policy.allowAllTools)
             guard gen == generation, !Task.isCancelled else { throw MacCapError(.aborted, "操作已中止（连接中断）") }
             let relay = MacCapRunRelay()
@@ -674,7 +756,7 @@ final class MacCapHostBridge {
     private func authorizePairRecord(_ id: String) async throws {
         let r = MacCapRequest(id: 0, op: MacCapOp.named("device.pair-record")!, run: nil, terminal: nil, args: [:])
         do {
-            guard !stopped, center.policy(hostID).enabled, center.policy(hostID).grant(.phone) != .off, !Task.isCancelled else {
+            guard !stopped, let current = center.existingPolicy(hostID), current.enabled, current.grant(.phone) != .off, !Task.isCancelled else {
                 throw MacCapError(.disabled, "Mac 能力已关闭")
             }
             if !pairRecordsAllowed {
@@ -686,7 +768,7 @@ final class MacCapHostBridge {
                     ], timeout: MacCapLimits.askTimeout)
                 let answer = await withTaskCancellationHandler { await card.result } onCancel: { Task { @MainActor in card.dismiss() } }
                 guard answer == "session", !stopped, generation == gen, pairEpoch == epoch,
-                      center.policy(hostID).enabled, center.policy(hostID).grant(.phone) != .off, !Task.isCancelled else {
+                      let after = center.existingPolicy(hostID), after.enabled, after.grant(.phone) != .off, !Task.isCancelled else {
                     throw MacCapError(.denied, "用户未允许读取 iPhone 配对密钥")
                 }
                 pairRecordsAllowed = true
@@ -700,7 +782,7 @@ final class MacCapHostBridge {
     }
 
     private func filePolicy() -> MacCapFilePolicy {
-        MacCapFilePolicy(home: FileManager.default.homeDirectoryForCurrentUser.path, roots: center.policy(hostID).fileRoots)
+        MacCapFilePolicy(home: FileManager.default.homeDirectoryForCurrentUser.path, roots: center.existingPolicy(hostID)?.fileRoots ?? [])
     }
 
     private func open(_ target: MacCapOpenTarget) async throws -> [String: Any] {
@@ -747,18 +829,20 @@ final class MacCapHostBridge {
 
     private func record(_ r: MacCapRequest, cap: MacCapability, target: String, effect: MacCapEffect?, error: MacCapError?,
                         overwrote: Bool = false, warning: String? = nil) {
+        guard !stopped, let savedHost = HostStore.shared.host(hostID) else { return }
         let result: String
         switch error?.code {
         case nil: result = overwrote ? "ok-overwrote" : "ok"
         case .denied?, .disabled?, .secureInput?, .clipboardOff?: result = "denied"
         default: result = "error"
         }
-        let entry = MacCapAuditEntry(host: hostID.uuidString, hostName: hostName, caller: r.caller, terminal: r.terminal,
+        let entry = MacCapAuditEntry(host: hostID.uuidString, hostName: savedHost.labeledName, caller: r.caller, terminal: r.terminal,
                                      capability: cap.rawValue, op: r.op.name, target: target, level: effect?.level.rawValue,
                                      via: effect?.via, result: result, code: error?.code.rawValue, error: error?.message,
                                      escalated: error?.escalation != nil || effect?.level == .l3, warning: warning)
         let log = center.audit
-        Task.detached(priority: .utility) { try? log.append(entry) }
+        let expectedGeneration = log.generation(for: entry.host)
+        Task.detached(priority: .utility) { try? log.append(entry, expectedGeneration: expectedGeneration) }
     }
 
     /// What the call touches, without its contents.
@@ -817,6 +901,23 @@ final class MacCapHostBridge {
         case "tree": return "读取界面"
         case "screenshot": return "截取窗口"
         default: return "操作界面（\(op)）"
+        }
+    }
+}
+
+/// URLSession delegate that turns the transport close code into the MacCap
+/// bridge callback on the main actor. A weak owner avoids a session/self
+/// retain cycle.
+private final class MacCapCloseRelay: NSObject, URLSessionWebSocketDelegate {
+    weak var owner: MacCapHostBridge?
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+                    reason: Data?) {
+        let code = closeCode.rawValue
+        let taskIdentifier = webSocketTask.taskIdentifier
+        Task { @MainActor [weak owner] in
+            owner?.socketClosed(code: code, taskIdentifier: taskIdentifier)
         }
     }
 }

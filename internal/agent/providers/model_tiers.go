@@ -191,7 +191,7 @@ func DefaultModelTiers(catalog []ProfileInfo) []ModelTier {
 				names = append(names, name)
 			}
 		}
-		if len(names) == 0 && filepath.Base(p.Command) == p.Engine {
+		if len(names) == 0 && IsNativeCommand(p.Profile) {
 			switch p.Engine {
 			case "claude":
 				names = []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}

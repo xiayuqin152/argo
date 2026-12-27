@@ -16,7 +16,8 @@ import (
 
 // answerView is GET /api/agents/{run}/answer (FT2-01/02): the lead's latest
 // turn, read on demand for the 「本轮回答」 layer and 「复制回答」. Process is
-// the turn before its answer, built by the same process() as the team view;
+// the turn before its answer plus late commentary, built by the same process()
+// as the team view.
 // Text is the answer's native Markdown, read again from the transcript
 // because live entries are clipped to 12000 characters.
 type answerView struct {
@@ -24,10 +25,10 @@ type answerView struct {
 	Process []processItem `json:"process"`
 	Text    string        `json:"text"`
 	At      time.Time     `json:"at,omitzero"`
-	// Final is false while the Agent kept working after this answer.
+	// Final reports whether the answer is complete.
 	Final bool `json:"final"`
 	// Turn is the shown turn's 1-based position among Turns user turns (the
-	// rail's list); 0 when the session has no user turn yet.
+	// rail's list); 0 when the prompt has no position in that list.
 	Turn  int `json:"turn"`
 	Turns int `json:"turns"`
 }
@@ -44,57 +45,119 @@ var (
 
 // latestTurn splits the lead's entries after its latest real user turn: the
 // answer is the last assistant message, with the assistant text right before
-// it when no tool step came between; before is everything ahead of it.
+// it when no tool step came between. The process also includes commentary
+// recorded after the answer.
 func latestTurn(a model.Agent) (prompt *userTurnView, before model.Agent, answer []model.Entry, final bool) {
-	entries, steps := a.Entries, a.Steps
-	if n := len(a.UserTurns); n > 0 {
-		t := a.UserTurns[n-1]
-		pv := turnView(t)
-		prompt = &pv
-		start := -1
-		for i := len(entries) - 1; i >= 0 && start < 0; i-- {
-			if entries[i].Role == "user" && entries[i].NativeID == t.NativeID {
-				start = i + 1
-			}
-		}
-		if start < 0 { // the prompt itself left the bounded entry window
-			for start = 0; start < len(entries) && entries[start].Time.Before(t.Time); start++ {
-			}
-		}
-		entries = entries[start:]
-		steps = after(steps, t.Time)
+	return splitTurn(a, false)
+}
+
+// Filter by the native branch before finding the last contiguous answer.
+// Most turns are already contiguous, so only interleaving needs a copy.
+func ownedBy(entries []model.Entry, prompt *model.Entry) []model.Entry {
+	for len(entries) > 0 && !entries[0].BelongsTo(prompt) {
+		entries = entries[1:]
 	}
+	for i := range entries {
+		if !entries[i].BelongsTo(prompt) {
+			out := slices.Clone(entries[:i])
+			for j := i + 1; j < len(entries); j++ {
+				if entries[j].BelongsTo(prompt) {
+					out = append(out, entries[j])
+				}
+			}
+			return out
+		}
+	}
+	return entries
+}
+
+func splitTurn(a model.Agent, indexed bool) (prompt *userTurnView, before model.Agent, answer []model.Entry, final bool) {
+	entries, steps := a.Entries, a.Steps
+	turn := a.LatestPrompt()
+	if indexed && a.Unindexed != nil && len(a.UserTurns) > 0 {
+		turn = &a.UserTurns[len(a.UserTurns)-1]
+		a.Status, a.Interrupted = model.Unknown, false
+	}
+	if turn != nil {
+		pv := turnView(*turn)
+		prompt = &pv
+		for i, e := range slices.Backward(entries) {
+			if e.Role == "user" && e.NativeID == turn.NativeID && e.Owner == turn.Owner {
+				entries = entries[i+1:]
+				break
+			}
+		}
+		if turn.Owner == nil {
+			steps = after(steps, turn)
+		}
+	}
+	entries, steps = ownedBy(entries, turn), ownedBy(steps, turn)
 	end := len(entries) - 1
-	for end >= 0 && entries[end].Role != "assistant" {
+	for end >= 0 && (entries[end].Role != "assistant" || entries[end].Commentary) {
 		end--
 	}
 	if end < 0 {
 		return prompt, model.Agent{Entries: entries, Steps: steps}, nil, false
 	}
 	first := end
+	turnID := entries[end].AnswerRecord().TurnID
 	// Records can share a timestamp, so a step at either end also separates.
-	for first > 0 && entries[first-1].Role == "assistant" && !stepWithin(steps, entries[first-1].Time, entries[first].Time) {
+	for first > 0 && entries[first-1].Role == "assistant" && !entries[first-1].Commentary && !stepWithin(steps, &entries[first-1], &entries[first]) {
+		// A legacy segment without an ID must not bridge two known turns.
+		if record := entries[first-1].AnswerRecord(); record.TurnID != "" {
+			if !providers.CodexCompatibleTurns(record.TurnID, turnID) {
+				break
+			}
+			turnID = record.TurnID
+		}
 		first--
 	}
-	final = end == len(entries)-1 && len(after(steps, entries[end].Time)) == 0
+	workAfter := len(after(steps, &entries[end])) > 0
+	processEntries := entries[:first:first]
+	// A tool image can arrive after the last assistant preface on an
+	// interrupted turn. Keep the intervening step with the image.
+	processEnd := first
+	for i := end + 1; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry.Images) > 0 {
+			processEnd = i
+		}
+		if entry.Commentary || len(entry.Images) > 0 {
+			processEntries = append(processEntries, entry)
+		}
+		if !entry.Commentary {
+			workAfter = true
+		}
+	}
+	final = !workAfter && end == len(entries)-1
+	if entries[end].NativeFinalAnswer && a.Status != model.Unknown && a.Status != "" {
+		final = !workAfter && (a.Status == model.Done || a.Status == model.Complete)
+	}
+	final = final && !a.Interrupted && (turn == nil || !turn.Interrupted)
 	// process() places a step before the first entry not earlier than it.
-	ahead := steps[:len(steps)-len(after(steps, entries[first].Time))]
-	return prompt, model.Agent{Entries: entries[:first], Steps: ahead}, entries[first : end+1], final
+	ahead := steps[:len(steps)-len(after(steps, &entries[processEnd]))]
+	return prompt, model.Agent{Entries: processEntries, Steps: ahead}, entries[first : end+1], final
 }
 
-// after is the steps later than at; steps are in time order.
-func after(steps []model.Entry, at time.Time) []model.Entry {
-	for i, s := range steps {
-		if s.Time.After(at) {
+func entryBefore(a, b *model.Entry) bool {
+	if a.NativeOrder != 0 && b.NativeOrder != 0 {
+		return a.NativeOrder < b.NativeOrder
+	}
+	return a.Time.Before(b.Time)
+}
+
+func after(steps []model.Entry, at *model.Entry) []model.Entry {
+	for i := range steps {
+		if entryBefore(at, &steps[i]) {
 			return steps[i:]
 		}
 	}
 	return nil
 }
 
-func stepWithin(steps []model.Entry, from, to time.Time) bool {
-	for _, s := range steps {
-		if !s.Time.Before(from) && !s.Time.After(to) {
+func stepWithin(steps []model.Entry, from, to *model.Entry) bool {
+	for i := range steps {
+		if !entryBefore(&steps[i], from) && !entryBefore(to, &steps[i]) {
 			return true
 		}
 	}
@@ -116,76 +179,84 @@ func turnWindow(a model.Agent, k int) bool {
 	return false
 }
 
-// cutBefore is the agent as it stood right before next's prompt record, so
-// latestTurn splits the turn before it the same way it splits the latest
-// one. Entries and user turns are cut by position (two prompts can share an
-// instant); steps carry no record identity and are cut by time. ok is false
-// when next's prompt entry is not in the agent.
+// cutBefore selects the preceding question. Keep later native records so
+// splitTurn can include replies linked back across the next prompt.
 func cutBefore(a model.Agent, next model.Entry) (model.Agent, bool) {
 	i := slices.IndexFunc(a.Entries, func(e model.Entry) bool { return e.Role == "user" && e.NativeID == next.NativeID })
 	j := slices.IndexFunc(a.UserTurns, func(e model.Entry) bool { return e.NativeID == next.NativeID })
 	if i < 0 || j < 0 {
 		return a, false
 	}
-	steps := make([]model.Entry, 0, len(a.Steps))
-	for _, s := range a.Steps {
-		if s.Time.Before(next.Time) {
+	if next.Owner == nil {
+		a.Entries, a.Steps = a.Entries[:i], stepsBefore(a.Steps, next.Time)
+	}
+	a.UserTurns, a.Unindexed = a.UserTurns[:j], nil
+	// The snapshot's status belongs to the turn at or after the cut.
+	a.Status, a.Interrupted = model.Unknown, false
+	return a, true
+}
+
+func stepsBefore(all []model.Entry, at time.Time) []model.Entry {
+	steps := make([]model.Entry, 0, len(all))
+	for _, s := range all {
+		if s.Time.Before(at) {
 			steps = append(steps, s)
 		}
 	}
-	a.Entries, a.UserTurns, a.Steps = a.Entries[:i], a.UserTurns[:j], steps
-	return a, true
+	return steps
 }
 
 // turnSplit is one turn as latestTurn splits it.
 type turnSplit struct {
+	owner  *model.PromptRef
 	prompt *userTurnView
 	before model.Agent
 	answer []model.Entry
 	final  bool
 }
 
-// earlierTurns indexes the turns that have left the run's live windows. One
-// pass over the transcript splits every turn at the next prompt, so stepping
-// back through a long session reads it once (a 20 MB Claude transcript takes
-// about 0.6 s, 108 MB about 3 s). A finished turn does not change; a turn the
-// index lacks (it is newer than the index) builds it again.
+// Index the rail in one pass. A new parser or an update to an older
+// question invalidates the cache. Ordinary appends to the latest do not.
 type earlierTurns struct {
-	mu     sync.Mutex // one build at a time; never held with the run's mu
-	source string
-	turns  map[string]turnSplit // by the user turn's native id
+	mu       sync.Mutex // one build at a time; never held with the run's mu
+	revision int64
+	turns    map[string]turnSplit
 }
 
-func (x *earlierTurns) turn(m model.Manifest, source string, turns []model.Entry, k int) (turnSplit, bool) {
+func (x *earlierTurns) turn(m model.Manifest, lead model.Agent, k int) (turnSplit, bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	id := turns[k].NativeID
-	if t, ok := x.turns[id]; ok && x.source == source {
+	turn := lead.UserTurns[k]
+	if t, ok := x.turns[turn.NativeID]; ok && t.owner == turn.Owner && x.revision == lead.EarlierRevision {
 		return t, true
 	}
-	x.source, x.turns = source, map[string]turnSplit{}
-	prompts := make([]string, len(turns)-1)
-	for i := range prompts {
-		prompts[i] = turns[i+1].NativeID
+	x.revision, x.turns = lead.EarlierRevision, map[string]turnSplit{}
+	prompts := lead.UserTurns
+	if lead.Unindexed == nil {
+		prompts = prompts[:len(prompts)-1] // latest is still changing
 	}
-	providers.LoadTurns(m, prompts, func(i int, a model.Agent) {
-		a, ok := cutBefore(a, turns[i+1])
-		if n := len(a.UserTurns); !ok || n == 0 || a.UserTurns[n-1].NativeID != turns[i].NativeID {
-			return
+	history := providers.LoadAnswerTurns(m, lead.Source, prompts)
+	for _, p := range prompts {
+		a := history[p.NativeID]
+		if a == nil || len(a.UserTurns) == 0 {
+			continue
 		}
-		var t turnSplit
-		t.prompt, t.before, t.answer, t.final = latestTurn(a)
-		// Own copies: the split's slices would keep the whole window alive.
-		t.before.Entries, t.before.Steps, t.answer = slices.Clone(t.before.Entries), slices.Clone(t.before.Steps), slices.Clone(t.answer)
-		x.turns[turns[i].NativeID] = t
-	})
-	t, ok := x.turns[id]
+		t := turnSplit{owner: p.Owner}
+		t.prompt, t.before, t.answer, t.final = splitTurn(*a, true)
+		// A split may be a small slice of a turn containing large tool
+		// attachments. Retain only the entries actually used by the rail.
+		t.before.Entries = slices.Clone(t.before.Entries)
+		t.before.Steps = slices.Clone(t.before.Steps)
+		t.answer = slices.Clone(t.answer)
+		x.turns[p.NativeID] = t
+	}
+	t, ok := x.turns[turn.NativeID]
 	return t, ok
 }
 
 func (x *earlierTurns) drop() {
 	x.mu.Lock()
-	x.source, x.turns = "", nil
+	x.turns = nil
 	x.mu.Unlock()
 }
 
@@ -205,7 +276,7 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 	v := answerView{Process: []processItem{}}
 	var lead model.Agent
 	has := len(e.snap.Agents) > 0
-	var turns []model.Entry // set when the turn has left the live windows
+	var historical bool
 	k := -1
 	m := e.manifest
 	if has {
@@ -223,11 +294,14 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 			return answerView{}, errTurnMissing
 		}
 		v.Turn = k + 1
+		if k >= 0 && k == v.Turns-1 && lead.Unindexed != nil && (pick.Prompt != "" || pick.N > 0) {
+			historical = !turnWindow(lead, k)
+		}
 		if k >= 0 && k < v.Turns-1 {
 			if cut, ok := cutBefore(lead, lead.UserTurns[k+1]); ok && turnWindow(lead, k) {
 				lead = cut
 			} else {
-				turns = lead.UserTurns
+				historical = true
 			}
 		}
 	} else if pick.Prompt != "" || pick.N > 0 {
@@ -235,19 +309,22 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 		return answerView{}, errTurnMissing
 	}
 	var split turnSplit
-	if has && turns == nil {
-		split.prompt, split.before, split.answer, split.final = latestTurn(lead)
+	if has && !historical {
+		split.prompt, split.before, split.answer, split.final = splitTurn(lead, pick.Prompt != "" || pick.N > 0)
 		v.Process = process(split.before, "")
 	}
 	e.mu.Unlock()
-	if turns != nil {
+	if historical {
 		var ok bool
-		if split, ok = e.earlier.turn(m, lead.Source, turns, k); !ok {
+		if split, ok = e.earlier.turn(m, lead, k); !ok {
 			return answerView{}, errAnswerGone
 		}
 		v.Process = process(split.before, "")
 	}
 	v.Prompt, v.Final = split.prompt, split.final
+	if v.Prompt != nil && (k < 0 || v.Prompt.NativeID != lead.UserTurns[k].NativeID) {
+		v.Turn = 0
+	}
 	answer := split.answer
 	engine, source := m.Profile.Engine, lead.Source
 	if len(answer) == 0 {
@@ -255,31 +332,17 @@ func (h *agentHub) answer(ctx context.Context, run string, pick turnPick) (answe
 	}
 	v.At = answer[0].Time
 	// The transcript is read without the run's lock.
-	var ids []string
-	for _, a := range answer {
-		if a.NativeID == "" {
-			return answerView{}, errAnswerGone
-		}
-		if len(ids) == 0 || ids[len(ids)-1] != a.NativeID { // one record, several text blocks
-			ids = append(ids, a.NativeID)
-		}
-	}
-	texts, err := providers.AnswerTexts(ctx, engine, source, ids)
+	text, ok, err := providers.AnswerText(ctx, engine, source, answer, 0)
 	if err != nil {
 		return answerView{}, err
 	}
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		text, ok := texts[id]
-		if !ok {
-			if turns != nil {
-				e.earlier.drop() // the transcript was rewritten: index it again
-			}
-			return answerView{}, errAnswerGone
+	if !ok {
+		if historical {
+			e.earlier.drop() // the transcript was rewritten: index it again
 		}
-		parts = append(parts, text)
+		return answerView{}, errAnswerGone
 	}
-	v.Text = strings.Join(parts, "\n\n")
+	v.Text = text
 	if len(v.Text) > maxAnswerBytes {
 		return answerView{}, errAnswerLarge
 	}

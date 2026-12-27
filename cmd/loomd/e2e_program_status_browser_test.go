@@ -14,6 +14,8 @@ import (
 
 // statusProbeCLI probes like Claude Code 2.1.318 (OSC 7501 ; ? then DA1, the
 // DA1 answer ends the wait) and records whether the 7501 answer came first.
+// herdr-core includes "blocked" in its OSC capability list, so the first
+// letter c on the wire may still be part of the OSC, before the DA1 CSI.
 // Then it reports idle, and blocked / working / done on a / w / d; Ctrl+C
 // clears and exits.
 const statusProbeCLI = `#!/bin/sh
@@ -22,13 +24,15 @@ saved=$(stty -g)
 stty raw -echo
 printf '\033]7501;?\033\\\033[c'
 reply=''
+osc=$(printf '\033]7501;?')
+csi=$(printf '\033[')
 while :; do
   c=$(dd bs=1 count=1 2>/dev/null)
   reply="$reply$c"
-  [ "$c" = c ] && break
+  case "$reply" in *"$csi"*"c") break ;; esac
 done
 case "$reply" in
-  *7501*"["*) echo 7501-first > "$HOME/probe.txt" ;;
+  *"$osc"*"$csi"*) echo 7501-first > "$HOME/probe.txt" ;;
   *) echo da1-only > "$HOME/probe.txt" ;;
 esac
 st idle
@@ -46,7 +50,7 @@ stty "$saved"
 exit 0
 `
 
-// UX-C01 end to end in a real browser: the page answers the probe, loomd
+// UX-C01 end to end in a real browser: the terminal answers the probe, loomd
 // reads the reports from the stream, the page shows them and reports
 // waiting/done to the (stub) Mac shell.
 func TestProgramStatusBrowserDOM(t *testing.T) {

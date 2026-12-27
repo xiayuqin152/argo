@@ -10,10 +10,14 @@ private final class FakeRegistrationTransport: DesktopRegistrationTransport {
     private(set) var sent: [String] = []
     private(set) var started = false
     private(set) var stopped = false
+    var closeOnStop = false
 
     func start() { started = true }
     func send(_ text: String) { sent.append(text) }
-    func stop() { stopped = true }
+    func stop() {
+        stopped = true
+        if closeOnStop { onClose?("stopped") }
+    }
     func open() { onOpen?() }
     func close(_ message: String? = nil) { onClose?(message) }
     func receive(_ text: String) { onMessage?(text) }
@@ -44,6 +48,13 @@ final class DesktopRegistrationCoordinatorTests: XCTestCase {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             return object["op"] as? String
         }
+    }
+
+    private func requestID(_ transport: FakeRegistrationTransport, at index: Int) -> String? {
+        guard index < transport.sent.count,
+              let data = transport.sent[index].data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object["requestID"] as? String
     }
 
     func testLocalDeclarationOpensTheConnectionAndIsSentFirst() async {
@@ -351,5 +362,263 @@ final class DesktopRegistrationCoordinatorTests: XCTestCase {
         let push = try XCTUnwrap(probe.range(of: "pushConnection()", range: pulse.upperBound..<probe.endIndex))
         XCTAssertLessThan(pulse.lowerBound, push.lowerBound)
         XCTAssertEqual(session.components(separatedBy: "onLocalEndpoint?(endpoint)").count - 1, 2)
+    }
+
+    func testLocalRegistrationRejectionTearsDownSchedulesRetryAndReplaysOnRecovery() async throws {
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        var replies: [(UUID?, Bool, String?)] = []
+        let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.onReply = { replies.append(($0, $1, $2)) }
+
+        coordinator.handle(.online(local()))
+        coordinator.handle(.online(remote()))
+        made[0].open()
+        XCTAssertEqual(ops(made, 0), ["register", "register"])
+        let localReq = try XCTUnwrap(requestID(made[0], at: 0))
+        let remoteReq = try XCTUnwrap(requestID(made[0], at: 1))
+
+        made[0].receive(#"{"type":"result","requestID":"\#(localReq)","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies[0].0, localID)
+        XCTAssertEqual(replies[0].1, false)
+        XCTAssertEqual(replies[0].2, "宿主已由另一个原生会话登记")
+        XCTAssertFalse(coordinator.isConnected, "local rejection must not leave coordinator wedged with opened == true")
+        XCTAssertTrue(made[0].stopped, "rejected registration transport must be stopped")
+        XCTAssertEqual(retries.count, 1, "local rejection must schedule U049 backoff retry")
+
+        // Trailing rejection from the already-closed transport must be dropped.
+        made[0].receive(#"{"type":"result","requestID":"\#(remoteReq)","hostID":"\#(remoteID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(retries.count, 1)
+
+        retries[0]()
+        XCTAssertEqual(made.count, 2)
+        made[1].open()
+        XCTAssertEqual(ops(made, 1), ["register", "register"], "retry must replay local then remote")
+        let retryLocalReq = try XCTUnwrap(requestID(made[1], at: 0))
+        let retryRemoteReq = try XCTUnwrap(requestID(made[1], at: 1))
+        made[1].receive(#"{"type":"result","requestID":"\#(retryLocalReq)","hostID":"\#(localID.uuidString.lowercased())","ok":true}"#)
+        made[1].receive(#"{"type":"result","requestID":"\#(retryRemoteReq)","hostID":"\#(remoteID.uuidString.lowercased())","ok":true}"#)
+        XCTAssertTrue(coordinator.isConnected)
+        XCTAssertFalse(made[1].stopped)
+        XCTAssertEqual(replies.count, 3)
+        XCTAssertEqual(replies[1].0, localID)
+        XCTAssertEqual(replies[1].1, true)
+        XCTAssertEqual(replies[2].0, remoteID)
+        XCTAssertEqual(replies[2].1, true)
+    }
+
+    func testLocalRegistrationRejectionUnblocksManualReconnectAndExternalRecovery() async throws {
+        // Manual reconnect path after rejection with requestID.
+        do {
+            var made: [FakeRegistrationTransport] = []
+            var retries: [@MainActor () -> Void] = []
+            let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+                retries.append(action)
+            }) { _, _ in
+                let t = FakeRegistrationTransport(); made.append(t); return t
+            }
+            coordinator.handle(.online(local()))
+            made[0].open()
+            let localReq = try XCTUnwrap(requestID(made[0], at: 0))
+            made[0].receive(#"{"type":"result","requestID":"\#(localReq)","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+            XCTAssertFalse(coordinator.isConnected)
+            XCTAssertTrue(made[0].stopped)
+            XCTAssertEqual(retries.count, 1)
+
+            coordinator.manualReconnect()
+            XCTAssertEqual(made.count, 2, "manualReconnect must dial a fresh transport after local rejection")
+            retries[0]()
+            XCTAssertEqual(made.count, 2, "stale backoff timer must not create a duplicate transport")
+        }
+
+        // External recovery path after rejection without requestID (optional in wire contract).
+        do {
+            var made: [FakeRegistrationTransport] = []
+            var retries: [@MainActor () -> Void] = []
+            let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+                retries.append(action)
+            }) { _, _ in
+                let t = FakeRegistrationTransport(); made.append(t); return t
+            }
+            coordinator.handle(.online(local()))
+            made[0].open()
+            made[0].receive(#"{"type":"result","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+            XCTAssertFalse(coordinator.isConnected)
+            XCTAssertTrue(made[0].stopped)
+            XCTAssertEqual(retries.count, 1)
+
+            coordinator.externalRecoveryEvent()
+            XCTAssertEqual(made.count, 2, "externalRecoveryEvent must dial a fresh transport after local rejection")
+            retries[0]()
+            XCTAssertEqual(made.count, 2, "stale backoff timer must not create a duplicate transport")
+        }
+    }
+
+    func testLocalRejectionDoesNotResetStableLinkTimerAndUpdatesPreserveOriginalConnectedAt() async throws {
+        var clock = Date(timeIntervalSince1970: 1_000)
+        let recovery = RegistrationRecovery(now: { clock }, clock: { clock.timeIntervalSince1970 })
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        var stopped: String?
+        let coordinator = DesktopRegistrationCoordinator(recovery: recovery, schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.onStopped = { stopped = $0 }
+
+        coordinator.handle(.online(local()))
+        for attempt in 0..<3 {
+            made[attempt].open()
+            // Waiting >30 s before local acceptance must NOT reset the U049 cycle.
+            clock = clock.addingTimeInterval(35)
+            let req = try XCTUnwrap(requestID(made[attempt], at: 0))
+            made[attempt].receive(#"{"type":"result","requestID":"\#(req)","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+            XCTAssertTrue(made[attempt].stopped)
+            XCTAssertFalse(coordinator.isConnected)
+            if attempt < 2 {
+                XCTAssertFalse(coordinator.isExhausted)
+                retries[attempt]()
+            }
+        }
+        XCTAssertTrue(coordinator.isExhausted, "three rejected local declarations must exhaust U049 budget")
+        XCTAssertNotNil(stopped)
+        XCTAssertEqual(retries.count, 2)
+
+        // Manual reconnect succeeds: only the initial local ok == true starts the 30 s timer.
+        coordinator.manualReconnect()
+        XCTAssertEqual(made.count, 4)
+        made[3].open()
+        let okReq = try XCTUnwrap(requestID(made[3], at: 0))
+        made[3].receive(#"{"type":"result","requestID":"\#(okReq)","hostID":"\#(localID.uuidString.lowercased())","ok":true}"#)
+
+        // A later local metadata update after 25 s must NOT overwrite connectedAt.
+        clock = clock.addingTimeInterval(25)
+        let updated = DesktopHostRegistration(hostID: localID, kind: .local, name: "本地",
+                                              endpoint: "127.0.0.1:51001", bearer: tokenA,
+                                              capabilities: ["serve.local", "extra"])
+        coordinator.handle(.online(updated))
+        let updateReq = try XCTUnwrap(requestID(made[3], at: 1))
+        made[3].receive(#"{"type":"result","requestID":"\#(updateReq)","hostID":"\#(localID.uuidString.lowercased())","ok":true}"#)
+
+        // 10 s later (35 s since initial local ok == true), drop must count as failure 1/3 (stable reset).
+        clock = clock.addingTimeInterval(10)
+        made[3].close("drop after stable link")
+        XCTAssertEqual(recovery.failureCount, 1)
+        XCTAssertFalse(coordinator.isExhausted)
+
+        // A short (<30 s) accepted connection does not reset on drop.
+        retries[2]()
+        made[4].open()
+        let shortReq = try XCTUnwrap(requestID(made[4], at: 0))
+        made[4].receive(#"{"type":"result","requestID":"\#(shortReq)","hostID":"\#(localID.uuidString.lowercased())","ok":true}"#)
+        clock = clock.addingTimeInterval(10)
+        made[4].close("drop before 30 s")
+        XCTAssertEqual(recovery.failureCount, 2)
+    }
+
+    func testRemoteRejectionAndPostDeclarationLocalUpdateRejectionLeaveConnectionOpen() async throws {
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        var replies: [(UUID?, Bool, String?)] = []
+        let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.onReply = { replies.append(($0, $1, $2)) }
+
+        coordinator.handle(.online(local()))
+        coordinator.handle(.online(remote()))
+        made[0].open()
+        let localReq = try XCTUnwrap(requestID(made[0], at: 0))
+        let remoteReq = try XCTUnwrap(requestID(made[0], at: 1))
+
+        // Remote rejection (both with and without requestID) must never tear down the registration channel.
+        made[0].receive(#"{"type":"result","requestID":"\#(remoteReq)","hostID":"\#(remoteID.uuidString.lowercased())","ok":false,"message":"远程宿主配置无效"}"#)
+        made[0].receive(#"{"type":"result","hostID":"\#(remoteID.uuidString.lowercased())","ok":false,"message":"远程宿主配置无效"}"#)
+        XCTAssertTrue(coordinator.isConnected)
+        XCTAssertFalse(made[0].stopped)
+        XCTAssertEqual(retries.count, 0)
+        XCTAssertEqual(replies.count, 2)
+
+        // Local declaration succeeds.
+        made[0].receive(#"{"type":"result","requestID":"\#(localReq)","hostID":"\#(localID.uuidString.lowercased())","ok":true}"#)
+        XCTAssertTrue(coordinator.isConnected)
+
+        // A later local metadata update failure after localDeclared == true keeps existing routes live.
+        let badUpdate = DesktopHostRegistration(hostID: localID, kind: .local, name: "本地",
+                                                endpoint: "127.0.0.1:51001", bearer: tokenA,
+                                                capabilities: [""])
+        coordinator.handle(.online(badUpdate))
+        let updateReq = try XCTUnwrap(requestID(made[0], at: 2))
+        made[0].receive(#"{"type":"result","requestID":"\#(updateReq)","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主能力名称无效"}"#)
+        XCTAssertTrue(coordinator.isConnected, "post-declaration local update rejection must not revoke live routes")
+        XCTAssertFalse(made[0].stopped)
+        XCTAssertEqual(retries.count, 0)
+        XCTAssertEqual(replies.last?.0, localID)
+        XCTAssertEqual(replies.last?.1, false)
+        XCTAssertEqual(replies.last?.2, "宿主能力名称无效")
+    }
+
+    func testReEntrantStopOnLocalRejectionDoesNotDoubleCountFailure() async throws {
+        let recovery = RegistrationRecovery()
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        let coordinator = DesktopRegistrationCoordinator(recovery: recovery, schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport()
+            t.closeOnStop = true
+            made.append(t)
+            return t
+        }
+
+        coordinator.handle(.online(local()))
+        made[0].open()
+        let localReq = try XCTUnwrap(requestID(made[0], at: 0))
+        made[0].receive(#"{"type":"result","requestID":"\#(localReq)","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+
+        XCTAssertTrue(made[0].stopped)
+        XCTAssertFalse(coordinator.isConnected)
+        XCTAssertEqual(recovery.failureCount, 1, "synchronous onClose from stop() must not double-count a U049 failure")
+        XCTAssertEqual(retries.count, 1)
+    }
+
+    func testStaleGenerationMessagesAreIgnored() async throws {
+        var made: [FakeRegistrationTransport] = []
+        var retries: [@MainActor () -> Void] = []
+        var replies: [(UUID?, Bool, String?)] = []
+        let coordinator = DesktopRegistrationCoordinator(schedule: { _, action in
+            retries.append(action)
+        }) { _, _ in
+            let t = FakeRegistrationTransport(); made.append(t); return t
+        }
+        coordinator.onReply = { replies.append(($0, $1, $2)) }
+
+        coordinator.handle(.online(local()))
+        made[0].open()
+        let staleReq = try XCTUnwrap(requestID(made[0], at: 0))
+
+        let restarted = DesktopHostRegistration(hostID: localID, kind: .local, name: "本地",
+                                                endpoint: "127.0.0.1:52001", bearer: tokenB,
+                                                capabilities: ["serve.local"])
+        coordinator.handle(.online(restarted))
+        XCTAssertEqual(made.count, 2)
+        made[1].open()
+
+        // Late rejection from previous generation must be ignored completely.
+        made[0].receive(#"{"type":"result","requestID":"\#(staleReq)","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+        made[0].receive(#"{"type":"result","hostID":"\#(localID.uuidString.lowercased())","ok":false,"message":"宿主已由另一个原生会话登记"}"#)
+        XCTAssertTrue(replies.isEmpty)
+        XCTAssertTrue(coordinator.isConnected)
+        XCTAssertFalse(made[1].stopped)
+        XCTAssertEqual(retries.count, 0)
     }
 }

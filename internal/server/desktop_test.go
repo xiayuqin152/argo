@@ -17,7 +17,7 @@ func TestDesktopNamespaceIsAbsentFromRemoteServe(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	for _, path := range []string{"/api/hosts", "/api/hosts/", "/api/hosts/register", "/api/hosts/self/projects", "/api/hosts/id/editor"} {
 		for _, method := range []string{"GET", "POST"} {
 			for _, opts := range [][]reqOpt{nil, {bearer}} {
@@ -31,11 +31,15 @@ func TestDesktopNamespaceIsAbsentFromRemoteServe(t *testing.T) {
 	if w := e.do("GET", "/api/projects", nil, bearer); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Fatalf("self leaf API changed: %d %s", w.Code, w.Body)
 	}
+}
+
+func checkPageCSP(t *testing.T, e *env) {
+	t.Helper()
 	w := e.do("GET", "/", nil, bearer)
 	// The page's CSP also lets its inline import map through, by hash; nothing else differs.
 	got := regexp.MustCompile(` 'sha256-[A-Za-z0-9+/=]+'`).ReplaceAllString(w.Header().Get("Content-Security-Policy"), "")
 	if w.Code != 200 || got != csp(e.host) || strings.Contains(got, "127.0.0.1:*") {
-		t.Fatalf("remote CSP changed: %d %s", w.Code, w.Header().Get("Content-Security-Policy"))
+		t.Fatalf("unexpected page CSP: %d %s", w.Code, w.Header().Get("Content-Security-Policy"))
 	}
 }
 
@@ -46,16 +50,17 @@ func TestHealthSaysWhetherTheServeIsTheDesktopRouter(t *testing.T) {
 		return
 	}
 	caps := func(e *env) []string {
+		checkPageCSP(t, e)
 		var h struct {
 			Capabilities []string `json:"capabilities"`
 		}
 		e.api("GET", "/api/health", nil, &h)
 		return h.Capabilities
 	}
-	if slices.Contains(caps(newEnv(t)), CapDesktopRouter) {
+	if slices.Contains(caps(newHandlerEnv(t, New)), CapDesktopRouter) {
 		t.Fatal("an ordinary serve advertises the desktop router it does not have")
 	}
-	if !slices.Contains(caps(newEnvUsing(t, NewLocal)), CapDesktopRouter) {
+	if !slices.Contains(caps(newHandlerEnv(t, NewLocal)), CapDesktopRouter) {
 		t.Fatal("the local serve does not say it is the desktop router")
 	}
 	if slices.Contains(CurrentCapabilities(), CapDesktopRouter) {
@@ -63,7 +68,7 @@ func TestHealthSaysWhetherTheServeIsTheDesktopRouter(t *testing.T) {
 	}
 }
 
-func TestLocalDesktopIntegrationAndCSP(t *testing.T) {
+func TestLocalDesktopIntegration(t *testing.T) {
 	if isolate(t) {
 		return
 	}
@@ -72,11 +77,6 @@ func TestLocalDesktopIntegrationAndCSP(t *testing.T) {
 	e.api("GET", "/api/hosts", nil, &hosts)
 	if len(hosts) != 1 || hosts[0].ID != "self" || hosts[0].Kind != "local" || hosts[0].State != "online" {
 		t.Fatalf("local initial directory: %+v", hosts)
-	}
-	w := e.do("GET", "/", nil, bearer)
-	policy := w.Header().Get("Content-Security-Policy")
-	if !strings.Contains(policy, "frame-src 'self' http://127.0.0.1:*") || !strings.Contains(policy, "connect-src 'self' ws://"+e.host+";") || strings.Contains(policy, "connect-src 'self' http://127.0.0.1:*") {
-		t.Fatalf("local framing broadened network access or disallowed editor: %s", policy)
 	}
 	c, resp, err := e.dial("/api/hosts/register", http.Header{"Authorization": {"Bearer " + testToken}, "Origin": {e.srv.URL}})
 	if err != nil {
@@ -95,7 +95,7 @@ func TestLocalDesktopIntegrationAndCSP(t *testing.T) {
 		t.Fatalf("declaration: %s %v", b, err)
 	}
 	root := e.home
-	w = e.do("POST", "/api/hosts/"+id+"/projects", map[string]any{"name": "local project", "path": root}, bearer)
+	w := e.do("POST", "/api/hosts/"+id+"/projects", map[string]any{"name": "local project", "path": root}, bearer)
 	if w.Code != 200 {
 		t.Fatalf("in-process local mutation: %d %s", w.Code, w.Body)
 	}

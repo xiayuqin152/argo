@@ -4,13 +4,14 @@
 // No permanent panel: a 「审阅台」 button next to the team title opens a
 // dialog; the queue continues from the command palette (「审阅台：打开下一个改动」).
 import { h, icon, asset, ensureStylesheet, store, morph } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
+import { app, hostFocused, stillFocused } from './state.js';
+import { storageSlot } from './host-storage.js';
 import { register, shortcutOf } from './commands.js';
 import { modal, toast, toastError } from './ui.js';
 import { errorLine } from './error-model.js';
 import { fullText } from './time-text.js';
-import { hasCap, CAP } from './caps.js';
 import { teamHeaderExtras, contextOfRun } from './agents.js';
 import { openTranscript } from './team.js';
 import { deferRender } from './press.js';
@@ -19,38 +20,47 @@ import * as B from './board-model.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
 
 // ---------- 依次打开改动 ----------
-let queue = null; // {ctx, q: reviewQueue}
+let queue = null; // {hostID, wsID, ctx, q: reviewQueue}
 
 function inWorkspace(repo) { return !!app.ws?.roots?.some((r) => r.path === repo); }
 
-async function openTarget(ctx, t) {
+async function openTarget(ctx, t, scope = null) {
+  if (scope && !stillFocused(scope)) { toast('已切换到其他主机或工作区，未打开改动', 'warn'); return false; }
   if (!inWorkspace(t.repo)) { toast(`「${t.name}」的仓库不在当前工作区，先在左侧把它加入项目`, 'warn'); return false; }
   try {
     const { openReview } = await import('./review.js');
+    if (scope && !stillFocused(scope)) return false;
     return await openReview(ctx, { mode: 'refs', repo: t.repo, base: t.base, head: t.head });
   } catch (err) { toastError('打开改动失败：', err); return false; }
 }
 
 async function openNext() {
-  const step = queue?.q.next();
+  if (queue && !stillFocused(queue)) {
+    toast('待打开的改动属于另一台主机或工作区，请先切回对应工作区', 'warn');
+    return;
+  }
+  const activeQueue = queue;
+  const step = activeQueue?.q.next();
   if (!step) { queue = null; toast('审阅台：选中的改动都已打开'); return; }
-  const ctx = queue.ctx;
-  if (!queue.q.left) queue = null;
-  if (await openTarget(ctx, step.item)) {
+  const { ctx, hostID, wsID } = activeQueue;
+  if (!activeQueue.q.left) queue = null;
+  if (await openTarget(ctx, step.item, { hostID, wsID })) {
     toast(step.n < step.total ? `改动 ${step.n}/${step.total}：${step.item.name}。下一个：${shortcutOf('commandPalette')}「审阅台：打开下一个改动」` : `改动 ${step.n}/${step.total}：${step.item.name}（最后一个）`);
   }
 }
 
 register('taskBoardNext', {
   title: '审阅台：打开下一个改动', run: () => openNext(), icon: 'diff', category: 'Agent',
-  enabled: () => !!queue?.q.left, why: () => '没有待打开的改动：先在审阅台里点「依次打开改动」',
+  enabled: () => !!queue?.q.left && stillFocused(queue),
+  why: () => (queue?.q.left && !stillFocused(queue) ? '待打开的改动属于另一台主机或工作区' : '没有待打开的改动：先在审阅台里点「依次打开改动」'),
 });
 
 // ---------- merge into an integration checkout (UT-10) ----------
 const MERGE_INTO = 'loom.board.mergeInto'; // last target per repository
-function mergeDialog(row) {
+function mergeDialog(row, hostID = activeHostID(), hostApi = apiFor(hostID)) {
   const w = row.worktree;
-  const last = store.get(MERGE_INTO, {});
+  const slot = storageSlot(MERGE_INTO, hostID);
+  const last = store.get(slot, {});
   const into = h('input.text', { id: 'board-merge-into', type: 'text', spellcheck: 'false', value: last[w.repo] || '', placeholder: '集成工作树路径，例如 …/worktrees/integrate-next', 'aria-label': '合并到哪个检出' });
   const err = h('div.error-text', { role: 'alert' });
   let busy = false;
@@ -67,8 +77,8 @@ function mergeDialog(row) {
       if (!path) { err.textContent = '请填写目标检出的路径'; into.focus(); return false; }
       busy = true; err.textContent = '正在合并…';
       try {
-        const res = await api.mergeTask(row.latest, path);
-        store.set(MERGE_INTO, { ...store.get(MERGE_INTO, {}), [w.repo]: path });
+        const res = await hostApi.mergeTask(row.latest, path);
+        store.set(slot, { ...store.get(slot, {}), [w.repo]: path });
         return res;
       } catch (e) { busy = false; err.textContent = errorLine(e); return false; }
     } }],
@@ -111,6 +121,10 @@ function boardRow(row, { selected, onSelect, actions, merge }) {
 export function openBoard(p) {
   ensureStylesheet('race', asset('/css/race.css'));
   const run = p.run;
+  const hostID = p.hostID || p.agent?.hostID || activeHostID();
+  const wsID = p.ws || p.agent?.ws || app.wsId;
+  const hostApi = apiFor(hostID);
+  const scope = { hostID, wsID };
   const ctx = contextOfRun(run);
   let rows = null, unreadable = [], error = '', closed = false, ctl = null;
   let selected = null; // families; filled with every reviewable row on the first read
@@ -154,16 +168,16 @@ export function openBoard(p) {
       tbody));
   const emptyFilterMsg = h('p.team-msg', { key: 'empty-filter', role: 'status' }, '没有匹配的 LD 审查记录。');
   const statusMsg = h('div.team-msg', { key: 'msg' }, '正在读取…');
-  const body = h('div.race-body', statusMsg);
+  const body = h('div.race-body', { dataset: { draft: 'off' } }, statusMsg);
   const actions = (row) => [
     h('button.btn.sm', { key: 'report', type: 'button', title: '在团队里打开最新一轮的状态与汇报', 'aria-label': `${row.name} 的汇报`,
       onclick: () => { ctl?.close(null); p.openMember('task:' + row.latest); } }, '汇报'),
-    hasCap(CAP.editor) && B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '用分支对比在 VS Code 打开 base 到分支的改动', 'aria-label': `查看 ${row.name} 的改动`,
-      onclick: () => { ctl?.close(null); openTarget(ctx, B.reviewTarget(row)); } }, icon('diff'), '改动') : null,
+    B.reviewable(row) ? h('button.btn.sm', { key: 'diff', type: 'button', title: '查看任务分支相对基线的改动', 'aria-label': `查看 ${row.name} 的改动`,
+      onclick: () => { ctl?.close(null); openTarget(ctx, B.reviewTarget(row), scope); } }, icon('diff'), '改动') : null,
     B.mergeable(row) ? h('button.btn.sm', { key: 'merge', type: 'button', title: '把这个任务的分支合并到一个集成工作树', 'aria-label': `合并 ${row.name}`,
-      onclick: async () => { const res = await mergeDialog(row); if (res?.commit) { toast(`已把 ${res.branch} 合并到 ${res.target}（${res.commit.slice(0, 8)}）`); load(); } } }, '合并到…') : null,
+      onclick: async () => { const res = await mergeDialog(row, hostID, hostApi); if (res?.commit) { toast(`已把 ${res.branch} 合并到 ${res.target}（${res.commit.slice(0, 8)}）`); if (!closed) load(); } } }, '合并到…') : null,
     row.reportFile ? h('button.btn.sm', { key: 'artifact', type: 'button', title: row.reportFile + '\nworker 写的长报告', 'aria-label': `${row.name} 的报告文件`,
-      onclick: () => { ctl?.close(null); previewArtifact({ ctx, path: row.reportFile, terminal: p.agent?.terminal }).catch((err) => toastError('', err)); } }, '报告') : null,
+      onclick: () => { ctl?.close(null); previewArtifact({ hostID, ws: wsID, ctx, path: row.reportFile, terminal: p.agent?.terminal }).catch((err) => toastError('', err)); } }, '报告') : null,
     h('button.btn.sm', { key: 'transcript', type: 'button', title: '在 Lead 终端旁用只读窗格滚动最新一轮的过程', 'aria-label': `${row.name} 的过程`,
       onclick: () => { ctl?.close(null); if (p.agent) openTranscript(row.latest, p.agent); } }, '过程'),
   ];
@@ -171,12 +185,12 @@ export function openBoard(p) {
   const queueButton = h('button.btn.sm.primary', { type: 'button', onclick: () => {
     const items = B.queueOf(visibleRows(), selected);
     if (!items.length) return;
-    queue = { ctx, q: B.reviewQueue(items) };
+    queue = { hostID, wsID, ctx, q: B.reviewQueue(items) };
     ctl?.close(null);
     openNext();
   } }, icon('diff'), queueLabel);
   const queueFoot = h('div.board-foot', { key: 'queue-foot' }, queueButton,
-    h('span.hint', `按顺序在 VS Code 打开选中任务的分支改动；之后用 ${shortcutOf('commandPalette')}「审阅台：打开下一个改动」继续。`));
+    h('span.hint', `依次查看所选任务的分支改动。用 ${shortcutOf('commandPalette')}「审阅台：打开下一个改动」继续。`));
   // FT30-02: on demand only — a preflight runs one git merge-tree per
   // branch and per pair of branches.
   const into = h('input.text.board-into', { type: 'text', spellcheck: 'false', placeholder: '目标分支（默认各自的 base）', 'aria-label': '合并预检的目标分支' });
@@ -186,9 +200,9 @@ export function openBoard(p) {
       if (checking) return;
       checking = true; preflightError = ''; draw();
       try {
-        preflight = await api.taskPreflight(run, into.value.trim() || undefined);
-        B.rememberPreflight(preflight, rows);
-        p.render?.();
+        preflight = await hostApi.taskPreflight(run, into.value.trim() || undefined);
+        B.rememberPreflight(preflight, rows, hostID);
+        if (!closed && hostFocused(hostID)) p.render?.();
       } catch (e) { preflightError = '合并预检失败：' + errorLine(e); }
       checking = false; draw();
     } }, icon('branch'), preflightLabel);
@@ -229,7 +243,7 @@ export function openBoard(p) {
       }
     }
     filterCount.textContent = `显示 ${visible.length}/${rows.length} 个任务族 · 已选 ${selectedCount} 个可对比任务`;
-    queueButton.disabled = !selectedCount || !hasCap(CAP.editor);
+    queueButton.disabled = !selectedCount;
     queueLabel.nodeValue = `依次打开改动（${selectedCount}）`;
     const allDisabled = !visibleReviewable.length;
     allBox.checked = visibleReviewable.length > 0 && selectedCount === visibleReviewable.length;
@@ -294,7 +308,7 @@ export function openBoard(p) {
     if (filterFocused) filter.focus({ preventScroll: true });
   };
   const poller = createVisiblePoller({
-    load: () => api.taskBoard(run),
+    load: () => hostApi.taskBoard(run),
     onData: (r) => {
       const nextRows = r.rows || [];
       const nextUnreadable = r.unreadable || [];
@@ -312,11 +326,13 @@ export function openBoard(p) {
   });
   const load = () => poller.refresh();
   const unbindVisibility = bindPageVisibility(poller);
+  const cleanup = () => { if (closed) return; closed = true; unbindVisibility(); };
   modal({
     title: '审阅台', center: true, body,
     buttons: [{ label: '关闭', value: null }],
     init: (c) => { ctl = c; c.box.classList.add('race-dialog', 'board-dialog'); },
-  }).then(() => { closed = true; unbindVisibility(); });
+    onDispose: cleanup,
+  }).then(cleanup);
   return poller.start();
 }
 

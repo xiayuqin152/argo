@@ -89,6 +89,9 @@ const replyRunes = 200
 // turn ended without one (only tool steps, or text followed by more steps):
 // an older turn's answer is never reported as this one's.
 func finishedReply(a model.Agent) string {
+	if a.AutoContinueHeld {
+		return ""
+	}
 	_, _, answer, final := latestTurn(a)
 	if !final || len(answer) == 0 {
 		return ""

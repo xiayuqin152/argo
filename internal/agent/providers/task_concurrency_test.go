@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -95,7 +96,19 @@ func TestTaskRunnerAcrossProcesses(t *testing.T) {
 	writeTaskFixture(t, TaskMeta{ID: "once", Engine: "claude", CLI: "claude", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now()}, "x")
 	binary, _ := os.Executable()
 	t.Setenv("LOOM_TASK_TEST_RUNNER", "1")
-	first := startTaskTestProcess(t, exec.Command(binary, "-test.run=^TestTaskRunnerProcess$", "--", "once"))
+	var first *taskTestProcess
+	if err := withTaskLock("once", func() error {
+		first = startTaskTestProcess(t, exec.Command(binary, "-test.run=^TestTaskRunnerProcess$", "--", "once"))
+		cur, err := ReadTask("once")
+		if err != nil {
+			return err
+		}
+		cur.RunnerPID = first.cmd.Process.Pid
+		cur.RunnerStart = ProcessStart(cur.RunnerPID)
+		return writeTask(cur)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// Keep the CLI's parent alive until it has completed its own Cmd.Wait.
 	// This runs before startTaskTestProcess's terminating Scope fallback.
 	t.Cleanup(func() {
@@ -115,10 +128,16 @@ func TestTaskRunnerAcrossProcesses(t *testing.T) {
 		}
 	})
 	awaitTaskCondition(t, func() bool { b, _ := os.ReadFile(pids); return len(b) > 0 })
+	if lock, err := taskRunnerLock("once"); err == nil || !strings.Contains(err.Error(), "runner_busy") {
+		if lock != nil {
+			lock.Close()
+		}
+		t.Fatalf("cross-process runner.lock did not report runner_busy: %v", err)
+	}
 	second := exec.Command(binary, "-test.run=^TestTaskRunnerProcess$", "--", "once")
 	out, err := second.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "runner_busy") {
-		t.Fatalf("duplicate runner: %s %v", out, err)
+	if err == nil || !strings.Contains(string(out), "not assigned to runner process") {
+		t.Fatalf("duplicate/unassigned runner: %s %v", out, err)
 	}
 	release.Release()
 	select {
@@ -144,7 +163,7 @@ func TestTaskWriteRateLimitNeverReplays(t *testing.T) {
 			dir := taskTestEnvironment(t)
 			counter := filepath.Join(dir, "effects")
 			taskTestScript(t, filepath.Join(dir, "claude"), fmt.Sprintf("cat >/dev/null\necho changed >> %q\necho 'API Error: 429 Too Many Requests' >&2\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 429 Too Many Requests\"}'\nexit 1", counter))
-			writeTaskFixture(t, TaskMeta{ID: "write", Engine: "claude", CLI: "claude", Autonomy: autonomy, Workdir: dir, Status: TaskStarting, Created: time.Now()}, "write")
+			writeTaskFixture(t, TaskMeta{ID: "write", Engine: "claude", CLI: "claude", Autonomy: autonomy, Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}, "write")
 			if err := RunTask("write"); err != nil {
 				t.Fatal(err)
 			}
@@ -170,7 +189,7 @@ func TestTaskCancelReadonlyBackoffAndArchive(t *testing.T) {
 	taskRetryBase = time.Minute
 	t.Setenv("LOOM_TEST_TASK_RETRY_BASE", taskRetryBase.String())
 	t.Cleanup(func() { taskRetryBase = old })
-	path := writeTaskFixture(t, TaskMeta{ID: "retry", Engine: "claude", CLI: "claude", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now()}, "read")
+	path := writeTaskFixture(t, TaskMeta{ID: "retry", Engine: "claude", CLI: "claude", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}, "read")
 	done := make(chan error, 1)
 	go func() { done <- RunTask("retry") }()
 	awaitTaskCondition(t, func() bool { meta, _ := ReadTask("retry"); return meta.RetryAt != nil && meta.Attempts == 1 })
@@ -199,8 +218,37 @@ func TestTaskCancelReadonlyBackoffAndArchive(t *testing.T) {
 	}
 	meta, _ = ReadTask("retry")
 	b, _ := os.ReadFile(counter)
-	if meta.Status != TaskCancelled || meta.Attempts != 1 || len(strings.Fields(string(b))) != 1 {
+	if meta.Status != TaskCancelled || meta.Attempts != 1 || meta.RetryAt != nil || meta.Error != "" || len(strings.Fields(string(b))) != 1 {
 		t.Fatalf("cancelled retry restarted: %+v %s", meta, b)
+	}
+}
+
+func TestTaskFailureBeforeRetryLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	taskTestScript(t, filepath.Join(dir, "dscc"), "exit 1")
+	for _, code := range []string{"runner_lost", "task_cleanup_failed"} {
+		at := time.Now().UTC()
+		meta := TaskMeta{ID: code, CLI: "dscc", Engine: "claude", Workdir: dir, Autonomy: AutonomyReadonly,
+			Status: TaskStarting, Attempts: 1, RetryAt: &at, Created: at}
+		writeTaskFixture(t, meta, "retry")
+		if code == "runner_lost" {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(errTaskRunnerLost)
+			if _, err := runTaskAttempt(ctx, mustRead(t, meta.ID)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := failTaskCleanup(meta.ID, errTaskRunnerLost); err == nil {
+				t.Fatal("lost cleanup error")
+			}
+		}
+		got := mustRead(t, meta.ID)
+		if !got.Ended() || got.PID != 0 || got.ErrorCode != code || got.RetryAt != nil {
+			t.Errorf("%s: status=%s code=%s pid=%d retry=%v", code, got.Status, got.ErrorCode, got.PID, got.RetryAt)
+		}
 	}
 }
 

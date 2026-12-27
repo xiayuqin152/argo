@@ -69,7 +69,7 @@ func Update(ctx context.Context, opts UpdateOptions) (*UpdateResult, error) {
 		prevInfo = &cur
 	}
 
-	stageDir, err := os.MkdirTemp("", "argo-hc-update-")
+	stageDir, err := createUpdateStageDir()
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +182,22 @@ func Update(ctx context.Context, opts UpdateOptions) (*UpdateResult, error) {
 		res.PreviousVersion = prevInfo.Version
 	}
 	return res, nil
+}
+
+// createUpdateStageDir prefers staging inside the executable private XDG data
+// directory (<DataDir()>/herdr-core/.update-*) so execProbeBinary works on
+// Linux hosts where /tmp is mounted noexec, falling back to os.TempDir() only
+// when DataDir() is unavailable or unwritable.
+func createUpdateStageDir() (string, error) {
+	if dataDir, err := paths.DataDir(); err == nil && dataDir != "" {
+		hcRoot := filepath.Join(dataDir, "herdr-core")
+		if err := paths.PrivateDir(hcRoot); err == nil {
+			if dir, err := os.MkdirTemp(hcRoot, ".update-*"); err == nil {
+				return dir, nil
+			}
+		}
+	}
+	return os.MkdirTemp("", "argo-hc-update-")
 }
 
 func stageLocalSource(from, stageDir string) (binPath, appBundle string, err error) {

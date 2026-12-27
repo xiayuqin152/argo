@@ -7,6 +7,7 @@ package notify
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -150,16 +151,8 @@ func knownEvent(event string) bool {
 }
 
 // HasEvent reports whether the target subscribed to event.
-// task.question is also delivered to a target that chose task.done: such a
-// question was a task.done before the event existed (BG63-01), and a target
-// configured then must not go silent after the upgrade.
 func (t Target) HasEvent(event string) bool {
-	for _, e := range t.Events {
-		if e == event || event == EventTaskQuestion && e == EventTaskDone {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(t.Events, event)
 }
 
 // AgentInfo is what the notification needs from the Agent state stream. WS and
@@ -190,6 +183,28 @@ type AgentInfo struct {
 	// finished turn, so neither is agent.done (BG376-01).
 	Interrupted bool
 	Reset       bool
+}
+
+// AgentQuestion keeps a member's question and its own evidence time together.
+type AgentQuestion struct {
+	ID      string
+	At      time.Time
+	Text    string
+	Browser bool
+	Async   bool
+}
+
+// AgentStateEvidence carries the questions, completion or failure from the view that
+// published the state event. The run may have moved on by delivery time.
+type AgentStateEvidence struct {
+	Questions    []AgentQuestion // read-only, shared by hub subscribers
+	NativeAt     time.Time       // completion or failure before display debounce
+	Terminal     string          // OSC stream owning DoneOffset
+	DoneOffset   int64           // one-based byte position of the first completion report
+	Reply        string
+	Error        string
+	Text         string
+	SuppressDone bool // the observed turn was interrupted or the card was reset
 }
 
 // Message is one notification before it is rendered for a target.

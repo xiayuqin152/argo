@@ -56,11 +56,11 @@ test('each page entry uses the plan', () => {
   const read = (f) => fs.readFileSync(new URL(`../../js/${f}`, import.meta.url), 'utf8');
   const browser = read('browser.js');
   // The Argo row of a link and the bare-link click.
-  assert.match(browser, /function openArgo\(url, \{ ctx, key, claim, reuse \} = \{\}\) \{\n  const plan = linkPlan\(url, 'argo'\);/);
+  assert.match(browser, /function openArgo\(url, \{ ctx, key, hostID, claim, reuse \} = \{\}\) \{\n  const targetHost = hostID \|\| activeHostID\(\);\n  const plan = linkPlan\(url, 'argo', targetHost\);/);
   // A claimed link (loomd ui url) is opened only after that plan, by openInLoom.
   assert.match(browser, /openInLoom\(url, \{ ctx, key, claim, reuse \}\);/);
   // The link's system row (open-url external).
-  assert.match(browser, /if \(act === 'external'\) \{ openSystem\(url\); \}/);
+  assert.match(browser, /if \(act === 'external'\) \{ openSystem\(url, hostID\); \}/);
   // The browser pane's address bar outside the shell, its 「系统浏览器打开」 and openInLoom outside the shell.
   assert.match(browser, /if \(!this\.native\) \{ openSystem\(url\); return true; \}/);
   assert.match(browser, /if \(M\.isWebUrl\(url\)\) openSystem\(url\);/);

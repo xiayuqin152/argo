@@ -23,7 +23,7 @@ test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmatio
     toast() {},
     setTimeout,
     clearTimeout,
-    document: { removeEventListener() {} },
+    document: { removeEventListener() {}, getElementById: () => null },
     TextSelection: { near: (x) => x },
     h: () => ({ append() {}, remove() {}, querySelectorAll: () => [], style: {} }),
   });
@@ -98,11 +98,14 @@ test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmatio
   assert.equal(slashRan, false, 'destroy() cancels pending slashTimer');
 });
 
-test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans failed script, and retries after error', async () => {
-  const fnStart = source.indexOf('let mermaidPromise');
-  const fnEnd = source.indexOf('const darkTheme =', fnStart);
+test('F06: shared loadMermaidLibrary awaits ensureMediaKey before creating script, cleans failed script, and retries after error', async () => {
+  assert.match(source, /import \{ mediaURL, retryImageWithMediaKey \} from '\.\/page-key\.js'/);
+  assert.match(source, /import \{ renderMermaidSVG, mountNamespacedMermaidSVG \} from '\.\/chat-mermaid\.js'/);
+  const mermaidSrc = fs.readFileSync(new URL('../../js/chat-mermaid.js', import.meta.url), 'utf8');
+  const fnStart = mermaidSrc.indexOf('let mermaidLoadPromise = null;');
+  const fnEnd = mermaidSrc.indexOf('let zoomModalSeq =', fnStart);
   assert.ok(fnStart >= 0 && fnEnd > fnStart);
-  const snippet = source.slice(fnStart, fnEnd);
+  const snippet = mermaidSrc.slice(fnStart, fnEnd).replace('export function loadMermaidLibrary()', 'function loadMermaidLibrary()');
 
   let currentMedia = '';
   let ensureCalls = 0;
@@ -133,19 +136,19 @@ test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans f
       },
     }),
   });
-  const mermaidLibrary = vm.runInContext(`${snippet}\nmermaidLibrary;`, ctx);
+  const mermaidLibrary = vm.runInContext(`${snippet}\nloadMermaidLibrary;`, ctx);
 
-  // First attempt: ensureMediaKey resolves false -> script loads without ?mk= -> onerror removes script and clears mermaidPromise.
+  // First attempt: ensureMediaKey resolves false -> script loads without ?mk= -> onerror removes script and clears mermaidLoadPromise.
   const first = mermaidLibrary();
   await new Promise((r) => setImmediate(r));
   assert.equal(ensureCalls, 1);
   assert.equal(scripts.length, 1);
   assert.equal(scripts[0].src, '/api/files/mermaid.js');
   scripts[0].onerror();
-  await assert.rejects(first, /Mermaid 发行包加载失败/);
+  await assert.rejects(first, /Mermaid 组件加载失败/);
   assert.equal(scripts[0].removed, true, 'failed script element removed from head');
 
-  // Second attempt: mermaidPromise was cleared on rejection -> retries ensureMediaKey(), gets ?mk=, and resolves globalThis.mermaid.
+  // Second attempt: mermaidLoadPromise was cleared on rejection -> retries ensureMediaKey(), gets ?mk=, and resolves globalThis.mermaid.
   const second = mermaidLibrary();
   await new Promise((r) => setImmediate(r));
   assert.equal(ensureCalls, 2);
@@ -160,3 +163,51 @@ test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans f
   assert.equal(await mermaidLibrary(), fakeMermaid);
   assert.equal(scripts.length, 2);
 });
+
+test('v120: RichMarkdownEditor avoids synchronous view.focus() on async prompt commands and ignores IME keys in menuKey', () => {
+  const classStart = source.indexOf('export class RichMarkdownEditor {');
+  const classSrc = source.slice(classStart).replace('export class ', 'class ');
+  const ctx = vm.createContext({
+    schema: richSchema,
+    safeDestination,
+    promptDialog: () => new Promise(() => {}),
+    toast() {},
+    setTimeout,
+    clearTimeout,
+    document: { removeEventListener() {}, getElementById: () => null, body: { append() {} } },
+    TextSelection: { near: (x) => x },
+    h: () => ({ append() {}, remove() {}, querySelectorAll: () => [], style: {} }),
+  });
+  const RichMarkdownEditor = vm.runInContext(`(${classSrc})`, ctx);
+  const editor = Object.create(RichMarkdownEditor.prototype);
+  editor.destroyed = false;
+  let focusCalls = 0;
+  editor.view = {
+    isDestroyed: false,
+    focus() { focusCalls++; },
+    dispatch() {},
+    state: { tr: { delete() { return this; } }, selection: { from: 0, to: 0 } },
+  };
+
+  // 1. pickMenu on async command (returns Promise) must NOT steal focus synchronously:
+  editor.menu = { remove() {} };
+  editor.slash = null;
+  editor.menuIndex = 0;
+  editor.menuCommands = [{ label: '链接', run: () => editor.link() }];
+  editor.pickMenu();
+  assert.equal(focusCalls, 0, 'async prompt command does not steal focus onto ProseMirror while promptDialog is open');
+
+  // Synchronous command DOES focus ProseMirror:
+  editor.menu = { remove() {} };
+  editor.menuCommands = [{ label: '加粗', run: () => true }];
+  editor.pickMenu();
+  assert.equal(focusCalls, 1, 'synchronous command focuses ProseMirror');
+
+  // 2. menuKey ignores IME composition events:
+  editor.menu = { remove() {} };
+  editor.menuIndex = 0;
+  editor.menuCommands = [{ label: '正文', run: () => { throw new Error('must not run during IME'); } }];
+  assert.equal(editor.menuKey({ key: 'Enter', isComposing: true, preventDefault() { throw new Error('no preventDefault'); } }), false);
+  assert.equal(editor.menuKey({ key: 'Escape', keyCode: 229, preventDefault() { throw new Error('no preventDefault'); } }), false);
+});
+

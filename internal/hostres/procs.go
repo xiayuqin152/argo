@@ -17,8 +17,6 @@ import (
 //   - a background task owns its runner's tree (RunnerPID + RunnerStart), or
 //     the CLI's (PID + ProcessStart) when the runner is gone; its workspace is
 //     the leader run's, else the deepest workspace root holding its workdir;
-//   - VS Code's supervisor tree is one shared row: the server serves every
-//     workspace and does not split its processes by folder;
 //   - ptyd itself and loomd itself (with any child nothing else claimed) are
 //     shared rows.
 //
@@ -60,7 +58,7 @@ type OwnerTask struct {
 // one core busy, like top); nil without a baseline or where the platform does
 // not report process CPU time.
 type ProcItem struct {
-	Kind      string   `json:"kind"` // terminal, agent, task, vscode, ptyd, loomd
+	Kind      string   `json:"kind"` // terminal, agent, task, ptyd, loomd
 	ID        string   `json:"id,omitempty"`
 	Run       string   `json:"run,omitempty"`
 	WS        string   `json:"ws,omitempty"`
@@ -184,9 +182,13 @@ func (t *tree) claim(root int, start string, claimed map[int]bool) []int {
 	return out
 }
 
+// procTreeFn is procTree; tests replace it to control scan timing.
+var procTreeFn = procTree
+
 // attribute builds the tab from one scan. prev holds the previous scan's
-// ticks by process identity; span is the seconds between the two.
-func attribute(t *tree, o ProcOwners, self, ptyd, vscode int, prev map[procKey]uint64, span float64) Processes {
+// ticks by process identity, prevTimes when each baseline was sampled, and
+// span is the seconds between the previous scan and now.
+func attribute(t *tree, o ProcOwners, self, ptyd int, prev map[procKey]uint64, prevAt time.Time, prevTimes map[procKey]time.Time, now time.Time, span float64) Processes {
 	claimed := map[int]bool{}
 	item := func(kind, id, name string, pids []int) ProcItem {
 		it := ProcItem{Kind: kind, ID: id, Name: name, Processes: len(pids)}
@@ -199,11 +201,26 @@ func attribute(t *tree, o ProcOwners, self, ptyd, vscode int, prev map[procKey]u
 				cpuKnown = false
 				continue
 			}
-			// A process new since the last scan ran only inside the window.
-			before := prev[procKey{pid, p.start}]
-			if p.ticks >= before {
-				ticks += float64(p.ticks - before)
+			key := procKey{pid, p.start}
+			before, seen := prev[key]
+			if !seen {
+				// A process new since the last scan ran only inside the window.
+				ticks += float64(p.ticks)
+				continue
 			}
+			if p.ticks < before {
+				continue
+			}
+			at := prevAt
+			if pt, ok := prevTimes[key]; ok {
+				at = pt
+			}
+			entrySpan := now.Sub(at).Seconds()
+			if entrySpan <= 0 || entrySpan > procBaselineTTL.Seconds() {
+				cpuKnown = false
+				continue
+			}
+			ticks += float64(p.ticks-before) * (span / entrySpan)
 		}
 		if cpuKnown && len(pids) > 0 {
 			it.CPU = ptr(round(ticks/userHZ/span*100, 1))
@@ -255,7 +272,6 @@ func attribute(t *tree, o ProcOwners, self, ptyd, vscode int, prev map[procKey]u
 			shared.Items = append(shared.Items, it)
 		}
 	}
-	add(item("vscode", "", "VS Code（所有工作区共用）", t.claim(vscode, "", claimed)))
 	// ptyd itself only: its children are the terminals above.
 	if _, ok := t.get(ptyd); ok && !claimed[ptyd] {
 		claimed[ptyd] = true
@@ -330,30 +346,60 @@ func sortItems(items []ProcItem) {
 	sort.SliceStable(items, func(i, j int) bool { return heavier(items[i].CPU, items[i].RSS, items[j].CPU, items[j].RSS) })
 }
 
+// resetBaseline drops the previous process scan's CPU baseline.
+func (m *Module) resetBaseline() {
+	m.procPrev = nil
+	m.procPrevAt = time.Time{}
+	m.procPrevTimes = nil
+}
+
 // Processes scans this host's processes and attributes them to o. The first
 // call (or the first after procBaselineTTL without one) has no CPU.
 func (m *Module) Processes(o ProcOwners) (Processes, error) {
-	t, err := procTree(m.o.Proc)
+	// One request at a time owns the scan and its CPU baseline, so the
+	// process ticks and the timestamp are strictly ordered together.
+	m.procMu.Lock()
+	defer m.procMu.Unlock()
+	t, err := procTreeFn(m.o.Proc)
 	if err != nil {
 		return Processes{}, err
 	}
 	now := m.o.Now()
-	// One request at a time owns the CPU baseline.
-	m.procMu.Lock()
-	defer m.procMu.Unlock()
 	prev, prevAt := m.procPrev, m.procPrevAt
+	prevTimes := m.procPrevTimes
 	span := now.Sub(prevAt).Seconds()
-	if prev == nil || span <= 0 || now.Sub(prevAt) > procBaselineTTL {
+	if prev == nil || span <= 0 || span > procBaselineTTL.Seconds() {
 		span = 0
+		m.resetBaseline()
+		prev, prevTimes, prevAt = nil, nil, time.Time{}
 	}
-	out := attribute(t, o, m.o.LoomdPID, pidOf(m.o.PTYD), pidOf(m.o.VSCode), prev, span)
+	out := attribute(t, o, m.o.LoomdPID, pidOf(m.o.PTYD), prev, prevAt, prevTimes, now, span)
 	next := make(map[procKey]uint64, len(t.procs))
+	nextTimes := make(map[procKey]time.Time, len(t.procs))
 	for pid, p := range t.procs {
 		if p.hasTicks {
-			next[procKey{pid, p.start}] = p.ticks
+			k := procKey{pid, p.start}
+			next[k], nextTimes[k] = p.ticks, now
 		}
 	}
-	m.procPrev, m.procPrevAt = next, now
+	if span > 0 {
+		// A lazy tree may skip an owner for one request; keep the recent
+		// baselines of processes absent from this scan so their return does
+		// not count all their lifetime ticks over the new window.
+		for k, ticks := range prev {
+			if _, ok := next[k]; ok {
+				continue
+			}
+			at := prevAt
+			if pt, ok := prevTimes[k]; ok {
+				at = pt
+			}
+			if age := now.Sub(at); age >= 0 && age <= procBaselineTTL {
+				next[k], nextTimes[k] = ticks, at
+			}
+		}
+	}
+	m.procPrev, m.procPrevAt, m.procPrevTimes = next, now, nextTimes
 	out.SpanSec = round(span, 1)
 	out.At = now.UTC()
 	out.CPUs = m.o.CPUs()

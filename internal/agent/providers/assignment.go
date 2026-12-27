@@ -67,7 +67,7 @@ func LatestPromptTitle(text string, earlier []string) string {
 // context a CLI injects as a user message (instructions, environment, echoes).
 func promptTitle(text string) string {
 	text = strings.TrimSpace(text)
-	if text == "" || isHarnessInjectedUserText(text) || strings.HasPrefix(text, "# AGENTS.md") || strings.HasPrefix(text, "Caveat:") {
+	if text == "" || isHarnessInjectedUserText(text) || strings.HasPrefix(text, "Caveat:") {
 		return ""
 	}
 	text = strings.TrimSpace(UnwrapPastedContent(text))
@@ -94,7 +94,7 @@ func promptTitle(text string) string {
 	}
 	text = strings.TrimSpace(text)
 	text = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, handoff.DiscussPrefix), handoff.ReadonlyPrefix))
-	if text == "" || strings.HasPrefix(text, "<") || strings.HasPrefix(text, "# AGENTS.md") || strings.HasPrefix(text, "Caveat:") {
+	if text == "" || strings.HasPrefix(text, "<") || isAgentsHeader(text) || strings.HasPrefix(text, "Caveat:") {
 		return ""
 	}
 	return model.Clip(model.TitleLine(promptTask(text)), 200)

@@ -10,9 +10,10 @@
 // After a change the page gets the new workspace object and emits
 // bus 'workspace-updated' {ws, ctx?}; main.js swaps it in and switches.
 import { h, icon, bus, basename, cliLabel, store } from './util.js';
-import { apiFor, ApiError, api } from './api.js';
+import { apiFor, ApiError } from './api.js';
 import { activeHostID } from './host-client.js';
-import { app, refreshProjectViews } from './state.js';
+import { storageSlot } from './host-storage.js';
+import { app, focusRef, stillFocused, hostFocused, isFocusedWs, refreshProjectViews } from './state.js';
 import { modal, toast, toastError } from './ui.js';
 import { showError } from './error-detail.js';
 import { taskKey, rootKey, parseKey } from './contexts.js';
@@ -36,16 +37,20 @@ const repoName = (r) => r.name || r.repo || basename(r.path);
 // an empty field keeps meaning 「origin 的默认分支」.
 const RECENT_BASES = 'loom.task.recentBases';
 export const RECENT_MAX = 5;
-export const recentBasesFor = (repos) => recentFor(store.get(RECENT_BASES, {}), repos);
-export function rememberBase(repos, value) { store.set(RECENT_BASES, rememberValue(store.get(RECENT_BASES, {}), repos, value, RECENT_MAX)); }
+const recentBasesKey = (hostID = activeHostID()) => storageSlot(RECENT_BASES, hostID);
+export const recentBasesFor = (repos, hostID = activeHostID()) => recentFor(store.get(recentBasesKey(hostID), {}), repos);
+export function rememberBase(repos, value, hostID = activeHostID()) {
+  const key = recentBasesKey(hostID);
+  store.set(key, rememberValue(store.get(key, {}), repos, value, RECENT_MAX));
+}
 // recentChips renders 「最近：a · b」 for values into box (empty: hidden).
 export function recentChips(box, values, pick, label = '最近：') {
   box.replaceChildren(...(values.length ? [h('span.hint', label), ...values.map((v) => h('button.btn.sm.code', { type: 'button', title: `填入 ${v}`, onclick: () => pick(v) }, v))] : []));
   box.hidden = !values.length;
 }
-const baseChips = (base, repos) => {
+const baseChips = (base, repos, hostID = activeHostID()) => {
   const box = h('div.recent-chips', { role: 'group', 'aria-label': '最近用过的基线', hidden: true });
-  const paint = () => recentChips(box, recentBasesFor(repos()), (v) => { base.value = v; base.focus(); });
+  const paint = () => recentChips(box, recentBasesFor(repos(), hostID), (v) => { base.value = v; base.focus(); });
   return { box, paint };
 };
 const bases = (repos) => repos.map((x) => `${x.name || basename(x.root || x.path)}（${x.newBranch === false ? `已有分支 ${x.base || x.branch}，未用基线` : `基于 ${x.base || '当前分支'}`}）`).join('、');
@@ -54,11 +59,11 @@ const bases = (repos) => repos.map((x) => `${x.name || basename(x.root || x.path
 // for, even when the page shows another host by the time it is sent.
 const wsApi = (ws) => apiFor(ws?.hostID || activeHostID());
 
-async function applied(res, ctx) {
-  if (!res?.workspace?.id) return;
+async function applied(res, ctx, hostID = activeHostID()) {
+  if (!res?.workspace?.id || !hostFocused(hostID)) return;
   try {
     await refreshProjectViews();
-    if (ctx && app.wsId === res.workspace.id) bus.emit('workspace-updated', { ws: app.ws, ctx });
+    if (ctx && hostFocused(hostID) && app.wsId === res.workspace.id) bus.emit('workspace-updated', { ws: app.ws, ctx });
   } catch (e) { toastError('任务已保存，刷新失败：', e); }
 }
 // After a create the dialog would move the user to `ctx` and start the chosen
@@ -67,16 +72,17 @@ async function applied(res, ctx) {
 // the rows new instead; the toast offers 「打开任务」. FT134-01: when the user
 // has gone to another workspace the Agents are not started; the toast says
 // how many and offers 「切过去并启动」, kept like an error (FT73-01).
-async function followUp(res, { text, ctx, background, agents, start }) {
-  const ws = res.workspace?.id;
-  const here = app.wsId === ws;
-  await applied(res, background ? null : ctx);
-  if (agents && !here) {
-    toast(`${text}，还有 ${agents} 个 Agent 没启动`, 'err', { action: { label: '切过去并启动', run: () => bus.emit('open-in-workspace', { ws, ctx, then: start }) } });
+async function followUp(res, { hostID, text, ctx, background, agents, start }) {
+  const ws = res.workspace.id;
+  const target = { hostID, wsID: ws };
+  await applied(res, background ? null : ctx, hostID);
+  const open = then => bus.emit('open-in-workspace', { hostID, ws, ctx, then });
+  if (agents && !stillFocused(target)) {
+    toast(`${text}，还有 ${agents} 个 Agent 没启动`, 'err', { action: { label: '切过去并启动', run: () => open(() => start(target, true)) } });
     return;
   }
-  toast(text, '', background ? { action: { label: '打开任务', run: () => bus.emit('open-in-workspace', { ws, ctx }) } } : undefined);
-  if (agents) await start();
+  toast(text, '', background ? { action: { label: '打开任务', run: () => open() } } : undefined);
+  if (agents) await start(target);
 }
 // FT134-02: a create this page waits for is noted in sessionStorage (this
 // window only, cleared with it) before the request and dropped when its
@@ -89,16 +95,21 @@ const PENDING = 'loom.task.pendingCreates';
 export const PENDING_FOR = 2 * 60 * 1000;
 const pendingList = () => { try { const v = JSON.parse(sessionStorage.getItem(PENDING) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
 const savePending = (list) => { try { if (list.length) sessionStorage.setItem(PENDING, JSON.stringify(list)); else sessionStorage.removeItem(PENDING); } catch { /* storage off: nothing to finish after a reload */ } };
-const dropPending = (ws, name) => savePending(pendingList().filter((x) => !(x.ws === ws && x.name === name)));
-const notePending = (e) => savePending([...pendingList().filter((x) => !(x.ws === e.ws && x.name === e.name)), e]);
+const dropPending = (nonce) => savePending(pendingList().filter((x) => x.nonce !== nonce));
+const recentPending = () => pendingList().filter(e => e.hostID && Date.now() - e.at < PENDING_FOR);
+const notePending = (e) => savePending([...recentPending(), e]);
 // The Agents a created task's launch starts (FT54-04: repos left out start none).
 const agentStarts = (repos, launch) => (launch ? taskLaunches(repos.map((x) => ({ name: x.name, root: x.root, path: x.path })), launch.profiles || {}).starts : []);
-async function resumePending() {
-  const hostApi = apiFor(activeHostID());
-  const list = pendingList().filter((e) => Date.now() - e.at < PENDING_FOR);
-  savePending([]);
+async function resumePending(hostID, list) {
+  const hostApi = apiFor(hostID);
+  // The first workspace event can be a provisional boot snapshot from
+  // before the create. Check the nonce against the host's current state.
+  let workspaces;
+  try { workspaces = await hostApi.workspaces(); }
+  catch (err) { toastError('恢复后台任务时读取工作区失败：', err); return; }
   for (const e of list) {
-    const ws = app.workspaces.find((w) => w.id === e.ws);
+    dropPending(e.nonce);
+    const ws = workspaces.find((w) => w.id === e.ws);
     const { task, why } = claimPending(ws, e);
     if (why === 'missing') { toast(`「新建任务 ${e.name}」没有结果：页面在等它时重新载入了，任务列表里没有这个任务`, 'warn'); continue; }
     if (why === 'taken') { toast(`「新建任务 ${e.name}」没有结果：页面在等它时重新载入了；已有的同名任务不是这次建的（这次请求多半因重名被拒），没有在它里面启动 Agent`, 'warn'); continue; }
@@ -108,21 +119,51 @@ async function resumePending() {
     const repos = task.roots.map((p) => ({ path: p, name: nameOf(p), root: rootOf(p)?.repo || '' }));
     // The old page may have started some of the Agents; read which, again
     // when 「切过去并启动」 runs later.
-    const started = async () => startedPaths(...(await Promise.all([hostApi.terminals(ws.id), hostApi.launches(ws.id)])), task.roots);
-    let missing = 0;
+    let missing = 0, skip;
     if (e.launch) {
-      try { const skip = await started(); missing = agentStarts(repos, e.launch).filter((x) => !skip.has(x.path)).length; }
+      try {
+        skip = await runningPaths(hostApi, ws.id, task.roots);
+        missing = agentStarts(repos, e.launch).filter((x) => !skip.has(x.path)).length;
+      }
       catch (err) { toastError(`已建任务「${task.name}」，读取终端失败，没有启动 Agent：`, err); continue; }
     }
-    void hintSetup(repos);
+    void hintSetup(repos, hostID);
     const text = `已建任务「${task.name}」（页面重新载入前已在后台建好）${e.after ? `；「${e.after}」没有确认完成，请在任务里重做` : ''}`;
-    await followUp({ workspace: ws }, { text, ctx: taskKey(task.name), background: true, agents: missing, start: async () => launchTaskAgents(task.name, repos, e.launch, { skip: await started() }) });
+    await followUp({ workspace: ws }, { hostID, text, ctx: taskKey(task.name), background: true, agents: missing, start: (target, recheck) => launchTaskAgents(task.name, repos, e.launch, { target, skip, nonce: e.nonce, recheck }) });
   }
 }
-// Once, when the first workspace view is ready after a page load.
-const offResume = bus.on('workspace', () => { offResume?.(); if (pendingList().length) void resumePending(); });
+// Recover only requests inherited at load, once on their original host.
+// A host switch emits an intermediate workspace event without a selection.
+function recoverPending() {
+  const inherited = new Map();
+  const recent = recentPending();
+  for (const entry of recent) {
+    if (!inherited.has(entry.hostID)) inherited.set(entry.hostID, []);
+    inherited.get(entry.hostID).push(entry);
+  }
+  if (recent.length !== pendingList().length) savePending(recent);
+  if (inherited.size) {
+    const offResume = bus.on('workspace', () => {
+      if (!app.wsId) return;
+      const hostID = activeHostID();
+      const list = inherited.get(hostID);
+      if (!list) return;
+      inherited.delete(hostID);
+      if (!inherited.size) { offResume(); clearTimeout(expire); }
+      const fresh = list.filter(e => Date.now() - e.at < PENDING_FOR);
+      if (fresh.length !== list.length) savePending(recentPending());
+      if (fresh.length) void resumePending(hostID, fresh);
+    });
+    const expire = setTimeout(() => {
+      offResume();
+      inherited.clear();
+      savePending(recentPending());
+    }, PENDING_FOR);
+  }
+}
+recoverPending();
 // FT128-03: each created worktree, named like the toast above, for the setup hint.
-const hintSetup = (created) => hintWorktreeSetup((created || []).map((x) => ({ path: x.path, name: x.name || basename(x.root || x.path) })));
+const hintSetup = (created, hostID) => hintWorktreeSetup(created.map((x) => ({ path: x.path, name: x.name || basename(x.root || x.path) })), hostID);
 function freshen(name, repos) {
   if (name) markFresh(taskKey(name));
   for (const x of repos || []) if (x.path) markFresh(rootKey(x.path));
@@ -219,11 +260,11 @@ function localChoice(progress, repos, failed, onChoose) {
 // roles and 「不启动」 too; the first row is #nt-cli and rows never changed by
 // hand follow it. preset ({profile, leader, autonomy}, FT33-01: the ＋ menu's
 // 「在新工作树里启动」) starts ticked with that CLI chosen.
-function agentFields({ single = false, repos = null, preset = null } = {}) {
-  const hostApi = apiFor(activeHostID());
+function agentFields({ hostID, single = false, repos = null, preset = null }) {
+  const hostApi = apiFor(hostID);
   const on = h('input', { type: 'checkbox', id: 'nt-agents', checked: !!preset });
   const prompt = h('textarea.text', { id: 'nt-prompt', rows: '3', placeholder: single ? '可选：发给这个 Agent 的需求，会附上任务其他仓库的 worktree 路径' : '可选：发给每个 Agent 的需求，会附上其他仓库的 worktree 路径', spellcheck: 'false' });
-  let profiles = cachedProfiles(), roles = [];
+  let profiles = cachedProfiles(hostID), roles = [];
   const fill = (cli) => {
     const keep = cli.value;
     const recent = recentCLIs();
@@ -287,7 +328,7 @@ function agentFields({ single = false, repos = null, preset = null } = {}) {
     more.hidden = !on.checked;
     if (on.checked && !refreshed) {
       refreshed = true;
-      refreshProfiles().then((p) => { profiles = p; refill(); }, () => { if (!profiles) { profiles = []; refill(); } });
+      refreshProfiles(hostID).then((p) => { profiles = p; refill(); }, () => { if (!profiles) { profiles = []; refill(); } });
       if (repos) hostApi.roles().then((r) => { roles = r.roles || []; refill(); }, () => {}); // no table: no role options
     }
   };
@@ -322,17 +363,53 @@ function agentFields({ single = false, repos = null, preset = null } = {}) {
 // already have one (FT134-02: a reloaded page finishing). One batch per task:
 // failed initialisations get one summary instead of one notice each (FT72-03).
 // leader and autonomy come from the ＋ menu's 「在新工作树里启动」 (FT33-01, FT8-03).
-export async function launchTaskAgents(task, repos, { profiles, text, requirement, leader = false, autonomy = 'full', budget = null, codexContext = undefined }, { skip = new Set() } = {}) {
+export async function launchTaskAgents(task, repos, launch, { skip = new Set(), target = focusRef(), nonce, recheck } = {}) {
+  const { profiles, text, requirement, leader = false, autonomy = 'full', budget = null, codexContext } = launch;
   const { all, starts: planned } = taskLaunches(repos.map((x) => ({ name: x.name || basename(x.root || x.path), root: x.root, path: x.path })), profiles);
-  const starts = planned.filter((x) => !skip.has(x.path));
-  const batch = starts.length > 1 ? { task } : null;
-  const start = (x, tab) => newAgent(x.profile, x.path, { prompt: taskAgentPrompt({ task, repos: all, self: x.path, text, requirement }), ctx: taskKey(task), tab, leader, autonomy, batch, budget, ...(codexContext !== undefined ? { codexContext } : {}) });
+  const valid = () => stillFocused(target);
+  const ctx = taskKey(task);
+  if (recheck) {
+    const api = apiFor(target.hostID);
+    try {
+      const ws = (await api.workspaces()).find(w => w.id === target.wsID);
+      const current = ws?.tasks?.find(t => t.name === task);
+      if (!current || nonce && current.nonce !== nonce || planned.some(x => !current.roots.includes(x.path))) {
+        toast(`任务「${task}」的工作树已变化，未继续启动 Agent`, 'warn');
+        return [];
+      }
+      for (const path of await runningPaths(api, ws.id, current.roots)) skip.add(path);
+    } catch (err) { toastError('检查工作树和已有 Agent 失败：', err); return []; }
+  }
+  const starts = planned.filter(x => !skip.has(x.path));
   if (!starts.length) return [];
+  const batch = starts.length > 1 ? { task } : null;
+  const paused = new Set();
+  const start = async (x, tab) => {
+    let accepted = false;
+    const result = valid() && await newAgent(x.profile, x.path, {
+      prompt: taskAgentPrompt({ task, repos: all, self: x.path, text, requirement }),
+      ctx, tab, leader, autonomy, batch, budget, codexContext, valid, onAccepted: () => { accepted = true; },
+    });
+    if (!result && !accepted && !valid()) paused.add(x.path);
+    return result;
+  };
   const first = await start(starts[0], '');
-  const tab = first?.pending ? 'tab-launch-' + first.pending : first && typeof first === 'object' && first.id ? 'tab-' + first.id : '';
+  const tab = first?.pending ? 'tab-launch-' + first.pending : first?.id ? 'tab-' + first.id : '';
   const rest = await Promise.all(starts.slice(1).map((x, i) => new Promise((resolve) => setTimeout(resolve, i * AGENT_STAGGER_MS))
     .then(() => start(x, tab))));
+  if (paused.size) {
+    const done = new Set(planned.map(x => x.path).filter(path => !paused.has(path)));
+    const resume = () => launchTaskAgents(task, repos, launch, { target, nonce, skip: done, recheck: true });
+    toast(`「${task}」还有 ${paused.size} 个 Agent 没启动`, 'err', {
+      action: { label: '切过去并启动', run: () => bus.emit('open-in-workspace', { hostID: target.hostID, ws: target.wsID, ctx, then: resume }) },
+    });
+  }
   return [first, ...rest];
+}
+
+async function runningPaths(api, ws, roots) {
+  const [terminals, launches] = await Promise.all([api.terminals(ws), api.launches(ws)]);
+  return startedPaths(terminals, launches, roots);
 }
 
 // WF-01: 「添加仓库…」 can start one Agent in the added worktree; its prompt
@@ -408,6 +485,7 @@ function checkoutField(hostApi, repoPaths) {
 // repository with an automatic name and the chosen CLI).
 export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', requirement: preReq = '', after = null, agent: preAgent = null } = {}) {
   if (!ws) return false;
+  const hostID = ws.hostID || activeHostID();
   const all = taskRepos(ws);
   const name = h('input.text.code', { id: 'nt-name', placeholder: '例如 feat-billing', spellcheck: 'false', autocomplete: 'off' });
   name.value = preName;
@@ -420,9 +498,9 @@ export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', r
   const err = h('div.error-text', { role: 'alert' });
   const suggest = h('div.suggest', { hidden: true });
   const progress = baseProgress(all, wsApi(ws));
-  const agents = agentFields({ repos: { paths: () => picker.selected(), name: (p) => repoName(all.find((r) => r.path === p) || { path: p }) }, preset: preAgent });
-  const recentBases = baseChips(base, () => picker.selected());
-  let launch = null, created = null;
+  const agents = agentFields({ hostID, repos: { paths: () => picker.selected(), name: (p) => repoName(all.find((r) => r.path === p) || { path: p }) }, preset: preAgent });
+  const recentBases = baseChips(base, () => picker.selected(), hostID);
+  let launch = null, created = null, nonce;
   const finish = async (btn) => {
     btn.disabled = true; btn.textContent = `正在${after.label}…`;
     try { await after.run(created); return created; }
@@ -447,15 +525,15 @@ export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', r
   const settle = async (result, { background = false } = {}) => {
     if (settled) return;
     settled = true;
-    dropPending(ws.id, result.name);
-    freshen(result.name, result.repos);
+    dropPending(nonce);
+    if (hostFocused(hostID)) freshen(result.name, result.repos);
     const repos = result.repos || [];
-    void hintSetup(repos);
+    void hintSetup(repos, hostID);
     // WF-FF: one line about the local default branch, said only when a
     // repository attempted it; the create itself never waits for it.
     const ff = fastForwardLine(progress.results, repos.map((x) => x.root), (p) => repoName(all.find((r) => r.path === p) || { path: p }));
-    await followUp(result, { text: `已建任务「${result.name}」：${bases(repos)}${ff ? `。${ff}` : ''}`, ctx: taskKey(result.name), background,
-      agents: agentStarts(repos, launch).length, start: () => launchTaskAgents(result.name, repos, launch) });
+    await followUp(result, { hostID, text: `已建任务「${result.name}」：${bases(repos)}${ff ? `。${ff}` : ''}`, ctx: taskKey(result.name), background,
+      agents: agentStarts(repos, launch).length, start: (target, recheck) => launchTaskAgents(result.name, repos, launch, { target, nonce, recheck }) });
   };
   let form, dlg = null;
   const result = await modal({
@@ -505,19 +583,19 @@ export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', r
         try {
           const requirement = parseRequirement(reqField.value);
           // getRandomValues, not randomUUID: the page may be served over plain http.
-          const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
-          notePending({ ws: ws.id, name: n, nonce, launch: agent ? { ...agent, requirement } : null, after: after?.label || '', at: Date.now() });
-          const res = await wsApi(ws).createTask(ws.id, { name: n, repos, nonce, ...(b ? { base: b } : {}), ...(Object.keys(chosen).length ? { bases: chosen } : {}), ...(requirement ? { requirement } : {}), ...pick.body });
+          nonce = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+          notePending({ hostID, ws: ws.id, name: n, nonce, launch: agent ? { ...agent, requirement } : null, after: after?.label || '', at: Date.now() });
+          const res = await apiFor(hostID).createTask(ws.id, { name: n, repos, nonce, ...(b ? { base: b } : {}), ...(Object.keys(chosen).length ? { bases: chosen } : {}), ...(requirement ? { requirement } : {}), ...pick.body });
           launch = agent && { ...agent, requirement };
-          if (b) rememberBase(repos, b);
+          if (b) rememberBase(repos, b, hostID);
           if (!after) return res;
           created = res;
           for (const x of form.querySelectorAll('input, textarea, select, button')) x.disabled = true;
-          bus.emit('workspace-updated', { ws: res.workspace });
+          if (hostFocused(hostID)) bus.emit('workspace-updated', { ws: res.workspace });
           return finish(btn);
         }
         catch (e) {
-          dropPending(ws.id, n);
+          dropPending(nonce);
           showError(err, e);
           const sug = e instanceof ApiError && e.status === 409 && typeof e.body?.suggestion === 'string' ? e.body.suggestion : '';
           if (sug) { // retired or taken: offer the free name loomd suggests
@@ -539,6 +617,7 @@ export async function newTaskDialog(ws, { repos: pre = [], name: preName = '', r
 
 export async function addRepoDialog(ws, task) {
   if (!ws) return false;
+  const hostID = ws.hostID || activeHostID();
   const inTask = new Set((ws.tasks || []).find((t) => t.name === task)?.roots.map((p) => ws.roots.find((r) => r.path === p)?.repo).filter(Boolean));
   const free = taskRepos(ws).filter((r) => !inTask.has(r.repo));
   const picker = repoPicker(free, { multi: false, label: '要加入的仓库' });
@@ -547,8 +626,8 @@ export async function addRepoDialog(ws, task) {
   const err = h('div.error-text', { role: 'alert' });
   const suggest = h('div.suggest', { hidden: true });
   const progress = baseProgress(free, wsApi(ws));
-  const agents = agentFields({ single: true });
-  const recentBases = baseChips(base, () => picker.selected());
+  const agents = agentFields({ hostID, single: true });
+  const recentBases = baseChips(base, () => picker.selected(), hostID);
   let launch = null;
   picker.el.addEventListener('change', progress.reset);
   picker.el.addEventListener('change', recentBases.paint);
@@ -556,12 +635,12 @@ export async function addRepoDialog(ws, task) {
   recentBases.paint();
   void checkout.load();
   const added = async (result, { background = false } = {}) => {
-    freshen(null, result.repos);
+    if (hostFocused(hostID)) freshen(null, result.repos);
     const repos = result.repos || [];
-    void hintSetup(repos);
+    void hintSetup(repos, hostID);
     const ff = fastForwardLine(progress.results, repos.map((x) => x.root), (p) => repoName(free.find((r) => r.path === p) || { path: p }));
-    await followUp(result, { text: `已把 ${bases(repos)} 加入任务「${task}」${ff ? `。${ff}` : ''}`, ctx: repos[0]?.path ? rootKey(repos[0].path) : taskKey(task), background,
-      agents: launch ? repos.length : 0, start: () => launchAddedRepoAgent(app.ws, task, repos, launch) });
+    await followUp(result, { hostID, text: `已把 ${bases(repos)} 加入任务「${task}」${ff ? `。${ff}` : ''}`, ctx: repos[0]?.path ? rootKey(repos[0].path) : taskKey(task), background,
+      agents: launch ? repos.length : 0, start: target => stillFocused(target) && launchAddedRepoAgent(app.ws, task, repos, launch) });
   };
   const result = await modal({
     title: `给任务「${task}」添加仓库`, onLate: (r, late) => { if (r?.name) added(r, late); },
@@ -596,7 +675,7 @@ export async function addRepoDialog(ws, task) {
           b = got.bases[repo] || '';
         }
         btn.textContent = '正在创建 worktree…';
-        try { const res = await wsApi(ws).addTaskRepo(ws.id, task, { repo, ...(b ? { base: b } : {}), ...pick.body }); launch = agent; if (typed) rememberBase([repo], typed); return res; }
+        try { const res = await apiFor(hostID).addTaskRepo(ws.id, task, { repo, ...(b ? { base: b } : {}), ...pick.body }); launch = agent; if (typed) rememberBase([repo], typed, hostID); return res; }
         catch (e) { showError(err, e); btn.disabled = false; btn.textContent = '添加'; return false; }
       } },
     ],
@@ -608,9 +687,12 @@ export async function addRepoDialog(ws, task) {
 // The read-only summary of what is not committed, then confirm.
 export async function deleteTaskDialog(ws, task) {
   if (!ws) return false;
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   let ch;
-  try { ch = await wsApi(ws).taskChanges(ws.id, task); }
-  catch (e) { toastError('读取任务改动失败：', e); return false; }
+  try { ch = await hostApi.taskChanges(ws.id, task); }
+  catch (e) { if (hostFocused(hostID)) toastError('读取任务改动失败：', e); return false; }
+  if (!hostFocused(hostID)) return false;
   const wts = ch?.worktrees || [];
   const dirty = wts.filter((w) => w.count > 0 || w.ahead > 0 || w.error);
   const list = h('ul.task-changes', { 'aria-label': '各 worktree 的未提交改动' }, wts.map((w) => h('li',
@@ -623,8 +705,12 @@ export async function deleteTaskDialog(ws, task) {
   // still runs (page data, read at open), offer to look first or to end those
   // Agents; nothing is ended unless the user picks that.
   const ctxs = new Set([taskKey(task), ...((ws.tasks || []).find((t) => t.name === task)?.roots || []).map(rootKey)]);
-  const cards = ws.id === app.wsId ? [...app.agents.values()] : app.agentsByWs.get(ws.id) || [];
-  const run = retireRunning(ctxs, cards, ws.id === app.wsId ? app.terms : new Map());
+  const focused = isFocusedWs(ws);
+  const hostAgents = typeof app.agents?.bound === 'function' ? app.agents.bound(hostID) : app.agents;
+  const hostAgentsByWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const hostTerms = typeof app.terms?.bound === 'function' ? app.terms.bound(hostID) : app.terms;
+  const cards = focused ? [...hostAgents.values()] : hostAgentsByWs.get(ws.id) || [];
+  const run = retireRunning(ctxs, cards, focused ? hostTerms : new Map());
   const running = run.agents.length || run.shells ? h('div.retire-running', { role: 'note' },
     h('p', { class: run.busy ? 'warn-text' : 'muted' }, run.busy ? `还在运行：${run.agents.length} 个 Agent，其中 ${run.busy} 个在工作或等你确认。退役后它们继续运行，侧栏默认不再显示。` : '还在运行：'),
     h('ul.task-changes', { 'aria-label': '还在运行的 Agent' }, run.agents.map((a) => h('li', h('div.tc-head', icon('terminal'), h('b', a.title), h('span', { class: a.busy ? 'warn-text' : 'muted' }, a.state))))),
@@ -640,20 +726,32 @@ export async function deleteTaskDialog(ws, task) {
       ...(run.busy ? [{ label: '先去看看', value: 'look' }, { label: `先结束这 ${ending} 个 Agent 再退役`, value: 'end', danger: true }] : []),
       { label: run.busy ? '退役（保留 Agent）' : '退役任务分组', value: true, danger: true }],
   });
-  if (ok === 'look') { bus.emit('want-context', taskKey(task)); return true; }
+  if (ok === 'look') {
+    if (isFocusedWs(ws)) bus.emit('want-context', taskKey(task));
+    else bus.emit('open-in-workspace', { hostID, ws: ws.id, ctx: taskKey(task) });
+    return true;
+  }
   if (ok !== true && ok !== 'end') return true;
   if (ok === 'end') {
     const left = [];
-    for (const a of run.agents) if (!(await endTerminal(a.terminal))) left.push(a.title);
+    for (const a of run.agents) if (!(await endTerminal(a.terminal, { hostID }))) left.push(a.title);
     if (left.length) { toast(`没有退役：${left.join('、')} 没能结束`, 'err'); return true; }
   }
   try {
-    const res = await wsApi(ws).deleteTask(ws.id, task);
+    const res = await hostApi.deleteTask(ws.id, task);
     const kept = ok === true && run.agents.length;
     const undo = { label: '撤销', run: () => undoRetire(ws, [task]) };
+    const showRetired = {
+      label: '显示已退役任务',
+      run: () => bus.emit('open-in-workspace', {
+        hostID,
+        ws: ws.id,
+        then: () => import('./sidebar.js').then((m) => m.openDirectories(app.ws, { retired: true })),
+      }),
+    };
     toast(kept ? `已退役项目任务「${task}」，${kept} 个 Agent 仍在运行` : `已退役项目任务「${task}」`, '',
-      { action: kept ? [undo, { label: '显示已退役任务', run: () => import('./sidebar.js').then((m) => m.openDirectories(app.ws, { retired: true })) }] : undo });
-    await applied(res);
+      { action: kept ? [undo, showRetired] : undo });
+    await applied(res, null, hostID);
   } catch (e) { toastError('退役任务失败：', e); }
   return true;
 }
@@ -668,34 +766,59 @@ export async function deleteTaskDialog(ws, task) {
 //     read; the summary says so apart from 「还差」 (FT103-01).
 export const progressExtras = [];
 
-const openCore = (cell, w, task) => {
+const openCore = (cell, w, ws, hostID = ws?.hostID || activeHostID()) => {
   const key = rootKey(w.root);
-  if (cell.key === 'changes') return import('./review.js').then((m) => m.reviewWorktree(key));
-  if (cell.key === 'base') return import('./review.js').then((m) => m.reviewTask(key));
-  if (cell.key === 'push') { bus.emit('want-context', key); return newTerminal(w.root); }
-  if (cell.key === 'agent' && cell.terminal) { if (!focusTerminal(cell.terminal) && cell.context) bus.emit('want-context', cell.context); return null; }
-  return null;
+  const target = { hostID, wsID: ws?.id };
+  const runInWorkspace = () => {
+    if (!stillFocused(target)) return null;
+    if (cell.key === 'changes') return import('./review.js').then((m) => (stillFocused(target) ? m.reviewWorktree(key) : false));
+    if (cell.key === 'base') return import('./review.js').then((m) => (stillFocused(target) ? m.reviewTask(key) : false));
+    if (cell.key === 'push') {
+      if (app.ui.ctx !== key) bus.emit('want-context', key);
+      if (!stillFocused(target) || app.ui.ctx !== key) return false;
+      return newTerminal(w.root);
+    }
+    if (cell.key === 'agent' && cell.terminal) {
+      if (!focusTerminal(cell.terminal) && cell.context) bus.emit('want-context', cell.context);
+      return null;
+    }
+    return null;
+  };
+  if (stillFocused(target)) return runInWorkspace();
+  bus.emit('open-in-workspace', {
+    hostID,
+    ws: ws.id,
+    ctx: cell.key === 'agent' ? (cell.context || key) : key,
+    then: () => { if (stillFocused(target)) runInWorkspace(); },
+  });
+  return true;
 };
 
 export async function taskProgressDialog(ws, task) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
   if (!ws) return false;
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   let ch;
   try { ch = await hostApi.taskChanges(ws.id, task); }
-  catch (e) { toastError('读取任务进度失败：', e); return false; }
+  catch (e) { if (hostFocused(hostID)) toastError('读取任务进度失败：', e); return false; }
+  if (!hostFocused(hostID)) return false;
   let ctl = null;
   // Added cells in the order work happens: check, build, then MR; unknown keys last.
   const rank = (c) => { const i = ['check', 'scm', 'mr'].indexOf(c.key); return i < 0 ? 9 : i; };
   // An extra may need one read first (FT103-01: badges never fetched yet).
   const extras = async (root) => (await Promise.all(progressExtras.map((fn) => fn(ws, root)))).filter(Boolean).sort((a, b) => rank(a) - rank(b));
   // FT103-02: first, what the checkout's Agent is doing (page data).
-  const cards = ws.id === app.wsId ? [...app.agents.values()] : [];
+  const focused = isFocusedWs(ws);
+  const hostAgents = typeof app.agents?.bound === 'function' ? app.agents.bound(hostID) : app.agents;
+  const hostTerms = typeof app.terms?.bound === 'function' ? app.terms.bound(hostID) : app.terms;
+  const cards = focused ? [...hostAgents.values()] : [];
   const rows = await Promise.all((ch?.worktrees || []).map(async (w) => ({ w, name: w.name || basename(w.root),
-    cells: [...(ws.id === app.wsId ? [progressAgentCell(cards, w.root, app.terms)] : []), ...progressCells(w), ...(await extras(w.root))] })));
+    cells: [...(focused ? [progressAgentCell(cards, w.root, hostTerms)] : []), ...progressCells(w), ...(await extras(w.root))] })));
+  if (!hostFocused(hostID)) return false;
   const cell = (c, w) => {
-    const act = c.onClick || ((['changes', 'base', 'push'].includes(c.key) && !w.error) || (c.key === 'agent' && c.terminal) ? () => openCore(c, w, task) : null);
+    const act = c.onClick || ((['changes', 'base', 'push'].includes(c.key) && !w.error) || (c.key === 'agent' && c.terminal) ? () => openCore(c, w, ws, hostID) : null);
     const attrs = { dataset: { key: c.key, tone: c.tone || 'none' }, title: c.title || '' };
-    return act ? h('button.tp-cell', { ...attrs, type: 'button', onclick: () => { ctl?.close(null); act(); } }, c.text) : h('span.tp-cell', attrs, c.text);
+    return act ? h('button.tp-cell', { ...attrs, type: 'button', onclick: () => { ctl?.close(null, { restoreFocus: false }); act(); } }, c.text) : h('span.tp-cell', attrs, c.text);
   };
   const table = h('div.tp-rows', { role: 'list', 'aria-label': '各仓库进度' }, rows.map((r) => h('div.tp-row', { role: 'listitem' },
     h('span.tp-name', { title: r.w.root }, icon('repo'), r.name, r.w.branch ? h('small', r.w.branch) : null),
@@ -727,8 +850,10 @@ function currentTask() {
 // dialog, each task's worktrees are read first; one with uncommitted or
 // unpushed work (or that could not be read) is marked and starts unticked.
 export async function retireTasksDialog(ws, names) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   const changes = await Promise.all(names.map((n) => hostApi.taskChanges(ws.id, n).then((c) => ({ c }), (e) => ({ e }))));
+  if (!hostFocused(hostID)) return false;
   const notes = changes.map(({ c, e }) => (e ? `读取改动失败：${errorLine(e)}` : leftoverText(c?.worktrees || [])));
   const boxes = names.map((n, i) => h('input', { type: 'checkbox', checked: !notes[i] || undefined, value: n, 'aria-label': `退役 ${n}` }));
   const ok = await modal({
@@ -749,14 +874,15 @@ export async function retireTasksDialog(ws, names) {
   const done = retired.length;
   toast(failed.length ? `已退役 ${done} 个；${failed.length} 个失败：${failed.join('；')}` : `已退役 ${done} 个任务`, failed.length ? 'err' : '',
     done ? { action: { label: '撤销', run: () => undoRetire(ws, retired) } } : undefined);
-  if (last) await applied(last);
+  if (last) await applied(last, null, hostID);
   return true;
 }
 
 // FT136-02: 「撤销」 on a retire toast restores what that retire hid, each
 // through the same request as 「取消退役」, and says so in one line.
 async function undoRetire(ws, names) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   const back = [], partial = [], failed = [];
   let last = null;
   for (const n of names) {
@@ -770,7 +896,7 @@ async function undoRetire(ws, names) {
     partial.length ? `${partial.join('、')} 有仓库的 worktree 已不在，只恢复剩下的` : '',
     failed.length ? `${failed.length} 个没恢复：${failed.join('；')}` : ''].filter(Boolean).join('，');
   toast(text, failed.length ? 'err' : partial.length ? 'warn' : '');
-  if (last) await applied(last);
+  if (last) await applied(last, null, hostID);
 }
 
 // What a task still holds that is not on the remote, in words ('' = none).
@@ -784,7 +910,8 @@ function leftoverText(worktrees) {
 // FT46-04: a retired task comes back where it was; worktrees that are gone
 // are named, the rest return.
 export async function restoreTask(ws, task) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   let res;
   try { res = await hostApi.restoreTask(ws.id, task); }
   catch (e) { toastError('取消退役失败：', e); return false; }
@@ -794,12 +921,13 @@ export async function restoreTask(ws, task) {
   const { text, saved } = restoreNotice(task, missing, res?.rescued);
   const rebuild = saved.length ? { label: '从保存的提交重建', run: () => rebuildFromRescued(ws, task, saved) } : null;
   toast(text, missing.length ? 'warn' : '', rebuild ? { action: rebuild } : undefined);
-  await applied(res, taskKey(task));
+  await applied(res, taskKey(task), hostID);
   return true;
 }
 
 async function rebuildFromRescued(ws, task, saved) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   let done = 0;
   for (const { path, r } of saved) {
     try {
@@ -809,7 +937,12 @@ async function rebuildFromRescued(ws, task, saved) {
   }
   if (done) {
     toast(`已从保存的提交重建 ${done} 个 worktree`);
-    try { await refreshProjectViews(); bus.emit('workspace-updated', { ws: app.ws, ctx: taskKey(task) }); } catch { /* the next frame reads again */ }
+    if (hostFocused(hostID)) {
+      try {
+        await refreshProjectViews();
+        if (hostFocused(hostID) && app.wsId === ws.id) bus.emit('workspace-updated', { ws: app.ws, ctx: taskKey(task) });
+      } catch { /* the next frame reads again */ }
+    }
   }
 }
 
@@ -825,13 +958,14 @@ function requirementItems(ws, it) {
   const shown = req || requirementSources.map((fn) => fn(ws, it.name)).find(Boolean) || null;
   const items = [];
   if (shown) items.push({ header: '需求：' + requirementLine(shown, 60), title: requirementText(shown) });
-  if (shown?.url) items.push({ label: '打开需求链接', icon: 'link', title: shown.url, onClick: () => bus.emit('open-url', { url: shown.url, ctx: it.key }) });
+  if (shown?.url) items.push({ label: '打开需求链接', icon: 'link', title: shown.url, onClick: () => bus.emit('open-url', { url: shown.url, force: 'primary', ctx: it.key, hostID: ws.hostID || activeHostID() }) });
   items.push({ label: req ? '编辑需求…' : '填写需求…', icon: 'edit', onClick: () => editRequirementDialog(ws, it.name, req) });
   return items;
 }
 
 export async function editRequirementDialog(ws, task, req) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   const field = h('textarea.text', { id: 'tr-req', rows: '4', spellcheck: 'false', placeholder: '一段文字或链接；清空后保存即删除' });
   field.value = requirementText(req);
   const err = h('div.error-text', { role: 'alert' });
@@ -839,7 +973,7 @@ export async function editRequirementDialog(ws, task, req) {
   const saved = async (res) => {
     if (!res?.workspace) return false;
     toast(parseRequirement(field.value) ? `已保存任务「${task}」的需求` : `已清除任务「${task}」的需求`);
-    await applied(res);
+    await applied(res, null, hostID);
     return true;
   };
   const res = await modal({
@@ -860,7 +994,8 @@ export async function editRequirementDialog(ws, task, req) {
 // 「归入任务…」 (FT105-01): put one worktree into another task; only the
 // grouping changes, never a directory or a branch.
 async function taskOfDialog(ws, path) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   const c = taskOfChoices(ws, path);
   if (!c?.targets.length) { toast('没有可以归入的其它任务', 'warn'); return; }
   const select = h('select.text', { id: 'task-of-target', 'aria-label': '归入的任务' }, c.targets.map((n) => h('option', { value: n }, n)));
@@ -873,14 +1008,15 @@ async function taskOfDialog(ws, path) {
       try { return await hostApi.setTaskOf(ws.id, { path, task: select.value }); } catch (e) { showError(err, e); return false; }
     } }],
   });
-  if (res?.workspace) { toast(`已归入任务「${select.value}」`); await applied(res, taskKey(select.value)); }
+  if (res?.workspace) { toast(`已归入任务「${select.value}」`); await applied(res, taskKey(select.value), hostID); }
 }
 async function taskOfMoveOut(ws, path, task) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
+  const hostID = ws.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
   try {
     const res = await hostApi.setTaskOf(ws.id, { path, task });
     toast('已移出任务');
-    await applied(res, rootKey(path));
+    await applied(res, rootKey(path), hostID);
   } catch (e) { toastError('移出任务失败：', e); }
 }
 

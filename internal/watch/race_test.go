@@ -21,11 +21,10 @@ func TestRefreshGitWatchesDoesNotRaceWithClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := &root{
-			path:    filepath.Join(gitDir, strconv.Itoa(i)),
-			gitDir:  gitDir,
-			ignored: map[string]bool{},
-			files:   map[string]struct{}{},
-			ready:   make(chan struct{}),
+			path:   filepath.Join(gitDir, strconv.Itoa(i)),
+			gitDir: gitDir,
+			files:  map[string]struct{}{},
+			ready:  make(chan struct{}),
 		}
 		h.mu.Lock()
 		h.fs = w

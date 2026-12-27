@@ -37,7 +37,8 @@ func ArgoCLITargets(profiles []model.Profile) ([]ArgoCLITarget, []ArgoCLIProblem
 	problems := []ArgoCLIProblem{}
 	agents := []string{}
 	for _, p := range profiles {
-		if p.Hidden || p.Engine != "claude" && p.Engine != "codex" && p.Engine != "gemini" {
+		cli := providers.SkillCLI(p)
+		if p.Hidden || cli == "" {
 			continue
 		}
 		name := p.Name
@@ -49,13 +50,13 @@ func ArgoCLITargets(profiles []model.Profile) ([]ArgoCLITarget, []ArgoCLIProblem
 			problems = append(problems, ArgoCLIProblem{Profile: name, Reason: providers.EffectiveHomeError(p).Error()})
 			continue
 		}
-		target, err := ResolveTarget(Target{Scope: "global", CLI: p.Engine, Root: filepath.Join(home, "skills"), Profile: name})
+		target, err := ResolveTarget(Target{Scope: "global", CLI: cli, Root: filepath.Join(home, "skills"), Profile: name})
 		if err != nil {
 			problems = append(problems, ArgoCLIProblem{Profile: name, Reason: fmt.Sprintf("解析技能目录：%v", err)})
 			continue
 		}
 		candidates = append(candidates, ArgoCLITarget{Target: target, Profiles: []string{name}})
-		if p.Engine == "codex" || p.Engine == "gemini" {
+		if cli == "codex" || cli == "gemini" {
 			agents = append(agents, name)
 		}
 	}

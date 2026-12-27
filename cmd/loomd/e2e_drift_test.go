@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 type driftView struct {
@@ -65,6 +68,21 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	if c := e.api("POST", "/api/terminals", map[string]any{"ws": ws.ID, "cwd": project, "command": []string{"/bin/sh"}}, &tm); c != 200 {
 		t.Fatalf("terminal %d", c)
 	}
+	// Record stateful shell variable and shell OS PID BEFORE upgrading.
+	conn := e.attach(tm.ID)
+	conn.Write(context.Background(), websocket.MessageBinary, []byte("export DRIFT_STATE=LOSSLESS_OK_77; echo $$ > shell.pid; echo marker-before-upgrade\n"))
+	screenUntil(t, conn, "marker-before-upgrade")
+	conn.CloseNow()
+	var shellPID int
+	waitUntil(t, 5*time.Second, "shell.pid written", func() bool {
+		raw, rerr := os.ReadFile(filepath.Join(project, "shell.pid"))
+		if rerr != nil {
+			return false
+		}
+		shellPID, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		return shellPID > 0
+	})
+
 	// An upgrade in place: a new file at the same path, then serve restarts.
 	b, err := os.ReadFile(e.bin)
 	if err != nil {
@@ -83,27 +101,45 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	if got := e.components(); got["serve"] != 1 || got["supervise"] != 0 || got["ptyd"] != 0 {
 		t.Fatalf("after the upgrade: %v", got)
 	}
+	var dv driftView
+	if c := e.api(http.MethodGet, "/api/components", nil, &dv); c != 200 {
+		t.Fatalf("get components %d", c)
+	}
+	sawHot := false
+	for _, comp := range dv.Components {
+		if comp.Name == "ptyd" && comp.Restart == "hot" {
+			sawHot = true
+		}
+	}
+	if !sawHot {
+		t.Fatalf("expected ptyd restart=\"hot\" in /api/components, got %+v", dv.Components)
+	}
 	var h struct{ Components []map[string]any }
 	if e.api(http.MethodGet, "/api/health", nil, &h); len(h.Components) < 3 {
 		t.Fatalf("health components %v", h.Components)
 	}
 
-	// ptyd waits while it holds a terminal.
+	// One-click lossless hot-restart upgrades ptyd WITHOUT closing the live terminal!
 	ptyd := e.ptydPID()
 	if c := e.api(http.MethodPost, "/api/components/ptyd/restart", nil, nil); c != 202 {
 		t.Fatalf("restart ptyd %d", c)
 	}
-	time.Sleep(12 * time.Second) // more than one board tick
-	if got := e.components(); got["ptyd"] != 2 || e.ptydPID() != ptyd {
-		t.Fatalf("ptyd restarted with a live terminal: %v", got)
-	}
-	if c := e.api(http.MethodDelete, "/api/terminals/"+tm.ID, nil, nil); c != 200 && c != 204 {
-		t.Fatalf("close terminal %d", c)
-	}
-	waitUntil(t, 40*time.Second, "ptyd on the new binary", func() bool { return e.components()["ptyd"] == 1 })
+	waitUntil(t, 30*time.Second, "ptyd lossless upgrade to new binary", func() bool { return e.components()["ptyd"] == 1 })
 	if e.ptydPID() == ptyd {
 		t.Fatal("ptyd pid unchanged")
 	}
+	// Verify the live terminal survived with Alive=true and the EXACT same shell OS PID and env state!
+	var survived struct {
+		ID    string `json:"id"`
+		Alive bool   `json:"alive"`
+	}
+	if c := e.api(http.MethodGet, "/api/terminals/"+tm.ID, nil, &survived); c != 200 || !survived.Alive {
+		t.Fatalf("terminal did not survive lossless ptyd restart: code=%d got=%+v", c, survived)
+	}
+	afterConn := e.attach(tm.ID)
+	afterConn.Write(context.Background(), websocket.MessageBinary, []byte("echo survived-$DRIFT_STATE-$$\n"))
+	screenUntil(t, afterConn, "survived-LOSSLESS_OK_77-"+strconv.Itoa(shellPID))
+	afterConn.CloseNow()
 
 	// The supervisor restarts with serve.
 	sup := e.supervisorPID()
@@ -118,6 +154,93 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	}
 	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != http.StatusConflict {
 		t.Fatalf("restart of a current component: %d", c)
+	}
+}
+
+// Regression: when argo serve --daemon is started from a shell carrying an
+// outer Argo's LOOM_TERMINAL_ID / LOOM_RUN_ID / LOOM_TASK_ID, spawnSupervisor
+// and runServeOptions must strip those caller identity variables immediately
+// so neither the supervisor/serve nor a subsequent daemon-spawned
+// `argo _restart-stack` helper carries stale caller claims into `cli.operator`.
+func TestE2EStackRestartWithInheritedOuterLoomEnv(t *testing.T) {
+	t.Parallel()
+	e := newE2E(t)
+	cleanEnv := append([]string(nil), e.env...)
+	e.env = append(append([]string(nil), cleanEnv...),
+		"LOOM_TERMINAL_ID=outer-terminal",
+		"LOOM_RUN_ID=outer-run",
+		"LOOM_TASK_ID=outer-task",
+	)
+	e.startDaemon()
+	e.env = cleanEnv
+
+	assertCleanCallerEnv := func(label string, pid int) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+		if err != nil {
+			return
+		}
+		for _, kv := range strings.Split(string(raw), "\x00") {
+			key, _, _ := strings.Cut(kv, "=")
+			if key == "LOOM_TERMINAL_ID" || key == "LOOM_RUN_ID" || key == "LOOM_TASK_ID" {
+				t.Fatalf("%s pid %d still inherited stripped env %q", label, pid, kv)
+			}
+		}
+	}
+	assertCleanCallerEnv("initial supervisor", e.supervisorPID())
+	assertCleanCallerEnv("initial serve", e.servePID())
+
+	out, err := e.loomd("token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.token = strings.TrimSpace(out)
+
+	// Upgrade binary in place and restart serve so supervise is stale.
+	b, err := os.ReadFile(e.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.bin+".new", b, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(e.bin+".new", e.bin); err != nil {
+		t.Fatal(err)
+	}
+	old := e.servePID()
+	syscall.Kill(old, syscall.SIGKILL)
+	e.waitServe(30*time.Second, func(pid int) bool { return pid != old })
+	waitUntil(t, 30*time.Second, "serve answers", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	if got := e.components(); got["serve"] != 1 || got["supervise"] != 0 {
+		t.Fatalf("after in-place upgrade: %v", got)
+	}
+	assertCleanCallerEnv("restarted serve before stack restart", e.servePID())
+
+	sup := e.supervisorPID()
+	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != http.StatusAccepted {
+		t.Fatalf("restart supervise %d", c)
+	}
+	waitUntil(t, 60*time.Second, "a new supervisor", func() bool { p := e.supervisorPID(); return p > 0 && p != sup })
+	waitUntil(t, 30*time.Second, "serve back", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	waitUntil(t, 60*time.Second, "the restart helper exits", func() bool { return !e.running("_restart-stack") })
+	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 {
+		t.Fatalf("after stack restart with inherited outer LOOM_* env: %v", got)
+	}
+	assertCleanCallerEnv("restarted supervisor", e.supervisorPID())
+	assertCleanCallerEnv("restarted serve", e.servePID())
+	var health struct {
+		Warnings []struct {
+			Component string `json:"component"`
+			Message   string `json:"message"`
+		} `json:"warnings"`
+	}
+	if c := e.api(http.MethodGet, "/api/health", nil, &health); c != http.StatusOK {
+		t.Fatalf("health %d", c)
+	}
+	for _, w := range health.Warnings {
+		if w.Component == "restart-stack" {
+			t.Fatalf("unexpected restart-stack warning: %+v", w)
+		}
 	}
 }
 

@@ -16,16 +16,16 @@ import (
 
 // On-disk format (all integers are varints):
 //
-//	"LOOMIDX\n" version root
+//	"LOOMIDX\n" version root device inode birth
 //	nStrings  { len bytes }...          string table, index 0 is ""
-//	nFiles    { path lang mtime size blob nSyms { name container kind line col }... }...
+//	nFiles    { path lang device inode mtime size ctime staged blob readState nSyms { name container kind line col }... }...
 //	crc32(IEEE) of everything before, 4 bytes little endian
 //
-// Strings are referenced by table index. formatVersion must change whenever
-// the encoding or any extractor changes, so stale caches are rebuilt.
+// Strings are referenced by table index. Bump formatVersion on any encoding
+// or extractor change so stale caches are rebuilt.
 const (
 	storeMagic    = "LOOMIDX\n"
-	formatVersion = 2
+	formatVersion = 8
 	storeFile     = "index.bin"
 )
 
@@ -33,6 +33,18 @@ const (
 func cachePath(cacheDir, root string) string {
 	sum := sha256.Sum256([]byte(root))
 	return filepath.Join(cacheDir, hex.EncodeToString(sum[:])[:16], storeFile)
+}
+
+// A checkout recreated at the same path can reuse the previous inode.
+// Birth time, where available, survives ordinary edits to directory entries.
+type directoryID struct{ dev, ino, birth uint64 }
+
+func directoryOf(root string) (directoryID, error) {
+	dir, err := statDirectory(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return directoryID{}, nil // a missing root has an empty listing
+	}
+	return dir, err
 }
 
 type strTable struct {
@@ -53,7 +65,7 @@ func (t *strTable) id(s string) uint64 {
 	return i
 }
 
-func encodeIndexParts(root string, files []*fileData) ([]string, []byte) {
+func encodeIndexParts(files []*fileData) ([]string, []byte) {
 	totalSyms := 0
 	for _, f := range files {
 		totalSyms += len(f.syms)
@@ -63,14 +75,19 @@ func encodeIndexParts(root string, files []*fileData) ([]string, []byte) {
 	idx := make(map[string]uint64, estStrs)
 	idx[""] = 0
 	t := strTable{idx: idx, list: list}
-	body := make([]byte, 0, 16+len(files)*24+totalSyms*12)
+	body := make([]byte, 0, 16+len(files)*40+totalSyms*12)
 	body = binary.AppendUvarint(body, uint64(len(files)))
 	for _, f := range files {
 		body = binary.AppendUvarint(body, t.id(f.path))
 		body = binary.AppendUvarint(body, t.id(string(f.lang)))
+		body = binary.AppendUvarint(body, f.dev)
+		body = binary.AppendUvarint(body, f.ino)
 		body = binary.AppendVarint(body, f.mtime)
 		body = binary.AppendVarint(body, f.size)
+		body = binary.AppendVarint(body, f.ctime)
+		body = binary.AppendUvarint(body, t.id(f.staged))
 		body = binary.AppendUvarint(body, t.id(f.blob))
+		body = append(body, byte(f.read.Load()))
 		body = binary.AppendUvarint(body, uint64(len(f.syms)))
 		for _, s := range f.syms {
 			body = binary.AppendUvarint(body, t.id(s.name))
@@ -83,24 +100,8 @@ func encodeIndexParts(root string, files []*fileData) ([]string, []byte) {
 	return t.list, body
 }
 
-func encodeIndex(root string, files []*fileData) []byte {
-	list, body := encodeIndexParts(root, files)
-	out := make([]byte, 0, len(body)+len(list)*12+64)
-	out = append(out, storeMagic...)
-	out = binary.AppendUvarint(out, formatVersion)
-	out = binary.AppendUvarint(out, uint64(len(root)))
-	out = append(out, root...)
-	out = binary.AppendUvarint(out, uint64(len(list)))
-	for _, s := range list {
-		out = binary.AppendUvarint(out, uint64(len(s)))
-		out = append(out, s...)
-	}
-	out = append(out, body...)
-	return binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out))
-}
-
-func writeIndexStream(w io.Writer, root string, files []*fileData) error {
-	list, body := encodeIndexParts(root, files)
+func writeIndexStream(w io.Writer, root string, dir directoryID, files []*fileData) error {
+	list, body := encodeIndexParts(files)
 	crc := crc32.NewIEEE()
 	mw := io.MultiWriter(w, crc)
 	var scratch [binary.MaxVarintLen64]byte
@@ -120,6 +121,11 @@ func writeIndexStream(w io.Writer, root string, files []*fileData) error {
 	}
 	if _, err := io.WriteString(mw, root); err != nil {
 		return err
+	}
+	for _, v := range [...]uint64{dir.dev, dir.ino, dir.birth} {
+		if err := writeUvarint(v); err != nil {
+			return err
+		}
 	}
 	if err := writeUvarint(uint64(len(list))); err != nil {
 		return err
@@ -195,9 +201,9 @@ func (d *decoder) byte1() byte {
 	return v[0]
 }
 
-// decodeIndex parses data written by encodeIndex for root. Any mismatch
+// decodeIndex parses data written by writeIndexStream for root. Any mismatch
 // (magic, version, root, checksum, truncation) returns errIncompatible.
-func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
+func decodeIndex(root string, dir directoryID, maxFileSize int64, data []byte) (map[string]*fileData, error) {
 	if len(data) < len(storeMagic)+4 || string(data[:len(storeMagic)]) != storeMagic {
 		return nil, errIncompatible
 	}
@@ -209,7 +215,11 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 	if d.uvarint() != formatVersion {
 		return nil, errIncompatible
 	}
-	if string(d.bytes(d.uvarint())) != root || d.err != nil {
+	if string(d.bytes(d.uvarint())) != root {
+		return nil, errIncompatible
+	}
+	cached := directoryID{dev: d.uvarint(), ino: d.uvarint(), birth: d.uvarint()}
+	if d.err != nil || cached != dir {
 		return nil, errIncompatible
 	}
 	nStr := d.uvarint()
@@ -277,7 +287,15 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 	}
 	files := make(map[string]*fileData, nFiles)
 	for i := uint64(0); i < nFiles && d.err == nil; i++ {
-		f := &fileData{path: str(), lang: Lang(str()), mtime: d.varint(), size: d.varint(), blob: str()}
+		f := &fileData{path: str(), lang: Lang(str())}
+		f.dev, f.ino = d.uvarint(), d.uvarint()
+		f.mtime, f.size, f.ctime = d.varint(), d.varint(), d.varint()
+		f.staged, f.blob = str(), str()
+		state := d.byte1()
+		if state > readRecent {
+			return nil, errIncompatible
+		}
+		f.read.Store(uint32(state))
 		n := d.uvarint()
 		if n > uint64(len(d.b)) {
 			return nil, errIncompatible
@@ -295,7 +313,9 @@ func decodeIndex(root string, data []byte) (map[string]*fileData, error) {
 			f.syms[k] = newEntry(name, cont, kind, int(line), int(col))
 			f.symBytes += uint64(len(name)+len(cont)) + symbolEstimateBytes
 		}
-		files[f.path] = f
+		if (state == readTooLarge) == (f.size > maxFileSize) {
+			files[f.path] = f
+		}
 	}
 	if d.err != nil {
 		return nil, d.err
@@ -318,12 +338,17 @@ func (x *rootIndex) load() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	files, err := decodeIndex(x.root, data)
+	dir, err := directoryOf(x.root)
+	if err != nil {
+		return false, err
+	}
+	files, err := decodeIndex(x.root, dir, x.cfg.maxFileSize, data)
 	if err != nil {
 		return false, nil
 	}
+	x.dir = dir
 	x.files = files
-	x.dirty = false
+	x.dirty, x.promoted = false, false
 	x.publish()
 	x.mu.Lock()
 	if x.state == StateIdle {
@@ -339,28 +364,31 @@ func (x *rootIndex) load() (bool, error) {
 // save writes the index atomically (temp file, fsync, rename) when it has
 // unsaved changes. Encoding and disk sync run outside opMu so incremental
 // file updates never stall behind index persistence.
-func (x *rootIndex) save() error {
+func (x *rootIndex) save(final bool) error {
 	x.saveMu.Lock()
 	defer x.saveMu.Unlock()
 	x.opMu.Lock()
-	if !x.dirty {
+	// A same-tick recheck alone needn't rewrite the cache on open. Fold
+	// it into the next save, or persist it once when releasing this root.
+	if !x.dirty && !(final && x.promoted) {
 		x.opMu.Unlock()
 		return nil
 	}
 	snap := x.snap.Load()
 	gen := x.dirtyGen
 	path := cachePath(x.cfg.cacheDir, x.root)
-	root := x.root
+	root, dir := x.root, x.dir
 	x.opMu.Unlock()
 
+	x.recheckRecent(snap)
 	if err := writeAtomicStream(path, func(w io.Writer) error {
-		return writeIndexStream(w, root, snap.files)
+		return writeIndexStream(w, root, dir, snap.files)
 	}); err != nil {
 		return fmt.Errorf("save index of %s: %w", root, err)
 	}
 	x.opMu.Lock()
 	if x.dirtyGen == gen {
-		x.dirty = false
+		x.dirty, x.promoted = false, false
 	}
 	x.opMu.Unlock()
 	return nil

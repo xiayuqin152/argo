@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -153,11 +154,9 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	rule := strings.Repeat("─", 40)
 	inputPath := filepath.Join(e.home, "input-"+m.ID)
 	// Simulate Claude's screen rendering [Image #1], [Image #2] as image pastes arrive!
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
 	var screenMu sync.Mutex
 	draftOnScreen := false
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		screenMu.Lock()
 		hasDraft := draftOnScreen
 		screenMu.Unlock()
@@ -175,7 +174,7 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 			line += "[Image #" + string(rune('0'+i)) + "] "
 		}
 		return ptyd.Screen{Lines: []string{rule, line, rule}, CursorX: utf8.RuneCountInString(line), CursorY: 1}, nil
-	}
+	}))
 
 	// 1. Pre-write draft refusal: auto queues without writing ANY byte to PTY.
 	screenMu.Lock()
@@ -275,7 +274,7 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	imgInt := "/tmp/interrupt.png"
 	oldInterrupt := interruptInput
 	t.Cleanup(func() { interruptInput = oldInterrupt })
-	interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte, _ func() error) error {
 		notificationHook(t, m, "Stop", nil)
 		return nil
 	}
@@ -309,6 +308,10 @@ func TestNativeImagesManagedClaudeAtomicDeliveryQueueSteerInterruptAndResume(t *
 	}
 	want4 := want3 + pasteStart + imgErr + " " + pasteEnd + pasteStart + "重试看图" + pasteEnd + "\r"
 	waitNotificationInput(t, e, m.ID, want4)
+	// A real retry starts a fresh turn. A Stop without an intervening
+	// UserPromptSubmit still belongs to the earlier failed prompt.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
 
 	// 7. Scheduled notBefore with images persists in queue-session.json Later and promotes cleanly.
 	imgSched := "/tmp/sched.png"
@@ -347,10 +350,9 @@ func TestNativeImagesManagedCodexBypassNativeDeliver(t *testing.T) {
 	if !strings.Contains(string(beforeQueueLog), "native text only") {
 		t.Fatalf("expected text-only in codex queueLog: %q", beforeQueueLog)
 	}
-	// Advance Codex turn revision so the next message delivers immediately rather than waiting on justSubmitted.
-	c.record("event_msg", map[string]any{"type": "task_started"})
+	c.startPrompt("native text only")
 	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Working })
-	c.record("event_msg", map[string]any{"type": "task_complete"})
+	c.record("event_msg", map[string]any{"type": "task_complete", "turn_id": "t1"})
 	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Done })
 
 	// Image + text MUST bypass `codex queue` and write directly to PTY!
@@ -385,12 +387,9 @@ func TestNativeImagesManagedErrPastedAndPostPasteUnknown(t *testing.T) {
 	rule := strings.Repeat("─", 40)
 	inputPath := filepath.Join(e.home, "input-"+m.ID)
 	permScreen := ptyd.Screen{Lines: []string{"Allow Bash?", "❯ 1. Yes", "  2. No"}, CursorX: 0, CursorY: 1}
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
-
 	var mu sync.Mutex
 	mode := "popup-before-enter"
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		mu.Lock()
 		cur := mode
 		mu.Unlock()
@@ -411,7 +410,7 @@ func TestNativeImagesManagedErrPastedAndPostPasteUnknown(t *testing.T) {
 		default:
 			return ptyd.Screen{Lines: []string{rule, "❯ ", rule}, CursorX: 2, CursorY: 1}, nil
 		}
-	}
+	}))
 
 	// 1. Permission dialog pops after paste, before Enter -> errPasted (Pasted: true), no Enter written.
 	var pastedRes DeliverResult
@@ -451,10 +450,15 @@ func TestNativeImagesManagedErrPastedAndPostPasteUnknown(t *testing.T) {
 	mu.Lock()
 	mode = "idle"
 	mu.Unlock()
+	// Finish the turn submitted by the manual Enter. A second Stop on
+	// the preceding turn does not acknowledge a new message.
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Working })
 	notificationHook(t, m, "Stop", nil)
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
 	// Kill terminal right after image 1 is written by closing it during waitImagePaste.
 	var closedOnce sync.Once
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		raw, _ := os.ReadFile(inputPath)
 		if strings.Contains(string(raw), "mid1.png") {
 			closedOnce.Do(func() {
@@ -469,7 +473,7 @@ func TestNativeImagesManagedErrPastedAndPostPasteUnknown(t *testing.T) {
 			return ptyd.Screen{}, os.ErrClosed
 		}
 		return ptyd.Screen{Lines: []string{rule, "❯ ", rule}, CursorX: 2, CursorY: 1}, nil
-	}
+	})
 	wMid := e.do(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
 		"text": "after mid", "images": []string{"/tmp/mid1.png", "/tmp/mid2.png"}, "submit": true, "source": "chat",
 	}, bearer)
@@ -502,15 +506,13 @@ func TestNativeImagesMidPastePermissionDialogIsPartialNotErrPasted(t *testing.T)
 	rule := strings.Repeat("─", 40)
 	inputPath := filepath.Join(e.home, "input-"+m.ID)
 	permScreen := ptyd.Screen{Lines: []string{"Allow Bash?", "❯ 1. Yes", "  2. No"}, CursorX: 0, CursorY: 1}
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		raw, _ := os.ReadFile(inputPath)
 		if strings.Contains(string(raw), "part1.png") {
 			return permScreen, nil
 		}
 		return ptyd.Screen{Lines: []string{rule, "❯ ", rule}, CursorX: 2, CursorY: 1}, nil
-	}
+	}))
 
 	// Permission dialog pops AFTER image 1, BEFORE image 2 and text:
 	// MUST return 409 dialog_enter (omitting notSent), NOT Pasted: true (errPasted),
@@ -639,13 +641,11 @@ func TestNativeImagesUnmanagedTerminalAtomicAndGuards(t *testing.T) {
 	target := chatPage.Identity
 
 	rule := strings.Repeat("─", 40)
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
 
 	// 1. Pre-write draft refusal returns 409 + notSent: true and writes 0 bytes.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{rule, "❯ pre-existing user draft", rule}, CursorX: 25, CursorY: 1}, nil
-	}
+	}))
 	wDraft := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
 		"data":   pasteStart + "check" + pasteEnd,
 		"images": []string{"/tmp/u0.png"},
@@ -662,7 +662,7 @@ func TestNativeImagesUnmanagedTerminalAtomicAndGuards(t *testing.T) {
 	}
 
 	// 2. Atomic multi-image + text + Enter (composer displays [Image #1], [Image #2] after each paste; must NOT self-block on waitChatDraft!).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		raw, _ := os.ReadFile(rawLog)
 		s := string(raw)
 		if idx := strings.LastIndex(s, "\r"); idx >= 0 {
@@ -674,7 +674,7 @@ func TestNativeImagesUnmanagedTerminalAtomicAndGuards(t *testing.T) {
 			line += "[Image #" + string(rune('0'+i)) + "] "
 		}
 		return ptyd.Screen{Lines: []string{rule, line, rule}, CursorX: utf8.RuneCountInString(line), CursorY: 1}, nil
-	}
+	})
 	u1, u2 := "/tmp/u1.png", "/tmp/u2.png"
 	e.api(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
 		"data":   pasteStart + "unmanaged caption" + pasteEnd,
@@ -700,13 +700,13 @@ func TestNativeImagesUnmanagedTerminalAtomicAndGuards(t *testing.T) {
 
 	// 4. Mid-sequence dialog after image 1 -> 409 dialog_enter, omits notSent, stops before image 2 / text / Enter.
 	u4, u5 := "/tmp/u4.png", "/tmp/u5.png"
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		raw, _ := os.ReadFile(rawLog)
 		if strings.Contains(string(raw), u4) {
 			return ptyd.Screen{Lines: []string{"Do you want to run?", "❯ 1. Yes", "  2. No"}, CursorX: 0, CursorY: 1}, nil
 		}
 		return ptyd.Screen{Lines: []string{rule, "❯ ", rule}, CursorX: 2, CursorY: 1}, nil
-	}
+	})
 	wDlg := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
 		"data":   pasteStart + "never pasted" + pasteEnd,
 		"images": []string{u4, u5},

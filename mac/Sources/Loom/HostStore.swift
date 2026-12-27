@@ -7,6 +7,7 @@ final class HostStore: ObservableObject {
     static let shared = HostStore()
     private let archive = HostArchive(defaults: .standard)
     private let layouts = HostLayoutStore()
+    private let pageStates = HostPageStateStore()
 
     /// Every saved host's tunnel ports are the authority no channel may reach
     /// or take (BG107-01), whether or not that host is connected.
@@ -54,12 +55,11 @@ final class HostStore: ObservableObject {
     /// 「备份并重置」: only after the original is in a backup file.
     func backupAndReset() {
         do {
-            let backup = try archive.backupAndReset()
+            let backup = try archive.backupAndReset(keepingLocalFrom: hosts)
             storageError = nil
-            hosts = []
+            hosts = archive.hosts
             unreadable = []
             recoveryNotice = "原远程列表已备份为 \(backup.path)，列表已重置，需要重新配对"
-            _ = ensureLocalHost()
         } catch { storageError = error.localizedDescription }
     }
 
@@ -78,7 +78,7 @@ final class HostStore: ObservableObject {
         hosts.first { $0.address.caseInsensitiveCompare(address) == .orderedSame && $0.gatewayPort == port }
     }
 
-    /// Saves edits to a paired host (name, auto upgrade). A new host gets its
+    /// Saves edits to a paired host. A new host gets its
     /// local ports on first connect (port probing stays off the main thread).
     func save(_ host: LoomHost) throws {
         var host = host
@@ -109,16 +109,56 @@ final class HostStore: ObservableObject {
         hosts = saved
     }
 
-    /// Stores a fresh pairing: the token goes to the keychain first, so a
-    /// host is never saved without its credential.
-    func savePairing(_ host: LoomHost, token: String) throws {
+    /// Saves edits to a paired host: validates archive writability, host fields,
+    /// name clash and any Tailcat address before touching the credential store,
+    /// then persists credentials before saving the host.
+    func saveEdit(_ host: LoomHost, tailcatAddress: String? = nil) throws {
+        try archive.requireWritable()
+        var named = host
+        named.name = named.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !named.isLocal {
+            try named.validate()
+        }
+        if let other = HostNames.clash(named, in: hosts) { throw LoomError.message(HostNames.clashMessage(other.displayName)) }
+        if let tailcatAddress {
+            guard !named.isLocal && named.transport == .tailcat && TailcatCode.validAddress(tailcatAddress) else {
+                throw LoomError.message("内部错误：Tailcat 凭据格式不对")
+            }
+            try TailcatCredentialStore.save(tailcatAddress, for: named.id)
+        } else if !named.isLocal && named.transport == .tailcat {
+            if try TailcatCredentialStore.read(named.id) == nil {
+                throw LoomError.message("请粘贴 argo tailcat code 的连接码")
+            }
+        }
+        try save(named)
+    }
+
+    /// Stores a fresh pairing: validates archive writability, host fields, name
+    /// clash and any Tailcat address before touching the credential store, then
+    /// persists credentials before saving the host so a host is never saved
+    /// without its credentials.
+    func savePairing(_ host: LoomHost, token: String, tailcatAddress: String? = nil) throws {
         try archive.requireWritable()
         try host.validate()
         var named = host
         named.name = named.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let other = HostNames.clash(named, in: hosts) { throw LoomError.message(HostNames.clashMessage(other.displayName)) }
+        guard GatewayCredential.validToken(token) else {
+            throw LoomError.message("内部错误：设备凭据格式不对")
+        }
+        if let tailcatAddress {
+            guard TailcatCode.validAddress(tailcatAddress) else {
+                throw LoomError.message("内部错误：Tailcat 凭据格式不对")
+            }
+        }
         try DeviceTokenStore.save(token, for: host.id)
+        if let tailcatAddress {
+            try TailcatCredentialStore.save(tailcatAddress, for: host.id)
+        }
         try save(host)
+        if tailcatAddress == nil && host.transport == .direct {
+            TailcatCredentialStore.delete(host.id)
+        }
         dismissRecoveryNotice()
     }
 
@@ -138,11 +178,13 @@ final class HostStore: ObservableObject {
             catch { failures.append("\(what)：\(error.localizedDescription)") }
         }
         hosts.removeAll { $0.id == id }
+        HostSessionCenter.shared.remove(id)
         DeviceTokenStore.delete(id)
         TailcatCredentialStore.delete(id)
         MacCapCenter.shared.forget(id)
         attempt("Mac 能力审计日志") { try MacCapCenter.shared.audit.remove(host: id.uuidString) }
-        attempt("布局文件") { try layouts.delete(hostID: id) }
+        attempt("布局文件") { try HostLayoutWriter.delete(hostID: id, from: layouts) }
+        attempt("页面状态副本") { try HostLayoutWriter.deletePageState(hostID: id, from: pageStates) }
         attempt("页面挂起记录") { try PageHangStore().delete(hostID: id) }
         attempt("域名清理记录") {
             try DomainCleanupJournal(file: DomainCleanupJournal.file(host: id)).delete()
@@ -156,12 +198,11 @@ final class HostStore: ObservableObject {
         UserDefaults.standard.removeObject(forKey: LegacyBrowserTabsCleanup.defaultsKey(host: id))
         NSWindow.removeFrame(usingName: "loom.window.\(id.uuidString)")
         persist()
+        let syncFailures = failures
         BrowserTabsController.purgeStore(hostID: id) { error in
-            Task { @MainActor in
-                if let error { failures.append("浏览器数据：\(error.localizedDescription)") }
-                if !failures.isEmpty { self.storageError = failures.joined(separator: "\n") }
-                completion?(failures)
-            }
+            var reported = syncFailures
+            if let error { reported.append("浏览器数据：\(error.localizedDescription)") }
+            completion?(reported)
         }
     }
 

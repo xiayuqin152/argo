@@ -186,6 +186,15 @@ func TestExtractCPPRules(t *testing.T) {
 func TestExtractOtherRules(t *testing.T) {
 	checkCases(t, []symCase{
 		{
+			name: "go anonymous fields with an unambiguous path",
+			path: "config.go",
+			src: "package p\ntype Config (struct {\n  Server struct { TLS *struct { Enabled bool } }\n" +
+				"  Rows map[string][]struct { ID int }\n  A, B struct { Shared int }\n  _ struct { Padding int }\n})\n",
+			want: []string{"2:6 struct Config []", "3:3 field Server [Config]", "3:19 field TLS [Config.Server]",
+				"3:33 field Enabled [Config.Server.TLS]", "4:30 field ID [Config.Rows]", "5:6 field B [Config]"},
+			not: []string{"Shared", "Padding"},
+		},
+		{
 			name: "python nested functions are not indexed",
 			path: "x.py",
 			src:  "def outer():\n    def inner():\n        pass\n    return inner\n",
@@ -217,6 +226,13 @@ func TestExtractOtherRules(t *testing.T) {
 			src:  "function outer() {\n  const inner = () => 1;\n  function nested() {}\n}\n",
 			want: []string{"1:10 function outer []"},
 			not:  []string{"inner", "nested"},
+		},
+		{
+			name: "jsx apostrophe does not hide later declarations",
+			path: "panel.jsx",
+			src: "class Pane {\n  render() { return <main>{name}, it's {format('short')}</main>; }\n" +
+				"  cmp(x) { return a<b && x > typeof'y'; }\n  close() {}\n}\nexport const Card = () => <Pane />\n",
+			want: []string{"3:3 method cmp [Pane]", "4:3 method close [Pane]", "6:14 function Card []"},
 		},
 		{
 			name: "ts export const enum, generator without space, and invalid modifier rejection",
@@ -265,6 +281,16 @@ func TestExtractOtherRules(t *testing.T) {
 			want: []string{"1:4 function a []", "2:4 function b []"},
 		},
 		{
+			name: "rust tuple variants and multiline impl targets",
+			path: "lib.rs",
+			src: "mod api {\n  enum Value {\n    Key(\n      String,\n      usize,\n    ),\n    Other,\n  }\n" +
+				"  impl<'a> Read for &'a mut Item {\n    fn read(&mut self) {}\n  }\n" +
+				"  impl<\n    const N: usize,\n  > Handler<N>\n    for crate::Collection<N> {\n    fn take(&self) {}\n  }\n}\n",
+			want: []string{"3:5 enum_member Key [api::Value]", "7:5 enum_member Other [api::Value]",
+				"10:8 method read [api::Item]", "16:8 method take [api::Collection]"},
+			not: []string{"String", "usize", "N"},
+		},
+		{
 			name: "go.mod module",
 			path: "go.mod",
 			src:  "// comment\nmodule code.example.com/acme/service-kit // trailing\n\ngo 1.21\n",
@@ -279,6 +305,113 @@ func TestExtractOtherRules(t *testing.T) {
 	})
 }
 
+func TestExtractGoFieldPathLimit(t *testing.T) {
+	// Both Root and .子 take four bytes, so a prefix hits the limit exactly.
+	const limit = (MaxQueryBytes - len("Root")) / len(".子")
+	// Root.<tail> exceeds the limit by one byte. Keep the field itself.
+	tail := strings.Repeat("T", MaxQueryBytes-len("Root"))
+	for _, depth := range []int{0, 3, 512} {
+		src := "package p\ntype Root struct { " + strings.Repeat("子 struct { ", depth) +
+			"Value int" + strings.Repeat(" }", depth) + "; " + tail + " struct { Hidden int } }"
+		syms := Extract("root.go", []byte(src))
+		if got, want := len(syms), depth+4; got != want {
+			t.Fatalf("depth %d: got %d symbols, want %d", depth, got, want)
+		}
+		if syms[depth+1].Name != "Value" || syms[depth+2].Name != tail || syms[depth+3].Name != "Hidden" {
+			t.Fatalf("depth %d: lost an inner or sibling field", depth)
+		}
+		for _, s := range syms {
+			if len(s.Container) > MaxQueryBytes {
+				t.Fatalf("path too long: %q", s.Container)
+			}
+		}
+		level := min(depth, limit)
+		if s := syms[level+1]; s.Container != "Root"+strings.Repeat(".子", level) {
+			t.Errorf("unexpected path within limit: %q", s.Container)
+		}
+		if s := syms[depth+3]; s.Container != "…."+tail {
+			t.Errorf("unexpected elided path: %q", s.Container)
+		}
+	}
+}
+
+func TestExtractUnicodeDeclarations(t *testing.T) {
+	for _, tc := range []struct{ path, src, want string }{
+		{"x.py", "\ufeffclass 计算:\r\n  \"\"\"doc\r\n\"\"\"\r\n  数量: int\r\n  async def calc总数(self): pass\r\ndef e\u0301(): pass\r\nelse: skip()\n",
+			"1:8 class 计算 []\n4:3 field 数量 [计算]\n5:13 method calc总数 [计算]\n6:5 function e\u0301 []\n"},
+		{"x.pyi", "\ufeffdef l·l(): ...", "1:6 function l·l []\n"},
+		{"x.pyw", "class App:\n    def 启动(self): pass\n", "1:7 class App []\n2:9 method 启动 [App]\n"},
+		{"x.js", "\ufefffunction*𠀀查找() {}\nclass 计数器 {\n  $读\u200d取() {}\n}\n",
+			"1:11 function 𠀀查找 []\n2:7 class 计数器 []\n3:3 method $读\u200d取 [计数器]\n"},
+		{"x.ts", "\ufeff/*📎中*/export function calc总数<T>() {}\r\nexport const 计算: (x: number) => number = 参数 => 参数;\r\n",
+			"1:25 function calc总数 []\n2:14 function 计算 []\n"},
+		{"x.java", "\ufeffclass 外层 {\n  private @Id int 数量;\n  <T extends Comparable<T>> T 选择(\n    T first,\n    T last) {}\n}",
+			"1:8 class 外层 []\n2:19 field 数量 [外层]\n3:31 method 选择 [外层]\n"},
+		{"x.kt", "\ufeffclass 外层 {\n  data class 行(\n    @field:Id val 值: Int,\n    var f: () -> Unit = {\n      val local = 1\n    })\n}\nval List<Int>?.总数: Int get() = size\n",
+			"1:8 class 外层 []\n2:14 class 行 [外层]\n3:19 property 值 [外层.行]\n4:9 property f [外层.行]\n8:16 property 总数 [List]\n"},
+		{"x.rs", "\ufeff#[inline] pub fn read值() {}\nstruct 行 {\n  数目: u32,\n}\n",
+			"1:19 function read值 []\n2:8 struct 行 []\n3:3 field 数目 [行]\n"},
+		{"x.sh", "\ufeffread值() { :; }\n", "1:2 function read值 []\n"},
+		{"x.md", "\ufeff# C#\n~~~~md\n~~~\n# example\n~~~~more\n# hidden\n~~~~~\n## 安装 ##\n",
+			"1:4 heading C# []\n8:4 heading 安装 [C#]\n"},
+		{"x.proto", "message Record总数 {}\n", ""},
+		{"x.thrift", "struct Record总数 {}\ntypedef i64 总数ID\n", ""},
+		{"bad.py", "def bad😀(): pass\nclass cut$off: pass\n\ufeffdef later(): pass\n", ""},
+		{"bad.ts", "function调用()\nfunction bad😀() {}\nconst cut😀 = 1;\nclass Bad😀 {}\n", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			src := []byte(tc.src)
+			if got := formatSymbols(Extract(tc.path, src)); got != tc.want {
+				t.Errorf("got:\n%swant:\n%s", got, tc.want)
+			}
+			if string(src) != tc.src {
+				t.Error("Extract modified the source")
+			}
+		})
+	}
+}
+
+func TestExtractTypeScriptSignatures(t *testing.T) {
+	src := `const open = /[(]/;
+export type Entry<
+  T extends { id: number },
+> = T;
+export interface Store<T extends () => { id: number }> {
+  save<U extends Record<string, unknown>>(
+    value: U,
+    done: () => void,
+  ): void;
+  onLoad?: () => void;
+}
+const close = /[)]/;
+class Client {
+  readonly send: (id: number) => void = id => notify(id);
+}
+const pick =
+  <T extends () => void,>(item: T): T => item;
+const values = (rows || []).map(row => row.id);
+const preview = (
+  <Card onClick={() => pick(1)} />
+);
+const run = async(item) => item;
+`
+	checkCases(t, []symCase{{
+		name: "parameters and callbacks are not declarations", path: "view.tsx", src: src,
+		want: []string{"2:13 type Entry []", "6:3 method save [Store]", "10:3 property onLoad [Store]",
+			"12:7 constant close []", "14:12 method send [Client]", "16:7 function pick []",
+			"18:7 constant values []", "19:7 constant preview []", "22:7 function run []"},
+		not: []string{"value", "done"},
+	}, {
+		name: "multiline generic signatures", path: "table.tsx",
+		src: "const Cell = <T extends {\n  id: string;\n},>({item}: Props<T>) => <li>{item.id}</li>\n" +
+			"class Store {\n  save<\n    T extends { id: number }\n  >(row: T) {\n    a < b && check()\n  }\n}\n" +
+			"const Label: React.FC<{\n  text: string;\n}> = ({text}) => <p>{text}</p>\n" +
+			"const ready = flag ? a : b < c\nconst next = d > (e)\n",
+		want: []string{"1:7 function Cell []", "5:3 method save [Store]", "11:7 function Label []", "14:7 constant ready []", "15:7 constant next []"},
+		not:  []string{"id", "row", "T", "text"},
+	}})
+}
+
 func TestUTF16Columns(t *testing.T) {
 	line := []byte("a中😀b")
 	if got := utf16Len(line); got != 5 {
@@ -291,16 +424,42 @@ func TestUTF16Columns(t *testing.T) {
 	if off := byteOffsetOfColumn(line, 99); off != len(line) {
 		t.Fatalf("clamp: %d", off)
 	}
+
+	// Moving backward or into a rune must not skew the next column.
+	e := newEmitter([]byte("a中😀b\nxy"))
+	for _, off := range []int{1, 4, 8, 2, 9, 10, 12, 4, 8} {
+		l, col := e.pos(off)
+		if want := 1 + utf16Len(e.src[e.lineStarts[l-1]:off]); col != want {
+			t.Errorf("pos(%d) column = %d, want %d", off, col, want)
+		}
+	}
+}
+
+func BenchmarkExtractGoFields(b *testing.B) {
+	const fields = 8192
+	var src strings.Builder
+	src.WriteString("package p\ntype Row struct { /* 中😀 */ ")
+	for i := range fields {
+		fmt.Fprintf(&src, "Field%05d int;", i)
+	}
+	src.WriteString("}\n")
+	content := []byte(src.String())
+	b.SetBytes(int64(len(content)))
+	for b.Loop() {
+		if got := Extract("row.go", content); len(got) != fields+1 {
+			b.Fatalf("got %d symbols, want %d", len(got), fields+1)
+		}
+	}
 }
 
 func TestGoPackageNameGuess(t *testing.T) {
 	for in, want := range map[string]string{
 		"code.example.com/acme/service-kit/utils": "utils",
-		"gopkg.in/yaml.v3":                      "yaml",
-		"github.com/go-redis/redis/v8":          "redis",
-		"github.com/mattn/go-isatty":            "isatty",
-		"github.com/foo/bar-go":                 "bar",
-		"fmt":                                   "fmt",
+		"gopkg.in/yaml.v3":                        "yaml",
+		"github.com/go-redis/redis/v8":            "redis",
+		"github.com/mattn/go-isatty":              "isatty",
+		"github.com/foo/bar-go":                   "bar",
+		"fmt":                                     "fmt",
 	} {
 		if got := goPackageNameGuess(in); got != want {
 			t.Errorf("%s: got %s, want %s", in, got, want)

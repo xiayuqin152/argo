@@ -58,18 +58,15 @@ test('共享视图分段为 28px，选项显式双向居中', () => {
   assert.equal(option['justify-content'], 'center');
 });
 
-test('团队看板搜索、动作、下拉与视图分段共享外高', () => {
+test('会话信息中的汇报搜索和动作共享外高', () => {
   const controls = {
     search: style(rule('app.css', '.text'), rule('team.css', '.team-search')),
-    reports: style(rule('app.css', '.btn'), rule('app.css', '.btn.sm'), rule('team.css', '.team-filters > .btn.sm')),
-    state: style(rule('app.css', '.text'), rule('team.css', '.team-state-filter')),
-    category: style(rule('app.css', '.text'), rule('team.css', '.team-view-mode')),
-    viewSwitch: rule('workspace-status.css', '.ov-view-switch'),
+    reports: style(rule('app.css', '.btn'), rule('app.css', '.btn.sm'), rule('team.css', '.team-report-actions > .btn.sm')),
   };
   for (const [name, declarations] of Object.entries(controls)) {
     assert.equal(px(declarations.height), 28, name);
   }
-  assert.equal(rule('team.css', '.team-filters')['align-items'], 'center');
+  assert.equal(rule('team.css', '.team-report-actions')['align-items'], 'center');
   assert.equal(controls.reports.display, 'inline-flex');
   assert.equal(controls.reports['align-items'], 'center');
   assert.equal(controls.reports['justify-content'], 'center');

@@ -50,7 +50,6 @@ test('openMoreTabs uses actual pane kind and CLI metadata without title guessing
   const proto = vm.runInNewContext(`(class { ${terminals.slice(getterStart, getterEnd)} }).prototype`);
   const definitions = [
     { id: 'managed', kind: 'terminal', title: '普通终端', info: { agent: { run: 'managed-run' } }, words: '' },
-    { id: 'session', kind: 'agent-session', title: '团队', info: {}, words: '' },
     { id: 'manual', kind: 'terminal', title: '手写CLI', info: { unmanaged: { engine: 'codex' } }, words: '等你回答' },
     { id: 'shell', kind: 'terminal', title: 'Agent 控制台', info: {}, words: '' },
     { id: 'browser', kind: 'browser', title: '网页', info: {}, words: '' },
@@ -72,9 +71,9 @@ test('openMoreTabs uses actual pane kind and CLI metadata without title guessing
   scope.openMoreTabs({});
   const built = builder();
   assert.deepEqual(built.map(r => [r.id, r.type]), [
-    ['managed', 'agent'], ['session', 'agent'], ['manual', 'agent'], ['shell', 'shell'], ['browser', ''],
+    ['managed', 'agent'], ['manual', 'agent'], ['shell', 'shell'], ['browser', ''],
   ]);
-  assert.deepEqual(filterTabRows(built, 'type:agent').items.map(x => x.row.id), ['managed', 'session', 'manual']);
+  assert.deepEqual(filterTabRows(built, 'type:agent').items.map(x => x.row.id), ['managed', 'manual']);
   assert.deepEqual(filterTabRows(built, 'type:shell').items.map(x => x.row.id), ['shell']);
   assert.deepEqual(filterTabRows(built, 'type:agent 等你回答').items.map(x => x.row.id), ['manual']);
   const target = filterTabRows(built, 'type:agent 手写').items[0].row;

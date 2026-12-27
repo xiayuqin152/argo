@@ -36,24 +36,20 @@ public struct WebCommandSpec: Equatable, Sendable {
 public enum CommandMenu {
     public static let file: [WebCommandSpec] = [
         WebCommandSpec(id: "newTerminal", title: "新建终端", key: "t", modifiers: [.command]),
-        WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command]),
+        WebCommandSpec(id: "newSession", title: "新会话", key: "n", modifiers: [.command]),
+        WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command, .shift]),
         WebCommandSpec(id: "reopenClosedTerminal", title: "重新打开关闭的终端", key: "t", modifiers: [.command, .shift]),
         WebCommandSpec(id: "openFolder", title: "用文件夹新建项目…", key: "o", modifiers: [.command]),
-        WebCommandSpec(id: "save", title: "保存", key: "s", modifiers: [.command]),
+        WebCommandSpec(id: "save", title: "保存文件", key: "s", modifiers: [.command]),
     ]
 
     public static let edit: [WebCommandSpec] = [
-        // What the key actually does here: focus the browser's address bar when
-        // a browser pane has the keyboard. The page's sendToAgent id remains the
-        // fallback (an editor extension registers it); the title must not claim
-        // it (F15).
+        // ⌘L focuses the address bar in a browser or quotes selected code.
         WebCommandSpec(id: "sendToAgent", title: "聚焦地址栏", key: "l", modifiers: [.command]),
         // The page routes this to the browser's in-page find bar or, elsewhere,
         // to the terminal search (termsrch.js).
         WebCommandSpec(id: "find", title: "查找", key: "f", modifiers: [.command]),
         WebCommandSpec(id: "browserFindNext", title: "查找下一个", key: "g", modifiers: [.command]),
-        // EX1-07: the focused Agent's composer; ⇧⌘M stays VS Code's Problems
-        // inside the editor (the menu consumes it there, see script()).
         WebCommandSpec(id: "agentComposer", title: "打开 Agent 多行输入框", key: "m", modifiers: [.command, .shift]),
         // EX1-08: letters on the focused terminal's visible links (termhints.js).
         WebCommandSpec(id: "terminalHints", title: "链接提示：用键盘打开终端里的链接", key: "u", modifiers: [.command, .shift]),
@@ -64,15 +60,15 @@ public enum CommandMenu {
 
     public static let go: [WebCommandSpec] = [
         WebCommandSpec(id: "switchContext", title: "切换上下文…", key: "k", modifiers: [.command]),
-        WebCommandSpec(id: "quickOpen", title: "快速打开…", key: "p", modifiers: [.command]),
+        WebCommandSpec(id: "quickOpen", title: "快速打开文件…", key: "p", modifiers: [.command]),
         WebCommandSpec(id: "commandPalette", title: "命令面板…", key: "p", modifiers: [.command, .shift]),
         WebCommandSpec(id: "search", title: "在全部终端中搜索…", key: "f", modifiers: [.command, .shift]),
-        WebCommandSpec(id: "gitPanel", title: "源代码管理", key: "g", modifiers: [.command, .shift]),
+        WebCommandSpec(id: "gitPanel", title: "查看工作区改动", key: "g", modifiers: [.command, .shift]),
         WebCommandSpec(id: "agentsPanel", title: "Agent 会话信息", key: "a", modifiers: [.command, .shift]),
         WebCommandSpec(id: "overview", title: "总览", key: "o", modifiers: [.command, .shift]),
         WebCommandSpec(id: "nextAttention", title: "下一个等你处理的 Agent", key: "j", modifiers: [.command, .control]),
         // EX1-07: the pane head's 「改动」 for the current Agent.
-        WebCommandSpec(id: "reviewAgent", title: "审阅 Agent 改动", key: "r", modifiers: [.command, .shift]),
+        WebCommandSpec(id: "reviewAgent", title: "查看文件改动", key: "r", modifiers: [.command, .shift]),
         // K-06 / A-01: page shortcuts that had no menu entry. The menu also
         // carries them while the native browser view holds the keyboard.
         WebCommandSpec(id: "sessionLibrary", title: "历史会话…", key: "h", modifiers: [.command, .shift]),
@@ -86,10 +82,8 @@ public enum CommandMenu {
 
     public static let view: [WebCommandSpec] = [
         WebCommandSpec(id: "toggleSidebar", title: "显示/隐藏侧栏", key: "b", modifiers: [.command, .shift]),
-        WebCommandSpec(id: "toggleCode", title: "显示/隐藏编辑器", key: "b", modifiers: [.command]),
-        WebCommandSpec(id: "toggleCodeFocus", title: "编辑器专注模式", key: "e", modifiers: [.command, .shift]),
-        WebCommandSpec(id: "togglePanel", title: "显示/隐藏终端", key: "j", modifiers: [.command]),
-        WebCommandSpec(id: "splitEditor", title: "拆分编辑器", key: "\\", modifiers: [.command]),
+        WebCommandSpec(id: "workspaceFiles", title: "显示/隐藏文件面板", key: "b", modifiers: [.command]),
+        WebCommandSpec(id: "focusFiles", title: "聚焦文件树", key: "e", modifiers: [.command, .shift]),
         WebCommandSpec(id: "splitTerminal", title: "向右拆分终端", key: "d", modifiers: [.command]),
         WebCommandSpec(id: "splitTerminalDown", title: "向下拆分终端", key: "d", modifiers: [.command, .shift]),
         // ⌥⌘I: broadcast in a terminal tab; with a browser pane focused the page
@@ -143,11 +137,10 @@ public enum CommandMenu {
     /// Second shortcuts of a command above. A menu item has one key
     /// equivalent, so these become hidden items that still answer their key
     /// (a native browser view holds the keyboard and the page never sees
-    /// it). ⌘⇧N is the old 「新建 Agent…」 key, kept after ⌘N took it (MAC-13).
+    /// it).
     public static let aliases: [WebCommandSpec] = [
         WebCommandSpec(id: "nextTab", title: "下一个标签", key: "\t", modifiers: [.control]),
         WebCommandSpec(id: "prevTab", title: "上一个标签", key: "\t", modifiers: [.control, .shift]),
-        WebCommandSpec(id: "newAgent", title: "新建 Agent…", key: "n", modifiers: [.command, .shift]),
     ]
 
     public static let closeTab = WebCommandSpec(id: "closeTab", title: "关闭窗格", key: "w", modifiers: [.command])
@@ -158,12 +151,18 @@ public enum CommandMenu {
         file + edit + go + view + agent + tabs + panes + [closeTab, settings]
     }
 
+    /// All command ids accepted by user shortcut overrides, including the
+    /// Help menu items (`keyboardShortcuts`, `userGuide`) and hidden aliases.
+    public static var overridableIds: Set<String> {
+        Set(all.map(\.id)).union(aliases.map(\.id)).union(help.map(\.id))
+    }
+
     /// One evaluation synchronizes the visible native browser pane before a
     /// command can close it. A stale/other-workspace context consumes the key
     /// without falling back to closing the window or a previously focused PTY.
     public static func script(_ id: String, keyDown: Bool, command: Bool, control: Bool, browserFocus: [String: String]? = nil) -> String {
         // Return/Space selecting a menu item is an explicit menu invocation.
-        let respectEditorFocus = keyDown && command && !control
+        let respectPreviewFocus = keyDown && command && !control
         guard let payload = BrowserFrames.encode(["id": id, "focus": (browserFocus as Any?) ?? NSNull()]) else { return "false" }
         return """
         (function() {
@@ -176,7 +175,8 @@ public enum CommandMenu {
             // is consumed rather than falling back to a PTY or the window.
             if (typeof shell.browser !== 'function' || shell.browser(focus) !== true) return true;
           }
-          if (!focus && \(respectEditorFocus) && document.activeElement?.tagName === 'IFRAME' && id !== 'settingsPanel') return true;
+          if (!focus && \(respectPreviewFocus) && document.activeElement?.tagName === 'IFRAME'
+              && !document.activeElement.closest('.file-view-pane') && id !== 'settingsPanel') return true;
           // ⌘L is the address bar when a browser pane has focus (including the
           // native view just announced above); elsewhere it is still the page's
           // sendToAgent command.

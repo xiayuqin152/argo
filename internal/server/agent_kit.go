@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -58,8 +59,8 @@ type ruleView struct {
 
 // kit reads the run's kit. The snapshot's rule list is copied under the run
 // lock; the disk is read after it is released.
-func (h *agentHub) kit(run string) (kitView, error) {
-	e, err := h.load(run)
+func (h *agentHub) kit(ctx context.Context, run string) (kitView, error) {
+	e, err := h.loadContext(ctx, run)
 	if err != nil {
 		return kitView{}, err
 	}
@@ -137,11 +138,11 @@ type ruleFileView struct {
 // ruleFileMax bytes, cut at a whole UTF-8 character.
 func (s *Server) agentRuleFile(w http.ResponseWriter, r *http.Request) {
 	run, path := r.PathValue("run"), r.URL.Query().Get("path")
-	if _, err := s.agentViewTerminal(run); err != nil {
+	if _, err := s.agentViewTerminalContext(r.Context(), run); err != nil {
 		agentFail(w, err)
 		return
 	}
-	k, err := s.agents.kit(run)
+	k, err := s.agents.kit(r.Context(), run)
 	if err != nil {
 		agentFail(w, err)
 		return

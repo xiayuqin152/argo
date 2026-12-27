@@ -98,19 +98,21 @@ test('live child keeps the owner spinning; ended/queued/waiting states stay hone
   assert.equal(agentBusy(waitingLead), false);
   assert.equal(agentWaiting(waitingLead), true);
   const waitingChild = { ...base, members: [child('waiting')] };
-  assert.equal(agentDisplayStatus(waitingChild), 'waiting');
-  assert.equal(agentDisplayText(waitingChild), '子 Agent 等你回答');
-  assert.equal(agentWaiting({ ...base, members: [child('active'), child('waiting')] }), true);
+  assert.equal(agentDisplayStatus(waitingChild), 'done');
+  assert.equal(agentDisplayText(waitingChild), agentDisplayText(base));
+  assert.equal(agentRows('w', [waitingChild], [], now)[0].attention, agentRows('w', [base], [], now)[0].attention);
+  assert.equal(agentDisplayStatus({ ...base, state: 'error', members: [child('waiting')] }), 'error');
+  assert.equal(agentWaiting({ ...base, members: [child('active'), child('waiting')] }), false);
   assert.equal(agentWaiting({ ...base, members: [child('waiting', iso(1e3))] }), false, 'a finished child does not wait');
   const task = (id, round, state) => ({ id: 'task:' + id, status: 'waiting', ended: '0001-01-01T00:00:00Z',
     task: { id, taskID: 'family', round, rounds: 2, latest: 'new', state } });
   const family = [task('old', 1, 'done'), task('new', 2, 'running')];
   assert.equal(agentWaiting({ ...base, members: family }), false, 'task cards do not occupy the lead count');
-  assert.equal([{ ...base, members: [...family, child('waiting'), child('waiting')] }].filter(agentWaiting).length, 1,
-    'duplicate family and native records still count their owner once');
+  assert.equal([{ ...base, members: [...family, child('waiting'), child('waiting')] }].filter(agentWaiting).length, 0,
+    'child questions stay with their lead');
   // Workspace aggregation counts the same busy/waiting rows.
   assert.equal([active, { ...base, members: [] }].filter(agentBusy).length, 1);
-  assert.equal([waitingChild, { ...base, members: [] }].filter(agentWaiting).length, 1);
+  assert.equal([waitingChild, waitingLead, { ...base, members: [] }].filter(agentWaiting).length, 1);
   assert.equal(agentDisplayStatus({ ...base, state: 'error', stateText: '出错', members: [child('active')] }), 'error');
 });
 
@@ -229,9 +231,9 @@ test('row word: state text and suspected stuck only (OR-023, EX1-01)', () => {
 
 // The right-hand time column is Orca's formatShortTimeAgo: 「now」 under a
 // minute, then minutes, hours and days, each floored.
-test('shortAgo: now / Nm / Nh / Nd at their boundaries', () => {
+test('shortAgo: 刚刚 / Nm / Nh / Nd at their boundaries', () => {
   const M = 60e3, H = 60 * M, D = 24 * H;
-  for (const [ms, want] of [[-5e3, 'now'], [0, 'now'], [59e3, 'now'], [M, '1m'], [59 * M + 59e3, '59m'], [H, '1h'], [23 * H + 59 * M, '23h'], [D, '1d'], [9 * D + 5 * H, '9d'], [NaN, 'now']]) assert.equal(shortAgo(ms), want, String(ms));
+  for (const [ms, want] of [[-5e3, '刚刚'], [0, '刚刚'], [59e3, '刚刚'], [M, '1m'], [59 * M + 59e3, '59m'], [H, '1h'], [23 * H + 59 * M, '23h'], [D, '1d'], [9 * D + 5 * H, '9d'], [NaN, '刚刚']]) assert.equal(shortAgo(ms), want, String(ms));
 });
 
 test('rowAge: a managed row counts from its state, a hand-started one from its last signal; none without a time', () => {
@@ -566,5 +568,5 @@ test('unmanagedDisplayStatus preserves done without stateAt and unknown, and pro
   assert.equal(unmanagedDisplayStatus({
     engine: 'codex', state: 'done',
     members: [{ id: 's1', status: 'waiting', ended: zero }],
-  }), 'waiting');
+  }), 'done');
 });

@@ -39,8 +39,7 @@ import (
 
 // Readiness of the new CLI, overridable by tests.
 var (
-	// forkReadyTimeout bounds the wait for the new CLI; the instruction is
-	// dropped (and logged) after it.
+	// forkReadyTimeout bounds the initial wait for the new CLI.
 	forkReadyTimeout = 90 * time.Second
 	// forkQuiet is how long the output must rest after the ready signal
 	// (Claude's SessionStart hook, Codex's prompt) before typing.
@@ -161,6 +160,16 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 			return forkView{}, err
 		}
 	}
+	// A fork on the same CLI keeps the source session's explicit model (for
+	// example the model picked for that launch); the catalog profile alone does
+	// not carry it. Another CLI or engine keeps its own settings.
+	if target.Engine == source.Profile.Engine && target.Name == source.Profile.Name && (target.Engine == "claude" || target.Engine == "codex") {
+		if modelName := providers.ProfileModel(source.Profile); modelName != "" && providers.ProfileModel(target) != modelName {
+			if target, err = providers.WithModel(target, modelName); err != nil {
+				return forkView{}, invalid("%s", err.Error())
+			}
+		}
+	}
 	// Resolved here: ptyd may have been started with another PATH. The
 	// detected path first (api.md v1.21), else the command looked up.
 	cli, err := profileExecutable(target)
@@ -176,27 +185,43 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 		return forkView{}, invalid("%s 不能原生分叉这个 Agent，只能带交接文本", target.Name)
 	}
 	native = native && req.Mode != "handoff"
+	if native && target.Engine == "claude" {
+		// claude --resume finds the session under the project of its cwd.
+		cwd = source.CWD
+	}
+	env, note := s.agentEnv(cwd)
 	var m model.Manifest
 	var text string
 	if native {
-		if err := providers.CheckForkHome(source, target); err != nil {
+		if target.Engine == "codex" {
+			// Compare and launch with the same home, including when an
+			// older run recorded it only in a rollout path.
+			source.NativeHome = providers.CodexHome(source)
+			if req.CLI == "" && target.NativeHome == "" {
+				target.NativeHome = source.NativeHome
+			}
+		}
+		if err := providers.CheckForkHome(source, target, env); err != nil {
 			return forkView{}, invalid("%s", err.Error())
 		}
-		if m, err = providers.ForkManifest(source); err != nil {
+		// A live terminal can precede its wrapper's runtime record on restart.
+		// Do not treat the previous launch's binding as an ended source.
+		if meta := agentOf(src); target.Engine == "codex" && !source.Demo && src.Alive && meta != nil {
+			if _, err := store.ReadLaunchRuntime(source); err != nil || meta.Launch != source.LaunchID {
+				return forkView{}, invalid("暂时无法确认源 Codex 进程，请稍后重试分叉")
+			}
+		}
+		if m, err = s.nativeForkManifest(source); err != nil {
 			return forkView{}, invalid("%s", err.Error())
 		}
 		m.Profile = target
-		if target.Engine == "claude" {
-			// claude --resume finds the session under the project of its cwd.
-			cwd = source.CWD
-		}
 		m.CWD = cwd
 	} else {
 		ws := source.WorkspaceID
 		if ws == "" {
 			ws = src.WS
 		}
-		if m, err = handoffManifest(target, cwd, ws, source.Leader); err != nil {
+		if m, err = handoffManifest(target, cwd, ws, source.Leader, env); err != nil {
 			return forkView{}, err
 		}
 		m.ForkRunID, m.Notify = run, source.Notify
@@ -208,35 +233,35 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	}
 	// A fork keeps the source's lower permission level (FT8-03); a target
 	// that cannot apply it is refused before anything is recorded.
-	if source.InPlace && source.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(source) {
-		return forkView{}, invalid("原位托管会话未记录全权限绕过，不能静默升级为全权限分叉")
-	}
 	if source.Autonomy != "" {
-		if m.Autonomy, err = s.launchAutonomy(m.Profile, m.CWD, source.Autonomy); err != nil {
+		if m.Autonomy, err = providers.LaunchAutonomy(m.Profile, m.CWD, source.Autonomy, env); err != nil {
 			return forkView{}, invalid("%s", err.Error())
 		}
+	}
+	if err := providers.CheckResumePermission(source, m, env); err != nil {
+		return forkView{}, invalid("%s", err)
 	}
 	awaitViewer, err := s.viewerIntent(m.Profile.Engine, req.AwaitViewer)
 	if err != nil {
 		return forkView{}, err
 	}
 	m.LaunchID = store.UUID()
-	message, submit := handoff.Compose(text, req.Prompt, req.Readonly)
-	if err := store.Create(m); err != nil {
-		return forkView{}, err
-	}
-	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, awaitViewer)
+	opening, err := forkOpening(text, req.Prompt, req.Readonly)
 	if err != nil {
 		return forkView{}, err
 	}
-	if err := s.launchFirst(info.ID, "fork", m, message, submit, awaitViewer); err != nil {
+	if err := store.Create(m); err != nil {
+		return forkView{}, err
+	}
+	info, err := s.launchAgent(m, cli, src.WS, cwd, src.Context, cols, rows, opening, env, note, awaitViewer, nil)
+	if err != nil {
 		return forkView{}, err
 	}
 	mode := "handoff"
 	if native {
 		mode = "native"
 	}
-	fi := forkInfo{Source: run, SourceTerminal: src.ID, Mode: mode, Placement: req.Placement, Message: message != ""}
+	fi := forkInfo{Source: run, SourceTerminal: src.ID, Mode: mode, Placement: req.Placement, Message: opening.Text != ""}
 	// The fork runs either way; a mark that cannot be written is reported
 	// and the source stays as it was (the user may mark it again).
 	if req.HandOff && !native && !req.Readonly {
@@ -250,10 +275,43 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 	return forkView{terminalView: s.terminalView(info), Fork: fi}, nil
 }
 
+// Select the source under the same lock as the clear command. Checking a
+// second observation could retire the fence for a replacement rollout while
+// leaving the old thread in the already prepared fork.
+func (s *Server) nativeForkManifest(source model.Manifest) (model.Manifest, error) {
+	if source.Profile.Engine != "codex" || source.Demo {
+		return providers.ForkManifest(source)
+	}
+	q, err := s.queue.get(source.ID)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	defer s.queue.release(source.ID, q)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	m, err := providers.ForkManifest(source)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	clearing, err := q.codexClearingIn(source, m.ForkSourceID, m.NativeHome)
+	if err != nil {
+		return model.Manifest{}, err
+	}
+	if clearing {
+		return model.Manifest{}, errors.New("Codex 正在切换会话，请在新会话保存后重试分叉")
+	}
+	return m, nil
+}
+
 // handedView: a run handed to a fork (FT34-04) has no finished turn waiting
 // for the user; anything else it shows (a question, an error) still counts.
 func handedView(v state.View, to *model.HandOff) state.View {
-	if to != nil && v.State == state.Done {
+	if to == nil || v.State != state.Done {
+		return v
+	}
+	// Suppress only the finished turn covered by the hand-off mark. A newer turn
+	// the user continued in the source run keeps its done-unread mark.
+	if to.At.IsZero() || !v.StateStartedAt.After(to.At) {
 		v.Attention, v.Unread = 0, false
 	}
 	return v
@@ -409,11 +467,11 @@ func checkForkMode(mode string) error {
 // handoffManifest is the run of a handoff fork: a new native session of
 // target. A Leader's fork stays a Leader only where the team prompt exists;
 // an engine without it is not given a prompt it cannot use.
-func handoffManifest(target model.Profile, cwd, ws string, leader bool) (model.Manifest, error) {
+func handoffManifest(target model.Profile, cwd, ws string, leader bool, environ ...[]string) (model.Manifest, error) {
 	m := model.Manifest{Version: 1, ID: store.NewID(), Created: time.Now().UTC(), CWD: cwd, Profile: target, WorkspaceID: ws}
-	m.NativeHome, _ = providers.EffectiveHome(target)
+	m.NativeHome, _ = providers.EffectiveHome(target, environ...)
 	if (target.Engine == "claude" || target.Engine == "codex") && m.NativeHome == "" {
-		return model.Manifest{}, providers.EffectiveHomeError(target)
+		return model.Manifest{}, providers.EffectiveHomeError(target, environ...)
 	}
 	switch target.Engine {
 	case "claude":
@@ -461,6 +519,10 @@ func (h *agentHub) forkTitle(f *forkRef) {
 }
 
 func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
+	h.forkTitleForContext(context.Background(), f, selfRun)
+}
+
+func (h *agentHub) forkTitleForContext(ctx context.Context, f *forkRef, selfRun string) {
 	if f == nil || f.Title != "" {
 		return
 	}
@@ -484,7 +546,7 @@ func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
 		live := e != nil && !e.closed.Load()
 		h.mu.Unlock()
 		if live {
-			if e, lerr := h.load(f.Run); lerr == nil {
+			if e, lerr := h.loadContext(ctx, f.Run); lerr == nil {
 				lead := model.Agent{}
 				if len(e.snap.Agents) > 0 {
 					lead = e.snap.Agents[0]
@@ -498,6 +560,9 @@ func (h *agentHub) forkTitleFor(f *forkRef, selfRun string) {
 				if f.Title == "" {
 					f.Title = profName
 				}
+				return
+			}
+			if ctx.Err() != nil {
 				return
 			}
 		}
@@ -649,31 +714,23 @@ func (s *Server) terminalTail(id string) string {
 	return handoff.TerminalTail(r.raw, handoff.TerminalLines)
 }
 
-// deliverFirst types the first message into the new agent terminal once its
-// CLI is ready, through the one delivery path (Server.Deliver, v1.22 #6): one
-// bracketed paste, then Enter when submit; queued if the Agent already works.
-func (s *Server) deliverFirst(term string, m model.Manifest, text string, submit bool) {
-	s.deliverFirstFrom(term, "fork", m, text, submit)
-}
-
-// deliverFirstFrom is the shared first-message path of forks and v1.29 launch
-// presets. source labels the queue item.
-func (s *Server) deliverFirstFrom(term, source string, m model.Manifest, text string, submit bool) {
-	if err := s.waitReady(s.ctx, term, m); err != nil {
-		log.Printf("%s %s: first message not sent: %v", source, m.ID, err)
-		return
+// Both fork entry points queue the complete instruction. A native fork with
+// only the read-only prefix leaves it in the composer without pressing Enter.
+func forkOpening(handoffText, prompt string, readonly bool) (queueItem, error) {
+	text, submit := handoff.Compose(handoffText, prompt, readonly)
+	if text == "" {
+		return queueItem{}, nil
 	}
-	if _, err := s.Deliver(m.ID, text, DeliverOptions{Submit: submit, Source: source}); err != nil {
-		log.Printf("%s %s: %v", source, m.ID, err)
-	}
+	text, err := checkQueueText(text)
+	return queueItem{Text: text, Submit: submit, Source: "fork"}, err
 }
 
 // waitReady waits for the new CLI to take input: a Claude CLI reports
 // SessionStart through its observer hook, Codex shows its prompt; then the
-// output must rest for forkQuiet. Output that rests for forkIdle counts too
-// (other CLIs; a Claude CLI whose hook did not arrive within forkHookGrace).
-func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest) (result error) {
-	stream, info, err := s.PTY.Attach(term)
+// output must rest for forkQuiet. The established idle fallback also watches
+// forkHookGrace for Claude; a queued opening prompt needs a stronger signal.
+func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest, opening bool) (result error) {
+	stream, info, err := s.PTY.AttachWithContext(ctx, term, ptyd.AttachOptions{})
 	if err != nil {
 		return err
 	}
@@ -766,22 +823,27 @@ func (s *Server) waitReady(ctx context.Context, term string, m model.Manifest) (
 			continue
 		}
 		rest := time.Since(time.Unix(0, last))
-		switch m.Profile.Engine {
+		engine := m.Profile.Engine
+		switch engine {
 		case "claude":
 			if sessionStarted(m.ID) && rest >= forkQuiet {
 				return nil
 			}
-			if time.Since(clock.start) > forkHookGrace && rest >= forkIdle {
-				return nil
+			if time.Since(clock.start) <= forkHookGrace {
+				continue
 			}
 		case "codex":
-			if prompt.Load() && rest >= forkQuiet || rest >= forkIdle {
+			if prompt.Load() && rest >= forkQuiet {
 				return nil
 			}
-		default:
-			if rest >= forkIdle {
-				return nil
+		}
+		if rest >= forkIdle {
+			if opening && !clock.protected && !noHooks(engine) {
+				// Quiet startup output can be a banner or a login screen.
+				// The queue can recover once the live composer appears.
+				return errors.New("新 CLI 尚未显示输入框")
 			}
+			return nil
 		}
 	}
 }

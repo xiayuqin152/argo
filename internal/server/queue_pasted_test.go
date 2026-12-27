@@ -42,11 +42,9 @@ func TestPastedMessageHoldsTheQueue(t *testing.T) {
 	// The screen: the prompt until the next input after dialogOn reached
 	// ptyd (the paste; ptyd stamps it on write, the Enter waits 300 ms),
 	// then the dialog.
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var dialogSince atomic.Pointer[time.Time]
 	var after atomic.Pointer[ptyd.Screen] // the screen once the dialog is answered
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if s := after.Load(); s != nil {
 			return *s, nil
 		}
@@ -56,7 +54,7 @@ func TestPastedMessageHoldsTheQueue(t *testing.T) {
 			}
 		}
 		return promptScreen, nil
-	}
+	}))
 	dialogOn := func() { now := time.Now(); dialogSince.Store(&now) }
 	queue := "/api/agents/" + run + "/queue"
 	pasted := func(first string) queueView {
@@ -224,9 +222,7 @@ func TestPastedFoldedPasteNeedsItsNumber(t *testing.T) {
 	box := func(n string) {
 		screen.Store(&ptyd.Screen{Lines: []string{rule, "❯ [Pasted text #" + n + " +39 lines]", rule}, CursorX: 28, CursorY: 1})
 	}
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return *screen.Load(), nil }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return *screen.Load(), nil }))
 	box("1")
 	var item DeliverResult
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": text, "submit": true, "when": "queue"}, &item)
@@ -280,21 +276,21 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "single line pasted", "submit": true, "when": "queue"}, nil)
 
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var dialogSince atomic.Pointer[time.Time]
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if since := dialogSince.Load(); since != nil {
 			if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(*since) {
 				return permissionScreen, nil
 			}
 		}
 		return promptScreen, nil
-	}
+	}))
 	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": session})
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
 
-	// Subscribe to agent SSE events before triggering errPasted in deliverReady.
+	// A subscription normally starts an immediate poll, which also kicks the
+	// queue. Let this test's deliverReady be the only writer and event source.
+	e.s.agents.close()
 	sub, unsub := e.s.agents.subscribe()
 	defer unsub()
 	now := time.Now()
@@ -344,8 +340,8 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 		t.Fatalf("steady deliverReady spuriously rewrote queue.json: before=%v after=%v", stBefore.ModTime(), stAfter.ModTime())
 	}
 
-	// Clearing Pasted.Path (simulating a pasted item before transcript binding)
-	// and switching to a new bound session transcript must lazily resolve Path
+	// A paste made before binding has neither a path nor a session. Binding
+	// the first transcript must lazily resolve the path
 	// and detect the sent prompt.
 	q, err := e.s.queue.get(run)
 	if err != nil {
@@ -354,6 +350,7 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 	defer e.s.queue.release(run, q)
 	q.mu.Lock()
 	q.doc.Items[0].Pasted.Path = ""
+	q.doc.Items[0].Pasted.Session = ""
 	q.doc.Items[0].Pasted.Offset = 9999
 	q.mu.Unlock()
 
@@ -377,5 +374,193 @@ func TestPastedDeliverReadyNotifiesSkipsRedundantSavesAndResolvesTranscript(t *t
 	}
 	if v := getQueue(t, e, run); len(v.Items) != 0 || v.PastedOut == nil || v.PastedOut.Edited {
 		t.Fatalf("expected verbatim pastedOut after lazy transcript resolve: %+v", v)
+	}
+}
+
+func TestCodexPastedDraftSurvivesAsyncQuestionReply(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+	var composer atomic.Pointer[ptyd.Screen]
+	composer.Store(&ptyd.Screen{Lines: []string{"› synthetic queued draft", "", "  ? for shortcuts"}, CursorX: 24})
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return *composer.Load(), nil }))
+
+	fixturePath := filepath.Join("..", "agent", "providers", "testdata", "codex-async-ask.jsonl")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	if len(lines) < 11 {
+		t.Fatalf("fixture has %d lines, want >= 11", len(lines))
+	}
+	replyBlock := lines[9] + lines[10]
+	if !strings.Contains(lines[9], "<send_user_message_question_reply>") || !strings.Contains(lines[10], `"UserMessage"`) {
+		t.Fatalf("unexpected fixture lines 10-11:\n%s", replyBlock)
+	}
+
+	c.working()
+	c.ask()
+	c.waitState(string(state.Waiting))
+
+	first := c.post(map[string]any{"text": "synthetic queued draft", "submit": true, "when": "queue"})
+	second := c.post(map[string]any{"text": "synthetic follow-up item", "submit": true, "when": "queue"})
+	stBefore, err := os.Stat(c.transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offsetBefore := stBefore.Size()
+
+	q, err := c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.doc.Items[0].Pasted = &pastedMark{At: time.Now().UTC(), Engine: "codex", Path: c.transcript, Offset: offsetBefore}
+	if err := q.save(c.run); err != nil {
+		q.mu.Unlock()
+		c.e.s.queue.release(c.run, q)
+		t.Fatal(err)
+	}
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+
+	// Append real lines 10-11 (async question reply) from testdata/codex-async-ask.jsonl.
+	f, err := os.OpenFile(c.transcript, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(replyBlock); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stAfterReply, err := os.Stat(c.transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	terms, err := c.e.s.agentTerminals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.e.s.queue.deliverReady(c.run, terms); n != 0 || err != nil {
+		t.Fatalf("deliverReady after async question reply: n=%d err=%v, want 0 nil", n, err)
+	}
+	v := c.queue()
+	if v.PastedOut != nil {
+		t.Fatalf("async question reply unexpectedly cleared pasted draft: %+v", v.PastedOut)
+	}
+	if len(v.Items) != 2 || v.Items[0].ID != first.Item.ID || v.Items[0].Pasted == nil {
+		t.Fatalf("pasted draft did not stay at queue head: %+v", v.Items)
+	}
+	if got := c.ptyInput(); got != "" {
+		t.Fatalf("unexpected PTY bytes written: %q", got)
+	}
+	if calls := c.nativeCalls(); len(calls) != 0 {
+		t.Fatalf("unexpected native queue calls: %q", calls)
+	}
+	q, err = c.e.s.queue.get(c.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	gotOffset := q.doc.Items[0].Pasted.Offset
+	q.mu.Unlock()
+	c.e.s.queue.release(c.run, q)
+	if gotOffset != stAfterReply.Size() || gotOffset <= offsetBefore {
+		t.Fatalf("pasted transcript offset = %d, want %d (> %d)", gotOffset, stAfterReply.Size(), offsetBefore)
+	}
+
+	// A subsequent real manual edit in the terminal clears the pasted draft.
+	composer.Store(&ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2})
+	manual := `{"timestamp":"2026-11-06T06:16:00.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"synthetic edited draft"}]}}}` + "\n"
+	f, err = os.OpenFile(c.transcript, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(manual); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.e.s.queue.deliverReady(c.run, terms); n != 1 || err != nil {
+		t.Fatalf("deliverReady after manual edit: n=%d err=%v, want 1 nil", n, err)
+	}
+	v = c.queue()
+	if v.PastedOut == nil || v.PastedOut.ID != first.Item.ID || v.PastedOut.Text != "synthetic queued draft" || !v.PastedOut.Edited {
+		t.Fatalf("manual edit did not clear pasted draft as edited: %+v", v.PastedOut)
+	}
+	if len(v.Items) != 1 || v.Items[0].ID != second.Item.ID {
+		t.Fatalf("remaining queue after manual edit: %+v", v.Items)
+	}
+}
+
+func TestPastedQueueWaitsForEditedPromptToLeaveComposer(t *testing.T) {
+	s, m, info := openingQueueFixture(t)
+	terms := map[string]ptyd.Info{m.ID: info}
+	st, err := os.Stat(m.Transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.queue.get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.queue.release(m.ID, q)
+	q.mu.Lock()
+	q.doc.Items = []queueItem{
+		{ID: "pasted", Text: "draft waiting in the composer", Submit: true,
+			Pasted: &pastedMark{At: time.Now(), Engine: "codex", Path: m.Transcript, Offset: st.Size()}},
+		{ID: "follow-up", Text: "after the pasted draft", Submit: true},
+	}
+	err = q.save(m.ID)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendPrompt := func(text string) {
+		t.Helper()
+		f, err := os.OpenFile(m.Transcript, os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"` + text + `"}]}}}` + "\n")
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			t.Fatalf("write transcript: %v, close: %v", err, closeErr)
+		}
+	}
+	stubScreen(t, ptyd.Screen{Lines: []string{"› draft waiting in the composer", "", "  ? for shortcuts"}, CursorX: 30}, nil)
+	appendPrompt("another message reached the native session")
+	if n, err := s.queue.deliverReady(m.ID, terms); n != 0 || err != nil {
+		t.Fatalf("an unrelated prompt confirmed the waiting draft: %d %v", n, err)
+	}
+	target, err := s.queue.targetOf(m.ID, terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	lockedSent, _ := q.pastedSentLocked(t.Context(), target)
+	q.mu.Unlock()
+	if lockedSent {
+		t.Fatal("the Enter-only path also saw an unrelated confirmation")
+	}
+	stubScreen(t, ptyd.Screen{Lines: []string{"› ", "", "  ? for shortcuts"}, CursorX: 2}, nil)
+	appendPrompt("draft after the user edited it")
+	if n, err := s.queue.deliverReady(m.ID, terms); n != 1 || err != nil {
+		t.Fatalf("edited submission with an empty composer: %d %v", n, err)
+	}
+	var reloaded runQueue
+	if err := reloaded.load(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.doc
+	if len(got.Items) != 1 || got.Items[0].ID != "follow-up" || got.PastedOut == nil || got.PastedOut.ID != "pasted" || !got.PastedOut.Edited {
+		t.Fatalf("incorrect pasted confirmation and tail: %+v", got)
 	}
 }

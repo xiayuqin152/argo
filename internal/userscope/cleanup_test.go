@@ -47,17 +47,20 @@ func TestScopeCleanupOffline(t *testing.T) {
 			var calls [][]string
 			scopeControl = func(_ context.Context, args ...string) ([]byte, error) {
 				calls = append(calls, args)
-				return []byte("LoadState=loaded\nActiveState=active\nControlGroup=" + cg + "\n"), nil
+				return []byte("LoadState=loaded\nActiveState=active\nControlGroup=" + cg + "\nInvocationID=fixture-invocation\n"), nil
 			}
 			s, err := Open(context.Background(), unit)
 			if err != nil || s == nil {
 				t.Fatalf("Open = %v, %v", s, err)
 			}
+			if s.Unit() != unit || s.ControlGroup() != cg || s.InvocationID() != "fixture-invocation" {
+				t.Fatalf("scope identity = unit %q control %q invocation %q", s.Unit(), s.ControlGroup(), s.InvocationID())
+			}
 			if alive, err := s.Populated(); err != nil || !alive {
 				t.Fatalf("nested population = %v, %v", alive, err)
 			}
 			want := [][]string{
-				{"show", "--property=LoadState,ActiveState,ControlGroup", "--", unit},
+				{"show", "--property=LoadState,ActiveState,ControlGroup,InvocationID", "--", unit},
 			}
 			if !reflect.DeepEqual(calls, want) {
 				t.Fatalf("scope targets = %v", calls)

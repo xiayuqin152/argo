@@ -2,7 +2,7 @@
 # Builds the local Darwin argo shipped in Argo.app/Contents/Resources/local.
 # This is the ordinary build: local mode never starts Tailcat, so it must NOT
 # use scripts/build-argo.sh (which embeds the Linux helper and sets the
-# tailcatbundle tag). Remote Linux daemons still use that script via mac/remote.sh.
+# tailcatbundle tag). Linux release assets use scripts/build-linux-release.sh.
 #
 #   mac/local.sh <local-dir> <arch> <sign-identity>
 #
@@ -49,7 +49,7 @@ done
 case "$build" in
 '' | *[!0-9]*) echo "错误：LOOM_BUILD「${build}」必须是十进制非负整数" >&2; exit 1 ;;
 esac
-commit="$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
 case "$commit" in
 '' | *[!A-Za-z0-9._+-]*) echo "错误：commit「${commit}」只能包含字母、数字和 . _ + -" >&2; exit 1 ;;
 esac

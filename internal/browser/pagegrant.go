@@ -41,9 +41,9 @@ func (h *Hub) grantPage(w http.ResponseWriter, r *http.Request) {
 	changed := false
 	h.mu.Lock()
 	t := h.findLocked(id)
-	if t == nil || t.WS != ws {
+	if err := tabLookupFault(id, ws, t); err != nil {
 		h.mu.Unlock()
-		writeFault(w, faultFor("tab_not_found", "找不到本 workspace 的标签"))
+		writeFault(w, err)
 		return
 	}
 	if !t.grantedTo(p.Run) {
@@ -92,9 +92,9 @@ func (h *Hub) revokePage(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Lock()
 	t := h.findLocked(id)
-	if t == nil || t.WS != ws {
+	if err := tabLookupFault(id, ws, t); err != nil {
 		h.mu.Unlock()
-		writeFault(w, faultFor("tab_not_found", "找不到本 workspace 的标签"))
+		writeFault(w, err)
 		return
 	}
 	revoked := h.revokeGrantsLocked(t, run)

@@ -488,3 +488,211 @@ func TestDeviceStreamHandshakeTimeoutKeepsItWrapped(t *testing.T) {
 		t.Fatalf("handshake timeout is not a net timeout: %v", err)
 	}
 }
+
+func tcpConnPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan *net.TCPConn, 1)
+	go func() {
+		c, err := ln.AcceptTCP()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	client, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := <-accepted
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+	return client, server
+}
+
+func TestUSBMuxHalfCloseControlRequestStillReceivesReply(t *testing.T) {
+	for _, op := range []string{"ListDevices", "ReadBUID"} {
+		t.Run(op, func(t *testing.T) {
+			client, proxy := tcpConnPair(t)
+			up, server := tcpConnPair(t)
+
+			var openCtxErr atomic.Value
+			serverSawPrematureEOF := make(chan bool, 1)
+			go func() {
+				defer server.Close()
+				frame, err := readMux(server)
+				if err != nil {
+					serverSawPrematureEOF <- true
+					return
+				}
+				// Verify proxyUSBMux does NOT half-close up before the control reply is read.
+				server.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+				var probe [1]byte
+				_, rerr := server.Read(probe[:])
+				server.SetReadDeadline(time.Time{})
+				serverSawPrematureEOF <- errors.Is(rerr, io.EOF)
+				_, _ = server.Write(frame)
+			}()
+
+			done := make(chan struct{})
+			go func() {
+				proxyUSBMux(context.Background(), proxy, func(ctx context.Context) (io.ReadWriteCloser, error) {
+					// Delay open slightly so client CloseWrite() has already arrived.
+					time.Sleep(20 * time.Millisecond)
+					if err := ctx.Err(); err != nil {
+						openCtxErr.Store(err)
+						return nil, err
+					}
+					return up, nil
+				}, nil)
+				close(done)
+			}()
+
+			client.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := client.Write(muxFrame(op)); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			reply, err := readMux(client)
+			if err != nil {
+				t.Fatalf("half-closed %s failed to read reply: %v", op, err)
+			}
+			if !bytes.Contains(reply[16:], []byte(op)) {
+				t.Fatalf("unexpected reply body: %s", reply[16:])
+			}
+			if v := openCtxErr.Load(); v != nil {
+				t.Fatalf("open(ctx) observed premature cancel on client CloseWrite: %v", v)
+			}
+			if <-serverSawPrematureEOF {
+				t.Fatal("upstream received premature CloseWrite before control reply")
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("proxyUSBMux did not exit after half-closed control exchange")
+			}
+		})
+	}
+}
+
+func TestUSBMuxHalfClosePostConnectAndListenTeardown(t *testing.T) {
+	t.Run("post-connect-client-half-close-receives-full-response", func(t *testing.T) {
+		client, proxy := tcpConnPair(t)
+		up, server := tcpConnPair(t)
+
+		serverDone := make(chan error, 1)
+		go func() {
+			defer server.Close()
+			if _, err := readMux(server); err != nil {
+				serverDone <- err
+				return
+			}
+			if _, err := server.Write(muxResult(0)); err != nil {
+				serverDone <- err
+				return
+			}
+			// Read until client half-closes its write side.
+			req, err := io.ReadAll(server)
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			if string(req) != "GET /device HTTP/1.0\r\n\r\n" {
+				serverDone <- fmt.Errorf("server got %q", req)
+				return
+			}
+			// Simulate device taking a moment to respond after client SHUT_WR.
+			time.Sleep(30 * time.Millisecond)
+			_, err = server.Write([]byte("HTTP/1.0 200 OK\r\n\r\ncomplete-ios-payload"))
+			serverDone <- err
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			proxyUSBMux(context.Background(), proxy, func(context.Context) (io.ReadWriteCloser, error) {
+				return up, nil
+			}, nil)
+			close(done)
+		}()
+
+		client.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := client.Write(muxFrame("Connect")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readMux(client); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write([]byte("GET /device HTTP/1.0\r\n\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := io.ReadAll(client)
+		if err != nil {
+			t.Fatalf("client read after CloseWrite failed: %v", err)
+		}
+		if string(resp) != "HTTP/1.0 200 OK\r\n\r\ncomplete-ios-payload" {
+			t.Fatalf("truncated post-Connect response: %q", resp)
+		}
+		if err := <-serverDone; err != nil {
+			t.Fatalf("server error: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxyUSBMux did not finish after bidirectional half-close")
+		}
+	})
+
+	t.Run("listen-ends-on-client-eof-without-leak", func(t *testing.T) {
+		client, proxy := tcpConnPair(t)
+		up, server := tcpConnPair(t)
+
+		serverClosed := make(chan struct{})
+		go func() {
+			defer close(serverClosed)
+			defer server.Close()
+			if _, err := readMux(server); err != nil {
+				return
+			}
+			_, _ = server.Write(muxResult(0))
+			_, _ = io.Copy(io.Discard, server)
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			proxyUSBMux(context.Background(), proxy, func(context.Context) (io.ReadWriteCloser, error) {
+				return up, nil
+			}, nil)
+			close(done)
+		}()
+
+		client.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := client.Write(muxFrame("Listen")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readMux(client); err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Listen leaked after client disconnect")
+		}
+		select {
+		case <-serverClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Listen upstream was not closed on client disconnect")
+		}
+	})
+}

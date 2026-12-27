@@ -13,6 +13,7 @@
   align-items: flex-end;
   padding: 0 8px calc(var(--statusbar-h) + 6px);
 }
+.usage-backdrop:has(~ .backdrop) { z-index: 850; }
 
 .usage-panel {
   width: min(520px, calc(100vw - 16px));

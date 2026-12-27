@@ -1,0 +1,1 @@
+export { createPatch } from 'diff';

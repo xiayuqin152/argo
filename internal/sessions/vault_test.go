@@ -153,7 +153,7 @@ func TestVaultRefreshRetainsTitleInvalidationDuringScan(t *testing.T) {
 		return f
 	}
 	defer func() { recordReader = saved }()
-	ix.Refresh(ctx, false)
+	done := ix.Refresh(ctx, false)
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
@@ -164,20 +164,22 @@ func TestVaultRefreshRetainsTitleInvalidationDuringScan(t *testing.T) {
 	// must survive it; otherwise the stale publish is cached for 30 seconds.
 	writeFile(t, index, `{"id":"`+id+`","thread_name":"静默更新后的完整原生标题"}`+"\n")
 	for range 5 {
-		ix.Refresh(ctx, true)
+		if ix.Refresh(ctx, true) != done {
+			t.Error("a coalesced refresh must join the original scan")
+		}
 	}
 	close(release)
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
-		list, status := ix.Snapshot()
-		if !status.Scanning {
-			if len(list) != 1 || list[0].NativeTitle != "静默更新后的完整原生标题" {
-				t.Fatalf("title invalidation lost under fresh snapshot TTL: %+v %+v", list, status)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("coalesced title refresh did not finish")
-		}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("coalesced title refresh did not finish")
+	}
+	list, status := ix.Snapshot()
+	if status.Scanning || len(list) != 1 || list[0].NativeTitle != "静默更新后的完整原生标题" {
+		t.Fatalf("title invalidation lost under fresh snapshot TTL: %+v %+v", list, status)
+	}
+	if ix.Refresh(ctx, false) != nil {
+		t.Error("no wait for an up-to-date snapshot")
 	}
 }
 

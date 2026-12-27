@@ -244,7 +244,7 @@ func (s *Service) tick(now time.Time, startup bool) {
 		next := s.nextAfter(plan)
 		s.mu.Unlock()
 
-		window := Window{From: startOfLocalDay(plan, s.loc()), To: plan, Loc: s.loc()}
+		window := planWindow(plan, s.loc())
 		report, buildErr := s.report(window, "")
 		skipped := ""
 		var results []DeliveryState
@@ -324,6 +324,22 @@ func nextAfterFor(cfg Config, loc *time.Location, t time.Time) time.Time {
 
 func (s *Service) nextAfter(t time.Time) time.Time {
 	return nextAfterFor(s.cfg, s.loc(), t)
+}
+
+// planWindow returns the local-day review window ending at a scheduled plan.
+// A 00:00 plan starts at the previous local midnight so it reviews the
+// completed prior day [yesterday 00:00, today 00:00) instead of a zero-width
+// [00:00, 00:00) interval.
+func planWindow(plan time.Time, loc *time.Location) Window {
+	if loc == nil {
+		loc = time.Local
+	}
+	plan = plan.In(loc)
+	from := startOfLocalDay(plan, loc)
+	if !plan.After(from) {
+		from = from.AddDate(0, 0, -1)
+	}
+	return Window{From: from, To: plan, Loc: loc}
 }
 
 // daysName is Settings.days: "daily" or "weekdays".

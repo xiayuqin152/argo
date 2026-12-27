@@ -48,7 +48,11 @@ func rsdScreenshotTestProcess(args []string) int {
 	if mode == "hang-ignore" {
 		signal.Ignore(os.Interrupt)
 	}
-	if err := os.WriteFile(recordPath, record, 0600); err != nil {
+	tmpPath := recordPath + ".tmp"
+	if err := os.WriteFile(tmpPath, record, 0600); err != nil {
+		return 92
+	}
+	if err := os.Rename(tmpPath, recordPath); err != nil {
 		return 92
 	}
 	output := call[len(call)-1]

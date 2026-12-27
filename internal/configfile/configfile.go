@@ -112,6 +112,10 @@ func WithLock(fn func(path string) error) error {
 		return err
 	}
 	dir := filepath.Dir(path)
+	// Pin HOME/XDG_CONFIG_HOME for both the lock and the atomic rename.
+	// Keep the private directory itself subject to PrivateDir's link check.
+	home := paths.Canonical(filepath.Dir(dir))
+	dir = filepath.Join(home, filepath.Base(dir))
 	if err := paths.PrivateDir(dir); err != nil {
 		return err
 	}
@@ -130,7 +134,7 @@ func WithLock(fn func(path string) error) error {
 		return err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn(path)
+	return fn(filepath.Join(dir, filepath.Base(path)))
 }
 
 // writeMap atomically replaces config.json, keeping its mode when it exists.

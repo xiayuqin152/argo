@@ -14,7 +14,19 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/control"
 )
+
+func bindLedgerAgentRuntime(t *testing.T, run string) {
+	t.Helper()
+	t.Setenv("LOOM_TASK_ID", "")
+	pid := os.Getpid()
+	if err := store.Write(run, "runtime.json", model.Runtime{
+		PID: pid, ProcessStart: providers.ProcessStart(pid), Started: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func ledgerCLIFixture(t *testing.T, run, session string) model.Manifest {
 	t.Helper()
@@ -45,9 +57,13 @@ func ledgerCLIAppend(t *testing.T, m model.Manifest, id, text string, second int
 }
 
 func TestLedgerCLIStatusSplitAndReplay(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("LOOM_RUN_ID", "own-run")
 	m := ledgerCLIFixture(t, "own-run", "root")
+	bindLedgerAgentRuntime(t, m.ID)
 	command := func(args ...string) string {
 		t.Helper()
 		out, err := capture(t, func() error { return ledgerCommand(args) })
@@ -98,9 +114,13 @@ func TestLedgerCLIStatusSplitAndReplay(t *testing.T) {
 }
 
 func TestLedgerCLIRejectsIgnoredFields(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("LOOM_RUN_ID", "own-run")
 	m := ledgerCLIFixture(t, "own-run", "root")
+	bindLedgerAgentRuntime(t, m.ID)
 	if _, err := capture(t, func() error {
 		return ledgerSet([]string{"1", "--status", "done", "--evidence", "retained proof"})
 	}); err != nil {
@@ -123,9 +143,13 @@ func TestLedgerCLIRejectsIgnoredFields(t *testing.T) {
 }
 
 func TestLedgerCLIAutoRecordFailureAndWrongRunLeaveLedgerAlone(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("LOOM_RUN_ID", "own-run")
 	m := ledgerCLIFixture(t, "own-run", "root")
+	bindLedgerAgentRuntime(t, m.ID)
 	if err := syncLedgerFromNative(m.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -178,10 +202,14 @@ func TestLedgerCLIAutoRecordFailureAndWrongRunLeaveLedgerAlone(t *testing.T) {
 }
 
 func TestLedgerCLIHostStateIsolation(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	t.Setenv("LOOM_RUN_ID", "same-run")
 	firstState := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", firstState)
 	first := ledgerCLIFixture(t, "same-run", "first-workspace")
+	bindLedgerAgentRuntime(t, first.ID)
 	if err := syncLedgerFromNative(first.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -191,6 +219,7 @@ func TestLedgerCLIHostStateIsolation(t *testing.T) {
 	// different host has the same run and native message IDs.
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	second := ledgerCLIFixture(t, "same-run", "second-workspace")
+	bindLedgerAgentRuntime(t, second.ID)
 	if _, err := capture(t, func() error { return ledgerSet([]string{"1", "--status", "done", "--evidence", "second host"}) }); err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +246,9 @@ func ledgerCLIListItems(t *testing.T) []ledger.Item {
 }
 
 func TestLedgerCLIClaudePendingTranscriptTransitions(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	base := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", base)
 	t.Setenv("LOOM_RUN_ID", "waiting-run")
@@ -225,6 +257,7 @@ func TestLedgerCLIClaudePendingTranscriptTransitions(t *testing.T) {
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
+	bindLedgerAgentRuntime(t, m.ID)
 	if items := ledgerCLIListItems(t); len(items) != 0 {
 		t.Fatalf("before first message: %+v", items)
 	}
@@ -277,9 +310,13 @@ func TestLedgerCLIClaudePendingTranscriptTransitions(t *testing.T) {
 }
 
 func TestLedgerCLIClaudePendingTranscriptSetAndSplit(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("LOOM_RUN_ID", "pending-mutations")
 	m := ledgerCLIFixture(t, "pending-mutations", "old-session")
+	bindLedgerAgentRuntime(t, m.ID)
 	if err := syncLedgerFromNative(m.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -300,11 +337,15 @@ func TestLedgerCLIClaudePendingTranscriptSetAndSplit(t *testing.T) {
 }
 
 func TestLedgerCLIClaudePendingDoesNotHideReadErrors(t *testing.T) {
+	if isolate(t) {
+		return
+	}
 	for _, fault := range []string{"directory", "corrupt", "foreign", "auto-input"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			t.Setenv("LOOM_RUN_ID", "read-error")
 			m := ledgerCLIFixture(t, "read-error", "root")
+			bindLedgerAgentRuntime(t, m.ID)
 			if err := syncLedgerFromNative(m.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -341,4 +382,184 @@ func TestLedgerCLIClaudePendingDoesNotHideReadErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLedgerCLIKernelRunIdentityEnforcement(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("foreign-interactive-agent-cannot-read-or-mutate", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("LOOM_TASK_ID", "")
+		runA := ledgerCLIFixture(t, "run-a", "sess-a")
+		runB := ledgerCLIFixture(t, "run-b", "sess-b")
+		bindLedgerAgentRuntime(t, runA.ID)
+
+		pathB, _ := ledger.Path(runB.ID)
+		cases := []struct {
+			name     string
+			envRun   string
+			args     []string
+			wantCode int
+		}{
+			{"unset-env-list-other", "", []string{"list", "--run", runB.ID}, control.CodeFailed},
+			{"unset-env-set-other", "", []string{"set", "1", "--status", "dismissed", "--reason", "spoof", "--run", runB.ID}, control.CodeFailed},
+			{"unset-env-split-other", "", []string{"split", "1", "-t", "x", "-t", "y", "--run", runB.ID}, control.CodeFailed},
+			{"spoof-env-list-other", runB.ID, []string{"list"}, control.CodeFailed},
+			{"spoof-env-set-other", runB.ID, []string{"set", "1", "--status", "done", "--evidence", "fake"}, control.CodeFailed},
+			{"spoof-env-and-flag-other", runB.ID, []string{"set", "1", "--status", "done", "--evidence", "fake", "--run", runB.ID}, control.CodeFailed},
+			{"own-env-flag-conflict", runA.ID, []string{"set", "1", "--status", "done", "--evidence", "x", "--run", runB.ID}, control.CodeUsage},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("LOOM_RUN_ID", tc.envRun)
+				_, err := capture(t, func() error { return ledgerCommand(tc.args) })
+				if err == nil {
+					t.Fatalf("expected error for %v", tc.args)
+				}
+				if code := commandExitCode(err); code != tc.wantCode {
+					t.Fatalf("exit code = %d, want %d (err=%v)", code, tc.wantCode, err)
+				}
+				if _, statErr := os.Stat(pathB); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("unauthorized call created or touched foreign ledger %s: %v", pathB, statErr)
+				}
+			})
+		}
+		// Own run still works even with LOOM_RUN_ID unset.
+		t.Setenv("LOOM_RUN_ID", "")
+		if _, err := capture(t, func() error { return ledgerCommand([]string{"list", "--json"}) }); err != nil {
+			t.Fatalf("own run without env failed: %v", err)
+		}
+	})
+
+	t.Run("resumed-lead-does-not-redirect-old-run", func(t *testing.T) {
+		state := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", state)
+		t.Setenv("LOOM_RUN_ID", "")
+		t.Setenv("LOOM_TASK_ID", "")
+		transcript := filepath.Join(t.TempDir(), "lead.jsonl")
+		old := model.Manifest{ID: "old-lead", WorkspaceID: "ws", Created: time.Now().Add(-time.Hour),
+			Profile: model.Profile{Engine: "claude"}, NativeHome: state, RootSessionID: "sess", Transcript: transcript, Leader: true}
+		resumed := old
+		resumed.ID, resumed.Resume, resumed.Created = "resumed-lead", true, time.Now()
+		if err := store.Create(old); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Create(resumed); err != nil {
+			t.Fatal(err)
+		}
+		ledgerCLIAppend(t, old, "u1", "first requirement", 1)
+		if err := syncLedgerFromNative(old.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := syncLedgerFromNative(resumed.ID); err != nil {
+			t.Fatal(err)
+		}
+		bindLedgerAgentRuntime(t, resumed.ID)
+
+		oldPath, _ := ledger.Path(old.ID)
+		resumedPath, _ := ledger.Path(resumed.ID)
+		oldBefore, _ := os.ReadFile(oldPath)
+		resumedBefore, _ := os.ReadFile(resumedPath)
+
+		for _, args := range [][]string{
+			{"list", "--run", old.ID},
+			{"set", "1", "--status", "done", "--evidence", "should-not-redirect", "--run", old.ID},
+			{"split", "1", "-t", "a", "-t", "b", "--run", old.ID},
+		} {
+			if _, err := capture(t, func() error { return ledgerCommand(args) }); err == nil || commandExitCode(err) != control.CodeFailed {
+				t.Fatalf("resumed lead %v: err=%v, want CodeFailed", args, err)
+			}
+		}
+		if after, _ := os.ReadFile(oldPath); string(after) != string(oldBefore) {
+			t.Fatal("predecessor ledger was modified")
+		}
+		if after, _ := os.ReadFile(resumedPath); string(after) != string(resumedBefore) {
+			t.Fatal("resumed lead ledger was silently mutated by --run <old>")
+		}
+		// Acting on its own resumed run succeeds.
+		if _, err := capture(t, func() error {
+			return ledgerCommand([]string{"set", "1", "--status", "done", "--evidence", "own resumed run", "--run", resumed.ID})
+		}); err != nil {
+			t.Fatalf("own resumed run failed: %v", err)
+		}
+	})
+
+	t.Run("background-task-workers-always-rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			workerRun string
+			autonomy  string
+		}{
+			{"same-team-readonly", "run-b", providers.AutonomyReadonly},
+			{"same-team-full", "run-b", providers.AutonomyFull},
+			{"foreign-team", "run-a", providers.AutonomyFull},
+			{"standalone", "", providers.AutonomyFull},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("XDG_STATE_HOME", t.TempDir())
+				runB := ledgerCLIFixture(t, "run-b", "sess-b")
+				pid := os.Getpid()
+				writeTeamTask(t, providers.TaskMeta{
+					ID: "worker-" + tc.name, Run: tc.workerRun, Status: providers.TaskRunning,
+					Autonomy: tc.autonomy, PID: pid, ProcessStart: providers.ProcessStart(pid), ProtocolVersion: 1,
+				})
+				pathB, _ := ledger.Path(runB.ID)
+				for _, envRun := range []string{"", runB.ID} {
+					t.Setenv("LOOM_RUN_ID", envRun)
+					t.Setenv("LOOM_TASK_ID", "worker-"+tc.name)
+					for _, args := range [][]string{
+						{"list", "--run", runB.ID},
+						{"set", "1", "--status", "done", "--evidence", "fake", "--run", runB.ID},
+						{"split", "1", "-t", "a", "-t", "b", "--run", runB.ID},
+					} {
+						if _, err := capture(t, func() error { return ledgerCommand(args) }); err == nil || commandExitCode(err) != control.CodeFailed {
+							t.Fatalf("worker %s (env=%q) %v: err=%v, want CodeFailed", tc.name, envRun, args, err)
+						}
+					}
+				}
+				if _, statErr := os.Stat(pathB); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("background worker touched ledger %s: %v", pathB, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("unaffiliated-terminal-rules", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("LOOM_TASK_ID", "")
+		runB := ledgerCLIFixture(t, "run-b", "sess-b")
+
+		// Missing run -> exit 2 (usage).
+		t.Setenv("LOOM_RUN_ID", "")
+		if _, err := capture(t, func() error { return ledgerCommand([]string{"list"}) }); err == nil || commandExitCode(err) != control.CodeUsage {
+			t.Fatalf("missing run: err=%v, want CodeUsage", err)
+		}
+		// Spoofed LOOM_RUN_ID from unaffiliated process -> exit 1 (failed).
+		t.Setenv("LOOM_RUN_ID", runB.ID)
+		for _, args := range [][]string{
+			{"list"},
+			{"list", "--run", runB.ID},
+			{"set", "1", "--status", "done", "--evidence", "spoof"},
+		} {
+			if _, err := capture(t, func() error { return ledgerCommand(args) }); err == nil || commandExitCode(err) != control.CodeFailed {
+				t.Fatalf("unaffiliated spoofed env %v: err=%v, want CodeFailed", args, err)
+			}
+		}
+		// Unset LOOM_RUN_ID + explicit --run -> allowed.
+		t.Setenv("LOOM_RUN_ID", "")
+		if _, err := capture(t, func() error { return ledgerCommand([]string{"list", "--run", runB.ID, "--json"}) }); err != nil {
+			t.Fatalf("unaffiliated explicit --run list: %v", err)
+		}
+		if _, err := capture(t, func() error {
+			return ledgerCommand([]string{"set", "1", "--status", "done", "--evidence", "user verified", "--run", runB.ID})
+		}); err != nil {
+			t.Fatalf("unaffiliated explicit --run set: %v", err)
+		}
+		if _, err := capture(t, func() error {
+			return ledgerCommand([]string{"split", "2", "-t", "p1", "-t", "p2", "--run", runB.ID})
+		}); err != nil {
+			t.Fatalf("unaffiliated explicit --run split: %v", err)
+		}
+	})
 }

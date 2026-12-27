@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // Match is a symbol located in a root; it is the element of /api/symbols
@@ -172,7 +173,7 @@ func containsFold(s, ql string) bool {
 }
 
 // fuzzyScore scores name against the query q (ql is q lower-cased).
-// Exact > prefix > word-start substring > subsequence (all case-insensitive); within
+// Exact > prefix > word-start substring > subsequence (ASCII case-insensitive); within
 // a class, word-boundary hits, consecutive runs, matching case and short
 // names score higher.
 func fuzzyScore(name, q, ql string) (int, bool) {
@@ -251,26 +252,42 @@ func subsequenceScore(name, q, ql string, short int, lastPos []int) (int, bool) 
 	} else {
 		lastPos = make([]int, m)
 	}
-	k := m - 1
-	for i := n - 1; i >= 0 && k >= 0; i-- {
-		if lowerByte(name[i]) == ql[k] {
-			lastPos[k] = i
+	// Match whole runes in both passes. Keep byte offsets so the common
+	// ASCII case needs no conversion or additional buffer.
+	for k := m; k > 0; {
+		if ql[k-1] < utf8.RuneSelf {
 			k--
+			n--
+			for n >= 0 && lowerByte(name[n]) != ql[k] {
+				n--
+			}
+		} else {
+			_, width := utf8.DecodeLastRuneInString(ql[:k])
+			n = strings.LastIndex(name[:n], ql[k-width:k])
+			k -= width
 		}
-	}
-	if k >= 0 {
-		return 0, false
+		if n < 0 {
+			return 0, false
+		}
+		lastPos[k] = n
 	}
 	s := 1000 + short
-	pos, prev := 0, -1
-	for k := 0; k < m; k++ {
+	pos := 0
+	for k := 0; k < m; {
 		c := ql[k]
-		j := indexByteFold(name, pos, c)
-		if !isBoundary(name, j) && j != prev+1 {
+		j, width := 0, 1
+		if c < utf8.RuneSelf {
+			j = indexByteFold(name, pos, c)
+		} else {
+			_, width = utf8.DecodeRuneInString(ql[k:])
+			j = pos + strings.Index(name[pos:], ql[k:k+width])
+		}
+		if !isBoundary(name, j) && j != pos {
 			// Prefer a later word start that still leaves the rest matchable.
 			limit := lastPos[k]
 			for b := j + 1; b <= limit; b++ {
-				if lowerByte(name[b]) == c && isBoundary(name, b) {
+				if lowerByte(name[b]) == c && isBoundary(name, b) &&
+					(width == 1 || name[b:b+width] == ql[k:k+width]) {
 					j = b
 					break
 				}
@@ -279,27 +296,59 @@ func subsequenceScore(name, q, ql string, short int, lastPos []int) (int, bool) 
 		if isBoundary(name, j) {
 			s += 60
 		}
-		if j == prev+1 {
+		if j == pos {
 			s += 30
-		} else if prev >= 0 {
-			s -= min(j-prev-1, 15)
+		} else if pos > 0 {
+			s -= min(j-pos, 15)
 		}
-		if len(q) == m && name[j] == q[k] {
+		if len(q) == m && name[j:j+width] == q[k:k+width] {
 			s += 2
 		}
-		prev, pos = j, j+1
+		k += width
+		pos = j + width
 	}
 	return s, true
 }
 
-type hit struct {
-	score int
-	snap  int // index into the searched snapshot list
-	file  *fileData
-	sym   *entry
+// Each scan visits a file's symbols together. Resolve only files that
+// can enter the result, once per file, including negative lookups.
+type matchFile struct {
+	resolve resolveFile
+	root    string
+	file    *fileData
+	real    string
 }
 
-// better orders hits: higher score, shorter name, name, path, line.
+func (last *matchFile) path(root string, f *fileData) string {
+	if root == "" {
+		return f.path // current buffer, possibly unsaved
+	}
+	if last.file != f || last.root != root {
+		last.root, last.file = root, f
+		last.real = last.resolve(root, f)
+	}
+	return last.real
+}
+
+type location struct {
+	file *fileData
+	sym  *entry
+	real string
+}
+
+func (l location) same(other location) bool {
+	return l.real == other.real && l.file.lang == other.file.lang && *l.sym == *other.sym
+}
+
+type hit struct {
+	location
+	score int
+	snap  int // index into the searched snapshot list
+	order int // source order for ties within a file
+}
+
+// better orders hits by higher score, shorter name, name, path, snapshot,
+// line and finally source order.
 func better(a, b hit) bool {
 	if a.score != b.score {
 		return a.score > b.score
@@ -316,7 +365,10 @@ func better(a, b hit) bool {
 	if a.snap != b.snap {
 		return a.snap < b.snap
 	}
-	return a.sym.line < b.sym.line
+	if a.sym.line != b.sym.line {
+		return a.sym.line < b.sym.line
+	}
+	return a.order < b.order
 }
 
 // topK is a min-heap on "better" holding the best k hits.
@@ -365,6 +417,17 @@ func (t *topK) siftDown(i int) {
 }
 
 func (t *topK) offer(h hit) {
+	if h.real != "" {
+		for i, old := range t.hits {
+			if h.same(old.location) {
+				if better(h, old) {
+					t.hits[i] = h
+					t.siftDown(i)
+				}
+				return
+			}
+		}
+	}
 	if len(t.hits) < t.k {
 		t.hits = append(t.hits, h)
 		t.siftUp(len(t.hits) - 1)
@@ -381,46 +444,125 @@ type rootSnap struct {
 	snap *snapshot
 }
 
+// MaxQueryBytes bounds interactive symbol queries and batch lookup names.
+const MaxQueryBytes = 256
+
+func splitQualified(query string) (qual, name string) {
+	if i := strings.LastIndex(query, "::"); i > 0 && i+2 < len(query) {
+		return query[:i], query[i+2:]
+	}
+	if i := strings.LastIndexByte(query, '.'); i > 0 && i+1 < len(query) {
+		return query[:i], query[i+1:]
+	}
+	return "", query
+}
+
 // searchSymbols runs the fuzzy query over the snapshots in parallel.
 // A query "Qual.name" or "Qual::name" also requires the container to
 // contain "qual" (case-insensitive).
-func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit int) ([]Match, error) {
+func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit int, resolve resolveFile) ([]Match, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || limit <= 0 {
 		return nil, nil
 	}
-	qual := ""
-	if i := strings.LastIndex(query, "::"); i > 0 && i+2 < len(query) {
-		qual, query = query[:i], query[i+2:]
-	} else if i := strings.LastIndexByte(query, '.'); i > 0 && i+1 < len(query) {
-		qual, query = query[:i], query[i+1:]
+	// Rank across all roots before checking files. A broad query can
+	// replace each worker's provisional hits many times before the merge.
+	hits, err := rankSymbols(ctx, snaps, query, limit, nil)
+	if err == nil && resolve != nil && len(hits) > 0 {
+		hits, err = resolveSymbolHits(ctx, snaps, query, limit, hits, resolve)
 	}
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(hits, func(i, j int) bool { return better(hits[i], hits[j]) })
+	out := make([]Match, len(hits))
+	for i, h := range hits {
+		out[i] = toMatch(snaps[h.snap].root, h.file, h.sym)
+		out[i].Score = h.score
+	}
+	return out, nil
+}
+
+func symbolWorkers(work int) int { return min(runtime.GOMAXPROCS(0), 16, max(1, work)) }
+
+func resolveSymbolHits(ctx context.Context, snaps []rootSnap, query string, limit int, hits []hit, resolve resolveFile) ([]hit, error) {
+	// A path can be valid under a nested root but stale under its parent.
+	type fileKey struct {
+		root string
+		file *fileData
+	}
+	byFile := make(map[fileKey][]*hit, len(hits))
+	files := make([]fileKey, 0, len(hits))
+	for i := range hits {
+		h := &hits[i]
+		root := snaps[h.snap].root
+		key := fileKey{root, h.file}
+		if byFile[key] == nil {
+			files = append(files, key)
+		}
+		byFile[key] = append(byFile[key], h)
+	}
+	workers := symbolWorkers(len(files))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for start := range workers {
+		go func() {
+			defer wg.Done()
+			for i := start; i < len(files) && ctx.Err() == nil; i += workers {
+				f := files[i]
+				real := resolve(f.root, f.file)
+				for _, h := range byFile[f] {
+					h.real = real
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	valid := topK{k: limit, hits: make([]hit, 0, len(hits))}
+	for _, h := range hits {
+		if h.real != "" {
+			valid.offer(h)
+		}
+	}
+	// Only a full shortlist can hide replacements for stale or duplicate
+	// hits. Reuse both successful and failed checks in the filtered scan.
+	if len(hits) == limit && len(valid.hits) < limit {
+		return rankSymbols(ctx, snaps, query, limit, func(root string, f *fileData) string {
+			if group := byFile[fileKey{root, f}]; group != nil {
+				return group[0].real
+			}
+			return resolve(root, f)
+		})
+	}
+	return valid.hits, nil
+}
+
+func rankSymbols(ctx context.Context, snaps []rootSnap, query string, limit int, resolve resolveFile) ([]hit, error) {
+	qual, query := splitQualified(query)
 	ql := lowerASCII(query)
 	qualLower := strings.ToLower(qual)
 	qmask := charMask(ql)
 
-	// Chunks of files with roughly equal symbol counts.
-	type chunk struct {
-		snap     int
-		from, to int
-	}
-	var chunks []chunk
+	// Size batches from the snapshot's symbol count without a separate
+	// pass over all files. Cap their length so uneven roots share the work.
 	const chunkSyms = 16 << 10
-	for si, rs := range snaps {
-		from, n := 0, 0
-		for fi, f := range rs.snap.files {
-			n += len(f.syms)
-			if n >= chunkSyms {
-				chunks = append(chunks, chunk{si, from, fi + 1})
-				from, n = fi+1, 0
-			}
-		}
-		if from < len(rs.snap.files) {
-			chunks = append(chunks, chunk{si, from, len(rs.snap.files)})
-		}
+	type scan struct {
+		next  atomic.Int64
+		batch int
 	}
-	workers := min(runtime.GOMAXPROCS(0), 16, max(1, len(chunks)))
-	var next atomic.Int64
+	scans := make([]scan, len(snaps))
+	work := 0
+	for i, rs := range snaps {
+		files := len(rs.snap.files)
+		chunks := max(1, (rs.snap.symbols+chunkSyms-1)/chunkSyms)
+		work += min(files, chunks)
+		scans[i].batch = min(64, max(1, files/chunks))
+	}
+	workers := symbolWorkers(work)
+	done := ctx.Done() // Avoid contending on ctx.Err for every file.
 	var globalMin atomic.Int64
 	globalMin.Store(math.MinInt)
 	results := make([]*topK, workers)
@@ -431,18 +573,25 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var qualOK map[string]bool
-			if qual != "" {
-				qualOK = make(map[string]bool)
-			}
+			last := matchFile{resolve: resolve}
+			// Members of a container are usually adjacent in source order.
+			var lastContainer string
+			var qualOK bool
 			lastPos := make([]int, len(ql))
-			for {
-				ci := int(next.Add(1) - 1)
-				if ci >= len(chunks) || ctx.Err() != nil {
-					return
+			for si := 0; si < len(snaps); {
+				files := snaps[si].snap.files
+				batch := scans[si].batch
+				from := int(scans[si].next.Add(int64(batch))) - batch
+				if from >= len(files) {
+					si++
+					continue
 				}
-				c := chunks[ci]
-				for _, f := range snaps[c.snap].snap.files[c.from:c.to] {
+				for _, f := range files[from:min(from+batch, len(files))] {
+					select {
+					case <-done:
+						return
+					default:
+					}
 					floor := max(t.minScore(), int(globalMin.Load()))
 					for k := range f.syms {
 						e := &f.syms[k]
@@ -457,16 +606,25 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 							continue
 						}
 						if qual != "" {
-							in, seen := qualOK[e.container]
-							if !seen {
-								in = containsFold(e.container, qualLower)
-								qualOK[e.container] = in
+							if e.container != lastContainer {
+								lastContainer = e.container
+								qualOK = containsFold(e.container, qualLower)
 							}
-							if !in {
+							if !qualOK {
 								continue
 							}
 						}
-						t.offer(hit{score: s, snap: c.snap, file: f, sym: e})
+						h := hit{score: s, snap: si, order: k, location: location{file: f, sym: e}}
+						if resolve != nil {
+							if len(t.hits) == limit && !better(h, t.hits[0]) {
+								continue
+							}
+							h.real = last.path(snaps[si].root, f)
+							if h.real == "" {
+								break
+							}
+						}
+						t.offer(h)
 						if nextFloor := int64(t.minScore()); nextFloor > globalMin.Load() {
 							for {
 								cur := globalMin.Load()
@@ -485,20 +643,14 @@ func searchSymbols(ctx context.Context, snaps []rootSnap, query string, limit in
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var all []hit
-	for _, t := range results {
-		all = append(all, t.hits...)
+	// A duplicate can occur in one worker or across several workers.
+	best := results[0]
+	for _, t := range results[1:] {
+		for _, h := range t.hits {
+			best.offer(h)
+		}
 	}
-	sort.Slice(all, func(i, j int) bool { return better(all[i], all[j]) })
-	if len(all) > limit {
-		all = all[:limit]
-	}
-	out := make([]Match, len(all))
-	for i, h := range all {
-		out[i] = toMatch(snaps[h.snap].root, h.file, h.sym)
-		out[i].Score = h.score
-	}
-	return out, nil
+	return best.hits, nil
 }
 
 func toMatch(root string, f *fileData, e *entry) Match {

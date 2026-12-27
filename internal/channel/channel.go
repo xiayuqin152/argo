@@ -56,6 +56,12 @@ type Mac interface {
 	RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error)
 }
 
+type hostEpochMac interface {
+	RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error)
+	CurrentHostEpoch() (epoch uint64, connected bool)
+	ActiveCallbackEpoch() uint64
+}
+
 // Channel kinds.
 const (
 	FromMac = "from-mac" // dev machine → Mac service (unix socket here, optional TCP)
@@ -152,6 +158,7 @@ type Manager struct {
 	opMu          sync.Mutex // serializes lifecycle and atomic persistence
 	mu            sync.Mutex
 	open          map[string]*live
+	pendingUnbind []*live // revoked channels awaiting unbind under opMu
 	closed        bool
 	revision      uint64 // revocation invalidates pending edits and their rollback
 	phoneRevision uint64
@@ -164,15 +171,23 @@ type Manager struct {
 type live struct {
 	preparedTCP net.Listener // an edit reserves its new TCP port before changing the Mac
 
-	info     Info
-	ln       []net.Listener
-	conns    map[net.Conn]struct{}
-	wg       sync.WaitGroup
-	stop     chan struct{}
-	stopOnce sync.Once
-	bytesIn  atomic.Int64
-	bytesOut atomic.Int64
-	cancel   context.CancelFunc
+	info       Info
+	ln         []net.Listener
+	socketPath string      // bound unix socket path; read by unbind without mutating info.Socket
+	socketInfo os.FileInfo // bound unix socket inode identity for safe unlink
+	conns      map[net.Conn]struct{}
+	wg         sync.WaitGroup
+	stop       chan struct{}
+	stopOnce   sync.Once
+	unbindOnce sync.Once
+	bytesIn    atomic.Int64
+	bytesOut   atomic.Int64
+	cancel     context.CancelFunc
+	opening    bool // true only while openLocked is initially announcing a new channel
+	// stateEpoch is the highest Mac host epoch that authoritatively confirmed or
+	// reported l.info.State, preventing queued HostChanged(true) or late older-epoch
+	// open completions from regressing state already reported by the current host.
+	stateEpoch uint64
 	// refusedLog is when a refusal was last logged and how many came since:
 	// another user's process can retry at will, the log gets one line a minute.
 	refusedLog    time.Time
@@ -367,6 +382,7 @@ func keepSpecs(list []Info) []Info {
 func (m *Manager) Start() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	if err := paths.PrivateDir(m.opts.Dir); err != nil {
 		return err
 	}
@@ -476,32 +492,54 @@ func CheckMacTarget(t string) error {
 // and serves connections only once the Mac agreed. Opening the same spec
 // again returns the open channel.
 func (m *Manager) Open(ctx context.Context, s Spec) (Info, error) {
+	info, _, err := m.openWithLive(ctx, s)
+	return info, err
+}
+
+func (m *Manager) openWithLive(ctx context.Context, s Spec) (Info, *live, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	return m.openLocked(ctx, s, nil, nil)
 }
 
-func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision, prepared net.Listener) (Info, error) {
+func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision, prepared net.Listener) (Info, *live, error) {
 	defer func() {
 		if prepared != nil {
 			prepared.Close()
 		}
 	}()
 	if err := CheckSpec(s); err != nil {
-		return Info{}, err
+		return Info{}, nil, err
 	}
-	m.mu.Lock()
+	// Drain any revoked channels that deleted themselves from m.open before
+	// taking m.opMu, and hold m.mu with m.pendingUnbind empty until we either
+	// inspect m.open[s.Name] or reserve the new *live. This avoids an AB-BA
+	// deadlock with Revoke (which waits on m.opMu) while ensuring old Unix and
+	// fixed-port TCP listeners close before a replacement binds.
+	for {
+		m.mu.Lock()
+		if len(m.pendingUnbind) > 0 {
+			pending := m.pendingUnbind
+			m.pendingUnbind = nil
+			m.mu.Unlock()
+			for _, old := range pending {
+				m.unbind(old)
+			}
+			continue
+		}
+		break
+	}
 	if revision != nil && m.editRevoked(*revision) {
 		m.mu.Unlock()
-		return Info{}, control.Disconnected("通道授权已撤销")
+		return Info{}, nil, control.Disconnected("通道授权已撤销")
 	}
 	if m.closed {
 		m.mu.Unlock()
-		return Info{}, errors.New("Argo 正在停止")
+		return Info{}, nil, errors.New("Argo 正在停止")
 	}
 	if m.foreignNames[s.Name] {
 		m.mu.Unlock()
-		return Info{}, usage("通道名 %s 已被更新版本的 Argo 保存的通道使用，换一个名称", s.Name)
+		return Info{}, nil, usage("通道名 %s 已被更新版本的 Argo 保存的通道使用，换一个名称", s.Name)
 	}
 	if l, ok := m.open[s.Name]; ok {
 		info := m.snapshot(l)
@@ -514,37 +552,93 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		}
 		if info.Spec == s && info.Error == "" {
 			if m.opts.Connected != nil && !m.opts.Connected() {
-				return Info{}, control.Disconnected("通道")
+				return Info{}, nil, control.Disconnected("通道")
 			}
 			if info.State != "ready" {
 				if m.opts.Mac == nil {
-					return Info{}, control.Disconnected("通道")
+					return Info{}, nil, control.Disconnected("通道")
 				}
 				reopen, cancel := context.WithTimeout(ctx, announceWait)
 				defer cancel()
+				revokeCtx, revokeCancel := context.WithCancel(context.Background())
+				defer revokeCancel()
+				stopRevoke := context.AfterFunc(revokeCtx, cancel)
+				defer stopRevoke()
 				m.mu.Lock()
-				l.cancel = cancel
+				if m.closed {
+					m.mu.Unlock()
+					return Info{}, nil, errors.New("Argo 正在停止")
+				}
+				if m.open[s.Name] != l {
+					m.mu.Unlock()
+					return Info{}, nil, control.Disconnected("通道授权已撤销")
+				}
+				l.cancel = revokeCancel
 				m.mu.Unlock()
-				if err := m.opts.Mac.Request(reopen, "channel.open", s); err != nil {
-					return Info{}, err
+				rollbackRevoked := func() {
+					m.mu.Lock()
+					revoked := !m.closed && m.open[s.Name] != l
+					m.mu.Unlock()
+					if revoked && m.opts.Mac != nil {
+						rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+						_ = m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": s.Name})
+						rbCancel()
+					}
 				}
-				if err := reopen.Err(); err != nil {
-					return Info{}, control.Disconnected("通道授权已撤销")
+				var (
+					reopenEpoch uint64
+					err         error
+				)
+				if em, ok := m.opts.Mac.(hostEpochMac); ok {
+					_, reopenEpoch, err = em.RequestEpoch(reopen, "channel.open", s)
+				} else {
+					err = m.opts.Mac.Request(reopen, "channel.open", s)
+				}
+				if err != nil {
+					m.mu.Lock()
+					closed := m.closed
+					revoked := !closed && (m.open[s.Name] != l || revokeCtx.Err() != nil)
+					m.mu.Unlock()
+					rollbackRevoked()
+					if closed {
+						return Info{}, nil, errors.New("Argo 正在停止")
+					}
+					if revoked {
+						return Info{}, nil, control.Disconnected("通道授权已撤销")
+					}
+					return Info{}, nil, err
 				}
 				m.mu.Lock()
-				l.info.State = "ready"
+				if m.closed {
+					m.mu.Unlock()
+					return Info{}, nil, errors.New("Argo 正在停止")
+				}
+				if m.open[s.Name] != l || revokeCtx.Err() != nil {
+					needClose := m.open[s.Name] != l
+					m.mu.Unlock()
+					if needClose && m.opts.Mac != nil {
+						rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+						_ = m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": s.Name})
+						rbCancel()
+					}
+					return Info{}, nil, control.Disconnected("通道授权已撤销")
+				}
+				m.setOpenedStateLocked(l, reopenEpoch)
 				info = m.snapshot(l)
 				m.mu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return Info{}, nil, err
+				}
 			}
-			return info, nil
+			return info, nil, nil
 		}
-		return Info{}, usage("通道 %s 已存在（%s）；先 argo channel close %s", s.Name, describe(info.Spec), s.Name)
+		return Info{}, nil, usage("通道 %s 已存在（%s）；先 argo channel close %s", s.Name, describe(info.Spec), s.Name)
 	}
 	if len(m.open) >= maxChannels {
 		m.mu.Unlock()
-		return Info{}, usage("最多同时开 %d 条通道", maxChannels)
+		return Info{}, nil, usage("最多同时开 %d 条通道", maxChannels)
 	}
-	l := &live{info: Info{Spec: s, Created: time.Now().UTC(), State: "opening"}, conns: map[net.Conn]struct{}{}, stop: make(chan struct{}), preparedTCP: prepared}
+	l := &live{info: Info{Spec: s, Created: time.Now().UTC(), State: "opening"}, opening: true, conns: map[net.Conn]struct{}{}, stop: make(chan struct{}), preparedTCP: prepared}
 	prepared = nil
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -553,8 +647,10 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	m.mu.Unlock()
 	announced := false
 	saveAttempted := false
-	fail := func(err error) (Info, error) {
+	fail := func(err error) (Info, *live, error) {
 		m.mu.Lock()
+		closed := m.closed
+		l.opening = false
 		if m.open[s.Name] == l {
 			delete(m.open, s.Name)
 		}
@@ -565,14 +661,14 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 				log.Printf("channel %q: saving failed-open rollback: %v", s.Name, cleanupErr)
 			}
 		}
-		if announced && m.opts.Mac != nil {
+		if announced && !closed && m.opts.Mac != nil {
 			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			if cleanupErr := m.opts.Mac.Request(rollback, "channel.close", map[string]string{"name": s.Name}); cleanupErr != nil {
 				log.Printf("channel %q: opening rollback: %v", s.Name, cleanupErr)
 			}
 			cancel()
 		}
-		return Info{}, err
+		return Info{}, nil, err
 	}
 	if err := paths.PrivateDir(m.opts.Dir); err != nil {
 		return fail(err)
@@ -586,7 +682,16 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	}
 	actx, cancel := context.WithTimeout(ctx, announceWait)
 	announced = true
-	result, err := m.opts.Mac.RequestResult(actx, "channel.open", s)
+	var (
+		result    json.RawMessage
+		openEpoch uint64
+		err       error
+	)
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		result, openEpoch, err = em.RequestEpoch(actx, "channel.open", s)
+	} else {
+		result, err = m.opts.Mac.RequestResult(actx, "channel.open", s)
+	}
 	cancel()
 	if err != nil {
 		return fail(err)
@@ -606,7 +711,16 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 		return fail(&control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected})
 	}
 	m.mu.Lock()
-	l.info.State = "ready"
+	if m.closed {
+		m.mu.Unlock()
+		return fail(errors.New("Argo 正在停止"))
+	}
+	if m.open[s.Name] != l || ctx.Err() != nil {
+		m.mu.Unlock()
+		return fail(&control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected})
+	}
+	l.opening = false
+	m.setOpenedStateLocked(l, openEpoch)
 	m.mu.Unlock()
 	saveAttempted = true
 	if err := m.save(); err != nil {
@@ -615,7 +729,30 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 	m.serve(l)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.snapshot(l), nil
+	return m.snapshot(l), l, nil
+}
+
+func (m *Manager) setOpenedStateLocked(l *live, openEpoch uint64) {
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		curEpoch, liveHost := em.CurrentHostEpoch()
+		if !liveHost {
+			l.stateEpoch = 0
+			l.info.State = "disconnected"
+			return
+		}
+		if curEpoch > openEpoch {
+			if l.stateEpoch >= curEpoch && (l.info.State == "ready" || l.info.State == "error") {
+				return
+			}
+			if openEpoch > l.stateEpoch {
+				l.stateEpoch = openEpoch
+			}
+			l.info.State = "restoring"
+			return
+		}
+	}
+	l.stateEpoch = openEpoch
+	l.info.State = "ready"
 }
 
 // Close ends a channel: listeners and live connections close and the
@@ -623,13 +760,14 @@ func (m *Manager) openLocked(ctx context.Context, s Spec, revision *editRevision
 func (m *Manager) Close(ctx context.Context, name string) error {
 	m.mu.Lock()
 	pending := m.open[name]
-	opening := pending != nil && pending.info.State == "opening"
+	opening := pending != nil && pending.opening
 	if pending != nil && pending.cancel != nil {
 		pending.cancel()
 	}
 	m.mu.Unlock()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	m.mu.Lock()
 	l, ok := m.open[name]
 	if ok {
@@ -651,6 +789,40 @@ func (m *Manager) Close(ctx context.Context, name string) error {
 		cancel()
 	}
 	return saveErr
+}
+
+// rollbackCreated closes a newly created channel instance on setup failure
+// without affecting pre-existing or concurrently replaced channels, and skips
+// local removal and Mac RPCs once shutdown has begun.
+func (m *Manager) rollbackCreated(ctx context.Context, name string, created *live) bool {
+	if created == nil {
+		return false
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
+	m.mu.Lock()
+	if m.closed || m.open[name] != created {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.open, name)
+	m.mu.Unlock()
+	m.unbind(created)
+	if err := m.save(); err != nil {
+		log.Printf("channel %q: saving rollback: %v", name, err)
+	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if !closed && m.opts.Mac != nil {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		if err := m.opts.Mac.Request(rbCtx, "channel.close", map[string]string{"name": name}); err != nil {
+			log.Printf("channel %q: telling the Mac: %v", name, err)
+		}
+		cancel()
+	}
+	return true
 }
 
 // errNoChannel is Close's cause for a name that is not open.
@@ -689,12 +861,27 @@ func (m *Manager) Get(name string) (Info, bool) {
 	return m.snapshot(l), true
 }
 
+// BeginShutdown marks the manager as stopping and cancels pending open/consent
+// waits without taking opMu, so callers draining control/HTTP handlers before
+// Shutdown do not trigger rollback opens or close RPCs.
+func (m *Manager) BeginShutdown() {
+	m.mu.Lock()
+	m.closed = true
+	for _, l := range m.open {
+		if l.cancel != nil {
+			l.cancel()
+		}
+	}
+	m.mu.Unlock()
+}
+
 // Shutdown stops listening (serve is exiting) but keeps the channels
 // recorded, so the next serve listens again.
 func (m *Manager) Shutdown() {
-	m.RevokePending()
+	m.BeginShutdown()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	m.mu.Lock()
 	m.closed = true
 	ls := make([]*live, 0, len(m.open))
@@ -705,6 +892,7 @@ func (m *Manager) Shutdown() {
 	for _, l := range ls {
 		m.unbind(l)
 	}
+	m.drainPendingUnbind()
 }
 
 // snapshot copies l's info; m.mu is held.
@@ -747,10 +935,40 @@ func (m *Manager) save() error {
 	return m.writeEnvironment()
 }
 
+// drainPendingUnbind unbinds every channel removed by Revoke under m.mu before
+// taking m.opMu. Callers must hold m.opMu and must not hold m.mu.
+func (m *Manager) drainPendingUnbind() {
+	for {
+		m.mu.Lock()
+		if len(m.pendingUnbind) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		pending := m.pendingUnbind
+		m.pendingUnbind = nil
+		m.mu.Unlock()
+		for _, l := range pending {
+			m.unbind(l)
+		}
+	}
+}
+
+func removeOwnedSocket(path string, expected os.FileInfo) {
+	if path == "" || expected == nil {
+		return
+	}
+	if cur, err := os.Lstat(path); err == nil && os.SameFile(cur, expected) {
+		_ = os.Remove(path)
+	}
+}
+
 // bind creates the listeners of l (none for to-mac).
 func (m *Manager) bind(l *live) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if liveStopped(l) {
+		return &control.Error{Msg: "通道打开已取消（权限已撤销或调用方断开）", Code: control.CodeDisconnected}
+	}
 	s := l.info.Spec
 	if s.Kind == ToMac {
 		return nil
@@ -768,13 +986,24 @@ func (m *Manager) bind(l *live) error {
 	if err != nil {
 		return err
 	}
-	uln.SetUnlinkOnClose(true)
+	// Unlink only our own socket inode in unbind/error cleanup so a stale
+	// listener can never unlink a replacement channel's live socket by pathname.
+	uln.SetUnlinkOnClose(false)
+	sockInfo, err := os.Lstat(path)
+	if err != nil {
+		uln.Close()
+		_ = os.Remove(path)
+		return err
+	}
 	if err := os.Chmod(path, 0600); err != nil {
 		uln.Close()
+		removeOwnedSocket(path, sockInfo)
 		return err
 	}
 	l.ln = append(l.ln, uln)
 	l.info.Socket = path
+	l.socketPath = path
+	l.socketInfo = sockInfo
 	if s.TCP != 0 || s.autoTCP {
 		tln := l.preparedTCP
 		if tln == nil {
@@ -782,7 +1011,11 @@ func (m *Manager) bind(l *live) error {
 		}
 		if err != nil {
 			uln.Close()
+			removeOwnedSocket(path, sockInfo)
 			l.ln = nil
+			l.info.Socket = ""
+			l.socketPath = ""
+			l.socketInfo = nil
 			return err
 		}
 		l.preparedTCP = nil
@@ -794,24 +1027,36 @@ func (m *Manager) bind(l *live) error {
 }
 
 // unbind closes the listeners and every live connection, then waits.
+// It is idempotent and never acquires m.opMu or mutates l.info.Socket.
 func (m *Manager) unbind(l *live) {
-	if l.preparedTCP != nil {
-		l.preparedTCP.Close()
+	if l == nil {
+		return
+	}
+	l.unbindOnce.Do(func() {
+		m.mu.Lock()
+		prepared := l.preparedTCP
 		l.preparedTCP = nil
-	}
-	l.stopOnce.Do(func() { close(l.stop) })
-	for _, ln := range l.ln {
-		ln.Close()
-	}
-	m.mu.Lock()
-	for c := range l.conns {
-		c.Close()
-	}
-	m.mu.Unlock()
-	l.wg.Wait()
-	if l.info.Socket != "" {
-		os.Remove(l.info.Socket)
-	}
+		lns := l.ln
+		sockPath := l.socketPath
+		sockInfo := l.socketInfo
+		m.mu.Unlock()
+		if prepared != nil {
+			prepared.Close()
+		}
+		if l.stop != nil {
+			l.stopOnce.Do(func() { close(l.stop) })
+		}
+		for _, ln := range lns {
+			ln.Close()
+		}
+		m.mu.Lock()
+		for c := range l.conns {
+			c.Close()
+		}
+		m.mu.Unlock()
+		l.wg.Wait()
+		removeOwnedSocket(sockPath, sockInfo)
+	})
 }
 
 // serve starts accepting on l's listeners.
@@ -918,23 +1163,23 @@ func (m *Manager) handle(l *live, c net.Conn) {
 	switch s.Kind {
 	case FromMac, HDC:
 		if targetPort(s.Target) == 5037 {
-			proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverse(ctx, s.Name) })
+			proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverseLive(ctx, l, s.Name) })
 			return
 		}
-		up, err := m.reverse(ctx, s.Name)
+		up, err := m.reverseLive(ctx, l, s.Name)
 		if err != nil {
 			return
 		}
 		pipeContext(ctx, c, up)
 	case USBMux:
-		proxyUSBMux(ctx, c, func(callCtx context.Context) (io.ReadWriteCloser, error) { return m.reverse(callCtx, s.Name) }, func(callCtx context.Context, id string) error {
+		proxyUSBMux(ctx, c, func(callCtx context.Context) (io.ReadWriteCloser, error) { return m.reverseLive(callCtx, l, s.Name) }, func(callCtx context.Context, id string) error {
 			if m.opts.Mac == nil {
 				return control.Disconnected("配对记录授权")
 			}
 			return m.opts.Mac.Request(callCtx, "device.pair-record", map[string]string{"pairRecordID": id})
 		})
 	case ADB:
-		proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverse(ctx, s.Name) })
+		proxyADB(c, func() (io.ReadWriteCloser, error) { return m.reverseLive(ctx, l, s.Name) })
 	case Phone:
 		up, err := m.phoneStream(ctx, s)
 		if err != nil {
@@ -944,32 +1189,91 @@ func (m *Manager) handle(l *live, c net.Conn) {
 	}
 }
 
+func liveStopped(l *live) bool {
+	if l == nil || l.stop == nil {
+		return false
+	}
+	select {
+	case <-l.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *Manager) reverse(ctx context.Context, name string) (io.ReadWriteCloser, error) {
+	m.mu.Lock()
+	orig := m.open[name]
+	m.mu.Unlock()
+	return m.reverseLive(ctx, orig, name)
+}
+
+func (m *Manager) reverseLive(ctx context.Context, orig *live, name string) (io.ReadWriteCloser, error) {
 	lifetime := ctx
 	if m.opts.Reverse == nil {
 		return nil, errNoReverse
 	}
+	if err := lifetime.Err(); err != nil {
+		return nil, err
+	}
+	var (
+		hasEpoch   bool
+		startEpoch uint64
+		startLive  bool
+	)
+	m.mu.Lock()
+	if m.closed || liveStopped(orig) || (orig != nil && m.open[name] != nil && m.open[name] != orig) {
+		m.mu.Unlock()
+		return nil, context.Canceled
+	}
+	registered := orig != nil && m.open[name] == orig
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		startEpoch, startLive = em.CurrentHostEpoch()
+		hasEpoch = true
+	}
+	m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, reverseWait)
 	defer cancel()
 	up, err := m.opts.Reverse.OpenReverse(ctx, name)
 	m.mu.Lock()
-	l := m.open[name]
-	if l != nil {
-		if err != nil {
-			l.info.LastError = err.Error()
-			l.info.State = "error"
-		} else {
-			l.info.LastError = ""
-			l.info.State = "ready"
+	sameLive := orig != nil && m.open[name] == orig
+	stale := m.closed || lifetime.Err() != nil || liveStopped(orig) || (registered && !sameLive) || (m.open[name] != nil && m.open[name] != orig)
+	if sameLive && !stale && !orig.opening {
+		allowState := true
+		var curEpoch uint64
+		if hasEpoch {
+			em := m.opts.Mac.(hostEpochMac)
+			var curLive bool
+			curEpoch, curLive = em.CurrentHostEpoch()
+			allowState = startLive && curLive && curEpoch == startEpoch && orig.stateEpoch <= curEpoch
+		}
+		if allowState {
+			if err != nil {
+				orig.info.LastError = err.Error()
+				orig.info.State = "error"
+			} else {
+				orig.info.LastError = ""
+				orig.info.State = "ready"
+			}
+			if hasEpoch {
+				orig.stateEpoch = curEpoch
+			}
 		}
 	}
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	if stale {
+		up.Close()
+		if lifetime.Err() != nil {
+			return nil, lifetime.Err()
+		}
+		return nil, context.Canceled
+	}
 	stream := up
-	if l != nil {
-		stream = &meteredStream{ReadWriteCloser: up, in: &l.bytesIn, out: &l.bytesOut}
+	if sameLive {
+		stream = &meteredStream{ReadWriteCloser: up, in: &orig.bytesIn, out: &orig.bytesOut}
 	}
 	return &managedStream{ReadWriteCloser: stream, stop: context.AfterFunc(lifetime, func() { up.Close() })}, nil
 }

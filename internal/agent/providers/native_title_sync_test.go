@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"golang.org/x/sys/unix"
 
 	"loom/internal/agent/model"
@@ -946,5 +949,360 @@ func TestLoaderApplyNativeTitleFrozenEndedRun(t *testing.T) {
 	snapXRename, ok := lX.Refresh(mX)
 	if !ok || snapXRename.Title != "Codex新名" {
 		t.Fatalf("codex after ApplyNativeTitle rename: ok=%v title=%q", ok, snapXRename.Title)
+	}
+}
+
+type recordedCodexAppServerRPC struct {
+	Method string
+	Params map[string]any
+	HasID  bool
+}
+
+func shortTestDir(t *testing.T, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+type fakeCodexNameSetReply func(params map[string]any) (result any, code int, message string)
+
+// startFakeCodexAppServer serves Codex's WebSocket-framed JSON-RPC control
+// protocol on a Unix socket and records every request it receives.
+func startFakeCodexAppServer(t *testing.T, socketPath, home string, nameSet fakeCodexNameSetReply) func() []recordedCodexAppServerRPC {
+	t.Helper()
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var got []recordedCodexAppServerRPC
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			typ, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params map[string]any  `json:"params"`
+			}
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			hasID := len(bytes.TrimSpace(msg.ID)) > 0
+			mu.Lock()
+			got = append(got, recordedCodexAppServerRPC{Method: msg.Method, Params: msg.Params, HasID: hasID})
+			mu.Unlock()
+			if !hasID {
+				continue
+			}
+			if msg.Method == "initialize" {
+				// A notification before our reply must be skipped by the client.
+				_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"jsonrpc":"2.0","method":"remoteControl/status/changed","params":{}}`))
+			}
+			resp := map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(msg.ID)}
+			switch {
+			case msg.Method == "thread/name/set" && nameSet != nil:
+				result, code, text := nameSet(msg.Params)
+				if code != 0 {
+					resp["error"] = map[string]any{"code": code, "message": text}
+				} else if result == nil {
+					resp["result"] = map[string]any{}
+				} else {
+					resp["result"] = result
+				}
+			case msg.Method == "initialize":
+				resp["result"] = map[string]any{"codexHome": home}
+			default:
+				resp["result"] = map[string]any{}
+			}
+			b, err := json.Marshal(resp)
+			if err != nil {
+				return
+			}
+			if err := c.Write(r.Context(), websocket.MessageText, b); err != nil {
+				return
+			}
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return func() []recordedCodexAppServerRPC {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]recordedCodexAppServerRPC(nil), got...)
+	}
+}
+
+func TestWriteNativeTitleCodexAppServerControlSocket(t *testing.T) {
+	base := shortTestDir(t, "cxh")
+	home := filepath.Join(base, ".codex")
+	ctlDir := filepath.Join(home, "app-server-control")
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(base, "daemon.sock")
+	calls := startFakeCodexAppServer(t, socket, home, nil)
+	// Codex 0.163+ exposes its control socket through this symlink alias.
+	if err := os.Symlink(socket, filepath.Join(ctlDir, "app-server-control.sock")); err != nil {
+		t.Fatal(err)
+	}
+	sid := "0199eeee-0000-7000-8000-000000000077"
+	target := NativeTitleTarget{Engine: "codex", NativeHome: home, SessionID: sid}
+
+	written, err := WriteNativeTitle(target, "可见于 Persona")
+	if err != nil || !written {
+		t.Fatalf("WriteNativeTitle: written=%v err=%v", written, err)
+	}
+	if got := codexThreadTitle(home, sid); got != "可见于 Persona" {
+		t.Fatalf("session_index title = %q, want 可见于 Persona", got)
+	}
+
+	got := calls()
+	wantMethods := []string{"initialize", "initialized", "thread/name/set"}
+	if len(got) != len(wantMethods) {
+		t.Fatalf("app-server RPC calls = %+v, want methods %v", got, wantMethods)
+	}
+	for i, want := range wantMethods {
+		if got[i].Method != want {
+			t.Fatalf("app-server call %d = %+v, want method %s", i, got[i], want)
+		}
+	}
+	if !got[0].HasID || got[1].HasID || !got[2].HasID {
+		t.Fatalf("app-server request ids = %+v", got)
+	}
+	if got[2].Params["threadId"] != sid || got[2].Params["name"] != "可见于 Persona" {
+		t.Fatalf("thread/name/set params = %+v", got[2].Params)
+	}
+
+	// A duplicate index write still converges the daemon title.
+	if written, err := WriteNativeTitle(target, "可见于 Persona"); err != nil || written {
+		t.Fatalf("duplicate WriteNativeTitle: written=%v err=%v", written, err)
+	}
+	got = calls()
+	if len(got) != 2*len(wantMethods) || got[len(got)-1].Method != "thread/name/set" || got[len(got)-1].Params["name"] != "可见于 Persona" {
+		t.Fatalf("duplicate app-server sync calls = %+v", got)
+	}
+}
+
+func TestWriteNativeTitleCodexAppServerFailureDoesNotBlockIndex(t *testing.T) {
+	// 1. Plain socket path (no symlink) whose thread/name/set returns an error.
+	base := shortTestDir(t, "cxf")
+	home := filepath.Join(base, ".codex")
+	ctlDir := filepath.Join(home, "app-server-control")
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(ctlDir, "app-server-control.sock")
+	startFakeCodexAppServer(t, socket, home, func(map[string]any) (any, int, string) {
+		return nil, -32600, "rejected"
+	})
+	sid := "0199eeee-0000-7000-8000-000000000078"
+	written, err := WriteNativeTitle(NativeTitleTarget{Engine: "codex", NativeHome: home, SessionID: sid}, "RPC 失败仍写索引")
+	if err != nil || !written {
+		t.Fatalf("WriteNativeTitle with failing RPC: written=%v err=%v", written, err)
+	}
+	if got := codexThreadTitle(home, sid); got != "RPC 失败仍写索引" {
+		t.Fatalf("session_index title = %q, want 写入成功", got)
+	}
+
+	// 2. Hanging control socket must time out quickly and still leave the index written.
+	base2 := shortTestDir(t, "cxh2")
+	home2 := filepath.Join(base2, ".codex")
+	ctlDir2 := filepath.Join(home2, "app-server-control")
+	if err := os.MkdirAll(ctlDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket2 := filepath.Join(ctlDir2, "app-server-control.sock")
+	ln, err := net.Listen("unix", socket2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	})
+	sid2 := "0199eeee-0000-7000-8000-000000000079"
+	start := time.Now()
+	written, err = WriteNativeTitle(NativeTitleTarget{Engine: "codex", NativeHome: home2, SessionID: sid2}, "挂起 socket 仍写索引")
+	elapsed := time.Since(start)
+	if err != nil || !written {
+		t.Fatalf("WriteNativeTitle with hanging RPC: written=%v err=%v", written, err)
+	}
+	if got := codexThreadTitle(home2, sid2); got != "挂起 socket 仍写索引" {
+		t.Fatalf("session_index title = %q, want 写入成功", got)
+	}
+	if elapsed >= 1200*time.Millisecond {
+		t.Fatalf("app-server RPC blocked index write for %v", elapsed)
+	}
+
+	// 3. A non-socket path is ignored and does not touch the index flow.
+	base3 := shortTestDir(t, "cxf3")
+	home3 := filepath.Join(base3, ".codex")
+	ctlDir3 := filepath.Join(home3, "app-server-control")
+	if err := os.MkdirAll(ctlDir3, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctlDir3, "app-server-control.sock"), []byte("not a socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sid3 := "0199eeee-0000-7000-8000-000000000080"
+	written, err = WriteNativeTitle(NativeTitleTarget{Engine: "codex", NativeHome: home3, SessionID: sid3}, "非 socket 忽略")
+	if err != nil || !written {
+		t.Fatalf("WriteNativeTitle with non-socket: written=%v err=%v", written, err)
+	}
+	if got := codexThreadTitle(home3, sid3); got != "非 socket 忽略" {
+		t.Fatalf("session_index title = %q", got)
+	}
+}
+
+func TestWriteNativeTitleCodexAppServerClearRespectsGuard(t *testing.T) {
+	// 1. The PreviousTitle/PreviousTitles guard refuses a clear; the app-server
+	// must not receive a clearing RPC either.
+	base := shortTestDir(t, "cxg")
+	home := filepath.Join(base, ".codex")
+	ctlDir := filepath.Join(home, "app-server-control")
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(ctlDir, "app-server-control.sock")
+	calls := startFakeCodexAppServer(t, socket, home, nil)
+	sid := "0199eeee-0000-7000-8000-000000000081"
+	indexPath := filepath.Join(home, "session_index.jsonl")
+	writeLines(t, indexPath, map[string]any{"id": sid, "thread_name": "CLI 新名", "updated_at": "2026-12-01T00:00:00Z"})
+	target := NativeTitleTarget{
+		Engine: "codex", NativeHome: home, SessionID: sid,
+		PreviousTitle: "Argo 旧名", PreviousTitles: []string{"其他旧名"},
+	}
+	written, err := WriteNativeTitle(target, "")
+	if err != nil || written {
+		t.Fatalf("guard-refused clear: written=%v err=%v, want (false, nil)", written, err)
+	}
+	if got := codexThreadTitle(home, sid); got != "CLI 新名" {
+		t.Fatalf("guard-refused clear changed index title to %q", got)
+	}
+	if got := calls(); len(got) != 0 {
+		t.Fatalf("guard-refused clear sent app-server RPC: %+v", got)
+	}
+
+	// 2. A clear on a missing index file also must not touch the app-server.
+	base2 := shortTestDir(t, "cxg2")
+	home2 := filepath.Join(base2, ".codex")
+	ctlDir2 := filepath.Join(home2, "app-server-control")
+	if err := os.MkdirAll(ctlDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket2 := filepath.Join(ctlDir2, "app-server-control.sock")
+	calls2 := startFakeCodexAppServer(t, socket2, home2, nil)
+	target2 := NativeTitleTarget{Engine: "codex", NativeHome: home2, SessionID: sid, PreviousTitle: "旧名"}
+	written, err = WriteNativeTitle(target2, "")
+	if err != nil || written {
+		t.Fatalf("missing-index clear: written=%v err=%v, want (false, nil)", written, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(home2, "session_index.jsonl")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("missing-index clear created session_index.jsonl: %v", statErr)
+	}
+	if got := calls2(); len(got) != 0 {
+		t.Fatalf("missing-index clear sent app-server RPC: %+v", got)
+	}
+}
+
+func TestWriteNativeTitleCodexAppServerClearNullFallback(t *testing.T) {
+	base := shortTestDir(t, "cxn")
+	home := filepath.Join(base, ".codex")
+	ctlDir := filepath.Join(home, "app-server-control")
+	if err := os.MkdirAll(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(ctlDir, "app-server-control.sock")
+	calls := startFakeCodexAppServer(t, socket, home, func(params map[string]any) (any, int, string) {
+		name, present := params["name"]
+		if !present {
+			return nil, -32602, "missing name"
+		}
+		if s, ok := name.(string); ok && s == "" {
+			return nil, -32602, "thread name must not be empty"
+		}
+		if name == nil {
+			return nil, 0, ""
+		}
+		return nil, -32600, "unexpected name"
+	})
+	sid := "0199eeee-0000-7000-8000-000000000082"
+	indexPath := filepath.Join(home, "session_index.jsonl")
+	writeLines(t, indexPath, map[string]any{"id": sid, "thread_name": "旧手动名", "updated_at": "2026-12-01T00:00:00Z"})
+	target := NativeTitleTarget{Engine: "codex", NativeHome: home, SessionID: sid, PreviousTitle: "旧手动名"}
+
+	written, err := WriteNativeTitle(target, "")
+	if err != nil || !written {
+		t.Fatalf("clear with null fallback: written=%v err=%v", written, err)
+	}
+	raw, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), sid) {
+		t.Fatalf("clear left session %s in session_index.jsonl: %s", sid, string(raw))
+	}
+	got := calls()
+	if len(got) != 4 {
+		t.Fatalf("clear null fallback RPC calls = %+v, want 4 calls", got)
+	}
+	for _, call := range got[:2] {
+		if call.Method != "initialize" && call.Method != "initialized" {
+			t.Fatalf("unexpected initial RPC: %+v", got)
+		}
+	}
+	if got[2].Method != "thread/name/set" || got[2].Params["name"] != "" {
+		t.Fatalf("first clear RPC = %+v, want name \"\"", got[2])
+	}
+	if got[3].Method != "thread/name/set" {
+		t.Fatalf("fallback RPC = %+v, want thread/name/set", got[3])
+	}
+	if name, present := got[3].Params["name"]; !present || name != nil {
+		t.Fatalf("fallback clear params = %+v, want name null", got[3].Params)
+	}
+
+	// A non-empty title returning -32602 must NOT retry with null.
+	written, err = WriteNativeTitle(target, "非空标题")
+	if err != nil || !written {
+		t.Fatalf("non-empty title: written=%v err=%v", written, err)
+	}
+	got = calls()
+	if len(got) != 7 {
+		t.Fatalf("non-empty -32602 RPC calls = %+v, want no null retry (7 total)", got)
+	}
+	if got[len(got)-1].Method != "thread/name/set" || got[len(got)-1].Params["name"] != "非空标题" {
+		t.Fatalf("last non-empty RPC = %+v", got[len(got)-1])
 	}
 }

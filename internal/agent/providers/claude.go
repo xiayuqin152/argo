@@ -22,6 +22,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 )
 
 // claudeProjectPathMax is Claude Code's limit on a project directory name.
@@ -121,22 +122,11 @@ func claudeProjectSubdirs(projectsRoot string, now time.Time) []string {
 }
 
 func claudeProjectDirHasFile(subDir, fileName string, now time.Time) bool {
-	claudeTranscriptCache.mu.Lock()
-	if claudeTranscriptCache.projDirs != nil {
-		if ent, ok := claudeTranscriptCache.projDirs[subDir]; ok && now.Sub(ent.checkedAt) < 2*time.Second {
-			_, has := ent.files[fileName]
-			claudeTranscriptCache.mu.Unlock()
-			if has {
-				_, err := os.Stat(filepath.Join(subDir, fileName))
-				return err == nil
-			}
-			return false
-		}
-	}
-	claudeTranscriptCache.mu.Unlock()
-
 	info, err := os.Stat(subDir)
 	if err != nil || !info.IsDir() {
+		claudeTranscriptCache.mu.Lock()
+		delete(claudeTranscriptCache.projDirs, subDir)
+		claudeTranscriptCache.mu.Unlock()
 		return false
 	}
 	// Freshly modified directories (e.g. active sessions or unit tests) are probed
@@ -154,7 +144,11 @@ func claudeProjectDirHasFile(subDir, fileName string, now time.Time) bool {
 			claudeTranscriptCache.projDirs[subDir] = ent
 			_, has := ent.files[fileName]
 			claudeTranscriptCache.mu.Unlock()
-			return has
+			if has {
+				_, ferr := os.Stat(filepath.Join(subDir, fileName))
+				return ferr == nil
+			}
+			return false
 		}
 	}
 	claudeTranscriptCache.mu.Unlock()
@@ -245,14 +239,11 @@ func ClaudeTranscriptPath(home, cwd, id string) string {
 }
 
 func claudeHome(m model.Manifest) string {
-	if m.NativeHome != "" {
-		return m.NativeHome
+	if home := firstNonEmpty(m.NativeHome, m.Profile.NativeHome); home != "" {
+		return cleanCLIPath(home)
 	}
-	if h := os.Getenv("CLAUDE_CONFIG_DIR"); h != "" {
-		return h
-	}
-	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".claude")
+	home, _ := defaultNativeHome("claude", os.Getenv)
+	return cleanCLIPath(home)
 }
 
 // claudeSession is the accumulated state of one run's native transcripts.
@@ -296,24 +287,37 @@ type claudeSubMeta struct {
 	Model         string `json:"model"`
 }
 
+// Keep all pending state on the invocation that produced it. A native
+// tool ID can be reused between turns before an earlier result arrives.
+type claudeInvocation struct {
+	claudeCallRef
+	tool             *model.ToolCall
+	background       model.BackgroundTask
+	shell            *shellCall
+	edits            []model.Change
+	dispatch         bool
+	cli, stop, title string
+	ephemeral        *ephemeralCall
+	task             object
+	workflow         *claudeWorkflowCall
+	ask              *model.Ask
+	wakeup           *model.Wakeup
+}
+
 // claudeFile is one transcript's read position and the tool calls it has
 // opened, so a later poll continues after the records already applied.
 type claudeFile struct {
+	owners            promptOwners
+	inRelay           bool // parentless receipts still follow a Persona relay
+	queuedAliases     recentMap[*model.PromptRef]
 	jsonl             jsonlFile
-	toolTitles        map[string]string
-	taskUpdates       map[string]object
-	edits             map[string][]model.Change // file edits waiting for their tool result
-	asks              map[string]bool           // AskUserQuestion calls waiting for an answer
-	launchCalls       map[string]string         // commands starting an external task, waiting for output: their runner's CLI
-	ephemeralCalls    map[string]ephemeralCall  // ephemeral-env CLI commands waiting for output
+	delegations       int
 	launches          []externalLaunch
-	dispatchCalls     map[string]bool // calls handing out work (FT173-01)
-	backgroundCalls   map[string]model.BackgroundTask
-	calls             map[string]string    // open tool call id -> its activity (FT7-03)
-	shellCalls        map[string]shellCall // Bash calls waiting for their result: what ran, where
-	stopCalls         map[string]string
+	calls             []*claudeInvocation
+	returned          recentMap[claudeCallRef]
+	parents           recentMap[claudeRecordRef]
+	resultOwner       *model.PromptRef
 	backgroundChanges map[string]time.Time
-	searches          map[string]model.Entry // WebSearch calls waiting for their result: step text and call time
 	// Native title records written by Claude Code itself (v1.22).
 	claudeTitles
 	// created is the earliest record instant seen for this transcript.
@@ -331,8 +335,8 @@ type claudeFile struct {
 	hookFailures map[string]*claudeHookFailures
 	// replyID is the native message Agent.Reply was taken from (FT70-03).
 	replyID string
-	// Workflow calls by tool use id, and by the run id their result named.
-	workflowCalls, workflowRuns map[string]claudeWorkflowCall
+	// Workflow calls by the run id their result named.
+	workflowRuns map[string]claudeWorkflowCall
 	// workflowTasks maps Workflow taskId -> runId; workflowStates tracks
 	// transcript-level settlements (task-notification, TaskStop).
 	workflowTasks  map[string]string
@@ -343,6 +347,9 @@ type claudeFile struct {
 	launchedBackground map[string]bool
 	// seenCommands deduplicates user prompts across uuid/source_uuid/delivery_id.
 	seenCommands map[string]bool
+	// Managed leads defer desktop prompts after Stop until markAutoInputs
+	// identifies which ones Argo typed. Other transcripts have no such log.
+	resumePrompts map[string]bool
 	// before stops scanning at the first record with timestamp > before (UX-09).
 	before     time.Time
 	pastCutoff bool
@@ -356,7 +363,11 @@ type claudeHookFailures struct {
 }
 
 func newClaudeFile(path string) *claudeFile {
-	return &claudeFile{jsonl: jsonlFile{path: path, maxSize: 32 << 20, acceptLarge: claudeLargeRecord}, toolTitles: map[string]string{}, taskUpdates: map[string]object{}, edits: map[string][]model.Change{}, asks: map[string]bool{}, launchCalls: map[string]string{}, dispatchCalls: map[string]bool{}, ephemeralCalls: map[string]ephemeralCall{}, backgroundCalls: map[string]model.BackgroundTask{}, calls: map[string]string{}, shellCalls: map[string]shellCall{}, stopCalls: map[string]string{}, backgroundChanges: map[string]time.Time{}, searches: map[string]model.Entry{}, workflowTasks: map[string]string{}, workflowStates: map[string]claudeWorkflowState{}, asyncAgents: map[string]bool{}, launchedBackground: map[string]bool{}}
+	return &claudeFile{
+		jsonl:         jsonlFile{path: path, maxSize: maxImageRecord, acceptLarge: claudeLargeRecord},
+		workflowTasks: map[string]string{}, workflowStates: map[string]claudeWorkflowState{},
+		backgroundChanges: map[string]time.Time{}, asyncAgents: map[string]bool{}, launchedBackground: map[string]bool{},
+	}
 }
 
 func newClaudeSession(path string, root model.Agent, since time.Time) *claudeSession {
@@ -459,13 +470,26 @@ func claudeParseRecord(b []byte) bool {
 	}
 }
 
+// A progress or attachment record can link a tool result to an answer.
+// A partial read may end before the link fields. readRecords calls us
+// again with the whole line, including its newline.
+func (f *claudeFile) keepRecord(b []byte) bool {
+	return claudeParseRecord(b) || (f.owners.current != nil || f.inRelay || len(f.calls) != 0) &&
+		(!bytes.HasSuffix(b, []byte("\n")) || bytes.Contains(b, []byte(`"uuid"`)) &&
+			(bytes.Contains(b, []byte(`"parentUuid"`)) || bytes.Contains(b, []byte(`"logicalParentUuid"`))))
+}
+
 // ClaudeRunTranscript is the lead transcript a Claude run reads now (its
 // current session, see BindExplicit); "" before the session has an id.
 func ClaudeRunTranscript(m model.Manifest) string { return claudeTranscript(m, BindExplicit(m)) }
 
 func claudeTranscript(m model.Manifest, binding Binding) string {
 	if binding.Transcript == "" && binding.SessionID != "" {
-		return ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
+		home := RunSessionHomeFor(m, binding)
+		if home == "" {
+			return ""
+		}
+		return ClaudeTranscriptPath(home, m.CWD, binding.SessionID)
 	}
 	// When Claude Code resumes a session from another directory (such as a git
 	// worktree), its hook payload synthesizes transcript_path from the current
@@ -473,12 +497,14 @@ func claudeTranscript(m model.Manifest, binding Binding) string {
 	// transcript. Fall back to the existing transcript for the same session ID.
 	if binding.SessionID != "" && claudeTranscriptOf(binding.SessionID, binding.Transcript) {
 		if _, err := os.Stat(binding.Transcript); errors.Is(err, os.ErrNotExist) {
-			if binding.SessionID == m.RootSessionID && claudeTranscriptOf(m.RootSessionID, m.Transcript) {
+			home := TranscriptHome("claude", binding.Transcript)
+			if binding.SessionID == m.RootSessionID && claudeTranscriptOf(m.RootSessionID, m.Transcript) &&
+				paths.SameDir(home, TranscriptHome("claude", m.Transcript)) {
 				if _, merr := os.Stat(m.Transcript); merr == nil {
 					return m.Transcript
 				}
 			}
-			resolved := ClaudeTranscriptPath(claudeHome(m), m.CWD, binding.SessionID)
+			resolved := ClaudeTranscriptPath(home, m.CWD, binding.SessionID)
 			if resolved != "" && resolved != binding.Transcript {
 				if _, rerr := os.Stat(resolved); rerr == nil {
 					return resolved
@@ -489,8 +515,8 @@ func claudeTranscript(m model.Manifest, binding Binding) string {
 	return binding.Transcript
 }
 
-func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context) {
-	if state.nativeFrozen && state.claude != nil {
+func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context, hookSince time.Time) {
+	if state.nativeFrozen && state.claude != nil && state.claude.since.Equal(hookSince) {
 		c := state.claude
 		s.Agents[0].ID = c.root.ID
 		s.Agents[0].Source = c.path
@@ -563,7 +589,12 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 		return
 	}
 	binding := BindExplicit(m)
-	path := claudeTranscript(m, binding)
+	path := binding.Transcript
+	// Only a managed hook can supply a synthetic worktree path. A history
+	// read with an explicit path must never search a sibling project.
+	if m.ID != "" || path == "" {
+		path = claudeTranscript(m, binding)
+	}
 	if path == "" {
 		s.Source = "Waiting for the native session to start"
 		return
@@ -575,14 +606,20 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	if m.ForkSourceID != "" {
 		after = m.Created
 	}
+	newSession := func() *claudeSession {
+		c := newClaudeSession(path, s.Agents[0], hookSince)
+		c.main.owners.index = &promptIndex{history: state.history}
+		c.main.resumePrompts = make(map[string]bool)
+		return c
+	}
 	c := state.claude
-	if c == nil || c.path != path {
-		if c != nil && state.keep {
-			state.rebuild = true // rebound: the new session is read from its start elsewhere
+	if c == nil || c.path != path || !c.since.Equal(hookSince) {
+		if c != nil && state.keep && (c.path != path || c.parsed()) {
+			state.rebuild = true // rebound or relaunched: the session is read from its start elsewhere
 			return
 		}
-		c = newClaudeSession(path, s.Agents[0], m.Created)
-		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
+		state.nativeFrozen = false
+		c = newSession()
 	}
 	c.before = state.exitCutoff
 	c.main.before = c.before
@@ -597,10 +634,9 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 			state.rebuild = true
 			return
 		}
-		c = newClaudeSession(path, s.Agents[0], m.Created)
+		c = newSession()
 		c.before = state.exitCutoff
 		c.main.before = c.before
-		c.main.jsonl.mark = state.mark(func() *model.Agent { return &c.root })
 		err = c.main.parseContext(ctx, &c.root, &c.base, c.links, after)
 	}
 	state.claude = c
@@ -706,31 +742,33 @@ func loadClaude(m model.Manifest, s *model.Snapshot, state *runState, ctx contex
 	loadExternal(s, launches, state.external, externalHome())
 }
 
+// parsed reports whether this session has read any native transcript records.
+// Before a transcript exists on disk, Refresh has nothing to discard when
+// runtime.Started updates hookSince (see Loader.Refresh).
+func (c *claudeSession) parsed() bool {
+	return c.observed || (c.main != nil && c.main.jsonl.offset > 0) || len(c.subs) > 0 || len(c.runs) > 0
+}
+
 func (c *claudeSession) openCalls() map[string]map[string]bool {
 	out := map[string]map[string]bool{}
-	if c.main != nil && len(c.main.calls) > 0 {
-		m := make(map[string]bool, len(c.main.calls))
-		for id := range c.main.calls {
-			if id != "" {
-				m[id] = true
+	add := func(id string, file *claudeFile) {
+		if file == nil || len(file.calls) == 0 {
+			return
+		}
+		m := make(map[string]bool, len(file.calls))
+		for _, call := range file.calls {
+			if call.id != "" {
+				m[call.id] = true
 			}
 		}
 		if len(m) > 0 {
-			out[""] = m
+			out[id] = m
 		}
 	}
-	for subID, sub := range c.subs {
-		if sub == nil || sub.file == nil || len(sub.file.calls) == 0 {
-			continue
-		}
-		m := make(map[string]bool, len(sub.file.calls))
-		for id := range sub.file.calls {
-			if id != "" {
-				m[id] = true
-			}
-		}
-		if len(m) > 0 {
-			out[subID] = m
+	add("", c.main)
+	for id, sub := range c.subs {
+		if sub != nil {
+			add(id, sub.file)
 		}
 	}
 	return out
@@ -1096,7 +1134,12 @@ type claudeToolUseResultWire struct {
 	TaskIDSnake       string        `json:"task_id"`
 	ShellID           string        `json:"shell_id"`
 	Stdout            claudeRawJSON `json:"stdout"`
-	Success           bool          `json:"success"`
+	Success           any           `json:"success"`
+	Error             any           `json:"error"`
+	IsError           bool          `json:"is_error"`
+	IsErrorCamel      bool          `json:"isError"`
+	ToolUseID         claudeRawJSON `json:"tool_use_id"`
+	ToolUseIDCamel    claudeRawJSON `json:"toolUseId"`
 	AgentID           string        `json:"agentId"`
 	AgentIDSnake      string        `json:"agent_id"`
 	Status            string        `json:"status"`
@@ -1111,16 +1154,51 @@ type claudeToolUseResultWire struct {
 	Summary           string        `json:"summary"`
 }
 
+// Project only receipt fields the collectors consume. Large output and
+// file bodies stay lazy in the wire decoder.
+func (r *claudeToolUseResultWire) receipt() object {
+	if r == nil {
+		return nil
+	}
+	o := object{"status": r.Status, "success": r.Success, "error": r.Error, "is_error": r.IsError || r.IsErrorCamel}
+	if r.ToolUseID != nil {
+		o["tool_use_id"] = (&claudeLazyString{raw: r.ToolUseID}).value()
+	}
+	if r.ToolUseIDCamel != nil {
+		o["toolUseId"] = (&claudeLazyString{raw: r.ToolUseIDCamel}).value()
+	}
+	if r.BackgroundTaskID != "" {
+		o["backgroundTaskId"], o["description"] = r.BackgroundTaskID, r.Description
+	}
+	if r.TaskID != "" || r.TaskIDSnake != "" || r.ShellID != "" {
+		o["taskId"], o["task_id"], o["shell_id"] = r.TaskID, r.TaskIDSnake, r.ShellID
+	}
+	if len(r.Task) > 0 {
+		var task claudeToolUseResultTaskWire
+		if json.Unmarshal(r.Task, &task) == nil && task.ID != "" {
+			o["task"] = object{"id": task.ID}
+		}
+	}
+	if r.SearchCount != nil {
+		o["searchCount"] = *r.SearchCount
+	}
+	if r.Stdout != nil {
+		o["stdout"] = &claudeLazyString{raw: r.Stdout}
+	}
+	if id := firstNonEmpty(r.AgentID, r.AgentIDSnake); id != "" {
+		o["agentId"] = id
+	}
+	if r.RunID != "" || r.RunIDSnake != "" || r.ScriptPath != "" || r.ScriptPathSnake != "" || r.WorkflowName != "" || r.WorkflowNameSnake != "" || r.Summary != "" {
+		o["runId"], o["summary"] = firstNonEmpty(r.RunID, r.RunIDSnake), r.Summary
+		o["scriptPath"] = firstNonEmpty(r.ScriptPath, r.ScriptPathSnake)
+		o["workflowName"] = firstNonEmpty(r.WorkflowName, r.WorkflowNameSnake)
+	}
+	return o
+}
+
 type claudeOriginWire struct {
-	Kind               string `json:"kind"`
-	MsgID              string `json:"msg_id"`
-	Handback           bool   `json:"handback"`
-	SenderTaskID       string `json:"senderTaskId"`
-	HandbackReportText string `json:"handbackReportText"`
-	Plugin             string `json:"plugin"`
-	InboundOrigin      string `json:"inbound_origin"`
-	Name               string `json:"name"`
-	Body               string `json:"body"`
+	Kind  string `json:"kind"`
+	MsgID string `json:"msg_id"`
 }
 
 type claudeAttachmentWire struct {
@@ -1144,14 +1222,15 @@ type claudeRuleFileWire struct {
 }
 
 type claudeWireRecord struct {
-	Type                string             `json:"type"`
-	Timestamp           string             `json:"timestamp"`
-	SessionID           string             `json:"sessionId"`
-	UUID                string             `json:"uuid"`
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp"`
+	claudeRecordRef
+	IsError             bool               `json:"is_error"`
 	CWD                 string             `json:"cwd"`
 	IsMeta              bool               `json:"isMeta"`
 	IsCompactSummary    bool               `json:"isCompactSummary"`
 	QueueTranscriptOnly bool               `json:"queueTranscriptOnly"`
+	TranscriptOnly      bool               `json:"isVisibleInTranscriptOnly"`
 	IsSidechain         bool               `json:"isSidechain"`
 	ParentToolUseID     string             `json:"parent_tool_use_id"`
 	IsAPIErrorMessage   bool               `json:"isApiErrorMessage"`
@@ -1214,6 +1293,26 @@ func claudeInterruptWire(contentStr string, blocks []claudeContentBlockWire) boo
 	return false
 }
 
+// Esc follows the same parent chain as a reply. An old branch's stop
+// must not interrupt the latest question or dismiss its pending ask.
+func (f *claudeFile) interrupt(a *model.Agent, ref claudeRecordRef, at time.Time) {
+	if ref.parent() == "" {
+		f.inRelay = false // Esc is a user action, even just after a relay
+	}
+	if f.owners.current != nil || f.inRelay {
+		owner := f.recordOwner(a, ref.UUID, ref.ParentUUID, ref.LogicalParentUUID)
+		f.owners.interrupt(a, owner, f.jsonl.offset)
+		if owner != f.owners.current {
+			return
+		}
+	}
+	model.SetAgentStatus(a, model.Done, at)
+	if a.Status == model.Done && a.StatusAt.Equal(at) {
+		a.Interrupted = true
+	}
+	f.clearAsk(a, at)
+}
+
 func claudeHarnessTurnWire(w *claudeWireRecord, contentStr string, blocks []claudeContentBlockWire) bool {
 	if w.IsCompactSummary || w.QueueTranscriptOnly || claudeInterruptWire(contentStr, blocks) {
 		return false
@@ -1241,14 +1340,24 @@ func claudeHarnessTurnWire(w *claudeWireRecord, contentStr string, blocks []clau
 	return false
 }
 
-func claudeUserEntryText(text string) string {
-	if isHarnessInjectedUserText(text) {
-		return text
+func addClaudeMessage(a *model.Agent, role, text, id string, at time.Time) {
+	e := model.Entry{Time: at, Role: role, Text: text, NativeID: id}
+	if role == "user" {
+		if effort := claudeEffortFromLocalCommand(text); effort != "" {
+			a.Effort = effort
+		}
+		// A pasted example can start with the same tag as a native injection.
+		// Classify the original block before removing its paste wrapper.
+		if isHarnessInjectedUserText(text) {
+			e.Origin = model.EntryHarness
+		} else {
+			e.Text = UnwrapPastedContent(text)
+		}
 	}
-	return UnwrapPastedContent(text)
+	a.Entries = model.AddEntry(a.Entries, e)
 }
 
-func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire) (string, []model.Image) {
+func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire, directImages []model.Image) (string, []model.Image) {
 	if contentStr != "" {
 		if isHarnessInjectedUserText(contentStr) {
 			return "", nil
@@ -1259,66 +1368,62 @@ func claudeUserPromptWire(contentStr string, blocks []claudeContentBlockWire) (s
 		return "", nil
 	}
 	var parts []string
-	hasImage := false
 	for i := range blocks {
-		switch blocks[i].Type {
-		case "tool_result":
+		if blocks[i].Type != "text" {
 			continue
-		case "text":
-			text := blocks[i].Text
-			if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
-				continue
-			}
-			parts = append(parts, text)
-		case "image":
-			hasImage = true
 		}
+		text := blocks[i].Text
+		if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
+			continue
+		}
+		parts = append(parts, text)
 	}
-	var imgs []model.Image
-	if hasImage {
-		imgs = claudeImagesWire(blocks, false)
-	}
-	return strings.Join(parts, "\n"), imgs
+	return strings.Join(parts, "\n"), directImages
 }
 
-func claudePersonaPeerWire(origin *claudeOriginWire, hasOrigin bool, contentStr string, blocks []claudeContentBlockWire) (text string, stop, ok bool) {
-	if !hasOrigin || origin.Kind != "peer" || origin.Handback {
-		return "", false, false
-	}
-	if origin.SenderTaskID != "" || origin.HandbackReportText != "" || origin.Plugin != "" || origin.InboundOrigin != "" {
-		return "", false, false
-	}
-	envelope := contentStr
-	if envelope == "" && len(blocks) > 0 {
-		var parts []string
-		for i := range blocks {
-			if blocks[i].Type == "text" && blocks[i].Text != "" {
-				parts = append(parts, blocks[i].Text)
-			}
+// A phone Stop starts Claude's acknowledgement turn. Only a later user
+// instruction can resume the work, irrespective of how that turn ends.
+func (f *claudeFile) personaPrompt(a *model.Agent, s *model.Snapshot, id, text string, stamp time.Time, stop bool) {
+	a.Wakeup = nil
+	e := model.Entry{Time: stamp, Role: "user", Text: text, NativeID: id}
+	if stop {
+		e.Origin = model.EntryPersonaStop
+		f.clearAsk(a, stamp)
+	} else {
+		a.UserTurns = model.AddUserTurn(a.UserTurns, e)
+		if s != nil && a.Task == "" {
+			a.Task = promptTitle(text)
 		}
-		envelope = strings.Join(parts, "\n")
 	}
-	envFrom, tagged, hasFromName, hasTag := claudeCrossSession(envelope)
-	if !hasTag {
-		return "", false, false
+	f.prompt(a, e)
+	a.Entries = model.AddEntry(a.Entries, e)
+	if !stamp.Before(a.StatusAt) {
+		clear(f.resumePrompts)
+		a.AutoContinueHeld = stop
 	}
-	if hasFromName && envFrom != personaPeerName {
-		return "", false, false
+	model.SetAgentStatus(a, model.Active, stamp)
+	f.replied = false
+}
+
+// As in claudeMatchPrompt, an image alone is input. An image accompanying
+// only filtered harness text is part of that injected message.
+func (f *claudeFile) resumeOnPrompt(a *model.Agent, id, text string, imageOnly bool, stamp time.Time) {
+	if stamp.Before(a.StatusAt) || !imageOnly && strings.TrimSpace(UnwrapPastedContent(text)) == "" {
+		return
 	}
-	from := envFrom
-	if origin.Name != "" {
-		if origin.Name != personaPeerName {
-			return "", false, false
-		}
-		from = origin.Name
+	if f.resumePrompts != nil && id != "" {
+		f.resumePrompts[id] = true
+		return
 	}
-	if from != personaPeerName {
-		return "", false, false
-	}
-	if strings.TrimSpace(origin.Body) != "" {
-		tagged = origin.Body
-	}
-	return personaPeerBody(tagged)
+	a.AutoContinueHeld = false
+}
+
+func claudeTranscriptOnly(o object) bool {
+	return o["queueTranscriptOnly"] == true || o["isVisibleInTranscriptOnly"] == true
+}
+
+func claudeHumanRecord(o object) bool {
+	return !claudeTranscriptOnly(o) && claudeHumanSource(str(nested(o["origin"], "kind")), str(o["promptSource"]), str(o["turnOrigin"]))
 }
 
 func (f *claudeFile) noteRuleRereadWire(tur *claudeToolUseResultWire, at time.Time) {
@@ -1342,9 +1447,40 @@ func (f *claudeFile) noteRuleRereadWire(tur *claudeToolUseResultWire, at time.Ti
 	}
 }
 
+func (c *claudeInvocation) startShell(a *model.Agent, command, cwd string, background bool, at time.Time) {
+	id := c.tool.ID
+	c.shell = &shellCall{command: command, cwd: cwd}
+	noteCommandEffect(a, c.effectID(), command, at)
+	if command != "" {
+		a.Commands.Start(model.Command{ID: id, Call: c.tool, Command: command, Cwd: cwd, Started: at, Background: background})
+	}
+	c.dispatch = dispatchCommand(command)
+	c.cli = externalTaskCLI(command)
+	if ops := ephemeralOps(command); len(ops) > 0 {
+		c.ephemeral = &ephemeralCall{ops: ops, at: at}
+	}
+	commandStarted(a, id, command, at)
+}
+
+func (f *claudeFile) delegate(a *model.Agent, s *model.Snapshot, c *claudeInvocation, description, prompt, kind string, at time.Time) {
+	title := firstNonEmpty(description, prompt)
+	c.title, c.dispatch = model.Clip(model.OneLine(title), 100), true
+	a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "delegated · " + kind, Text: title})
+	if s != nil {
+		f.delegations++
+		s.Tasks = append(s.Tasks, model.Task{
+			ID: "delegate:" + c.tool.ID, DisplayID: "D" + fmt.Sprint(f.delegations), Title: c.title, Description: prompt,
+			Status: model.Active, StatusAt: at, Entries: []model.Entry{{Time: at, Role: "native call", Text: c.tool.ID, Call: c.tool}},
+		})
+	}
+}
+
 func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlockWire, agent *model.Agent, s *model.Snapshot, stamp time.Time) (asked bool) {
-	name := blk.Name
-	callID := blk.ID
+	name, callID := blk.Name, blk.ID
+	call := f.startCall(agent, w.claudeRecordRef, callID, name)
+	if call == nil {
+		return false
+	}
 	rawIn := bytes.TrimSpace(blk.Input)
 	isObj := len(rawIn) > 0 && rawIn[0] == '{'
 
@@ -1372,24 +1508,9 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 			RunInBackground bool   `json:"run_in_background"`
 		}
 		if isObj && json.Unmarshal(rawIn, &in) == nil {
-			cwd := firstNonEmpty(w.CWD, agent.Cwd)
-			noteCommandEffect(agent, callID, in.Command, stamp)
-			f.shellCalls[callID] = shellCall{command: in.Command, cwd: cwd}
-			if in.Command != "" {
-				agent.Commands.Start(model.Command{ID: callID, Command: in.Command, Cwd: cwd, Started: stamp, Background: in.RunInBackground})
-			}
+			call.startShell(agent, in.Command, firstNonEmpty(w.CWD, agent.Cwd), in.RunInBackground, stamp)
 			activity = describeCommand(in.Command)
 			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
-			if dispatchCommand(in.Command) {
-				f.dispatchCalls[callID] = true
-			}
-			if cli := externalTaskCLI(in.Command); cli != "" {
-				f.launchCalls[callID] = cli
-			}
-			if ops := ephemeralOps(in.Command); len(ops) > 0 {
-				f.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: stamp}
-			}
-			commandStarted(agent, callID, in.Command, stamp)
 		} else {
 			needObj = true
 		}
@@ -1518,7 +1639,6 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 		if !isObj || json.Unmarshal(rawIn, &in) == nil {
 			activity = "搜索 " + in.Query
 			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
-			f.searches[callID] = model.Entry{Time: stamp, Text: activity}
 		} else {
 			needObj = true
 		}
@@ -1543,7 +1663,7 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 			Command     string `json:"command"`
 		}
 		if !isObj || json.Unmarshal(rawIn, &in) == nil {
-			f.stopCalls[callID] = firstNonEmpty(in.ShellID, in.TaskIDSnake, in.TaskID)
+			call.stop = firstNonEmpty(in.ShellID, in.TaskIDSnake, in.TaskID)
 			activity = name
 			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
 		} else {
@@ -1559,17 +1679,7 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 		if !isObj || json.Unmarshal(rawIn, &in) == nil {
 			activity = "派出 " + firstNonEmpty(in.Description, in.SubagentType, "子 Agent")
 			bgDesc = firstNonEmpty(in.Description, in.Command, activity)
-			f.dispatchCalls[callID] = true
-			title := in.Description
-			if title == "" {
-				title = in.Prompt
-			}
-			f.toolTitles[callID] = model.Clip(model.OneLine(title), 100)
-			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "delegated · " + in.SubagentType, Text: title})
-			if s != nil {
-				taskID := "delegate:" + callID
-				s.Tasks = append(s.Tasks, model.Task{ID: taskID, DisplayID: "D" + fmt.Sprint(len(f.toolTitles)), Title: f.toolTitles[callID], Description: in.Prompt, Status: model.Active, StatusAt: stamp, Entries: []model.Entry{{Time: stamp, Role: "native call", Text: callID}}})
-			}
+			f.delegate(agent, s, call, in.Description, in.Prompt, in.SubagentType, stamp)
 		} else {
 			needObj = true
 		}
@@ -1623,94 +1733,223 @@ func (f *claudeFile) applyToolUseWire(w *claudeWireRecord, blk *claudeContentBlo
 	}
 
 	if needObj {
-		in := decodeObj()
-		if name == "Bash" {
-			cwd := firstNonEmpty(w.CWD, agent.Cwd)
-			noteCommandEffect(agent, callID, str(in["command"]), stamp)
-			f.shellCalls[callID] = shellCall{command: str(in["command"]), cwd: cwd}
-			if str(in["command"]) != "" {
-				bg, _ := in["run_in_background"].(bool)
-				agent.Commands.Start(model.Command{ID: callID, Command: str(in["command"]), Cwd: cwd, Started: stamp, Background: bg})
-			}
-		}
-		if name == "KillShell" || name == "TaskStop" {
-			f.stopCalls[callID] = firstNonEmpty(str(in["shell_id"]), str(in["task_id"]), str(in["taskId"]))
-		}
-		model.SetAgentStatus(agent, model.Active, stamp)
-		activity = claudeToolActivity(name, in)
-		agent.Act(activity, stamp)
-		f.calls[callID] = activity
-		f.backgroundCalls[callID] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: stamp}
-		agent.Wakeup = claudeWakeup(name, callID, in, stamp)
-		if name == "WebSearch" {
-			f.searches[callID] = model.Entry{Time: stamp, Text: activity}
-		}
-		if ed := claudeChanges(name, in, stamp); len(ed) > 0 {
-			f.edits[callID] = ed
-		}
-		if name == "Agent" || name == "Task" || name == "Workflow" || name == "Bash" && dispatchCommand(str(in["command"])) {
-			f.dispatchCalls[callID] = true
-		}
-		if cli := externalTaskCLI(str(in["command"])); name == "Bash" && cli != "" {
-			f.launchCalls[callID] = cli
-		}
-		if ops := ephemeralOps(str(in["command"])); name == "Bash" && len(ops) > 0 {
-			f.ephemeralCalls[callID] = ephemeralCall{ops: ops, at: stamp}
-		}
-		if name == "Workflow" {
-			f.workflowCall(callID, in, stamp)
-		}
-		if name == "Bash" {
-			commandStarted(agent, callID, str(in["command"]), stamp)
-		}
-		if name == "AskUserQuestion" {
-			if ask := claudeAsk(in, stamp); ask != nil {
-				ask.ID = callID
-				agent.Ask = ask
-				f.asks[callID] = true
-				asked = true
-			}
-		}
-		if name == "Agent" || name == "Task" {
-			title := str(in["description"])
-			if title == "" {
-				title = str(in["prompt"])
-			}
-			f.toolTitles[callID] = model.Clip(model.OneLine(title), 100)
-			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "delegated · " + str(in["subagent_type"]), Text: title})
-			if s != nil {
-				taskID := "delegate:" + callID
-				s.Tasks = append(s.Tasks, model.Task{ID: taskID, DisplayID: "D" + fmt.Sprint(len(f.toolTitles)), Title: f.toolTitles[callID], Description: str(in["prompt"]), Status: model.Active, StatusAt: stamp, Entries: []model.Entry{{Time: stamp, Role: "native call", Text: callID}}})
-			}
-		}
-		if s != nil && name == "TaskUpdate" {
-			f.taskUpdates[callID] = in
-		}
-		if claudePlanOwnerWire(agent, w) {
-			f.plan.call(agent, name, callID, in, stamp)
-		}
-		return asked
+		return f.applyToolInput(agent, s, call, decodeObj(), firstNonEmpty(w.CWD, agent.Cwd), stamp)
 	}
-
 	model.SetAgentStatus(agent, model.Active, stamp)
-	agent.Act(activity, stamp)
-	f.calls[callID] = activity
-	f.backgroundCalls[callID] = model.BackgroundTask{Description: bgDesc, Started: stamp}
+	agent.ActTool(call.tool, activity, stamp)
+	call.background = model.BackgroundTask{Description: bgDesc, Started: stamp}
+	call.edits, call.wakeup = edits, wakeup
 	agent.Wakeup = wakeup
-	if len(edits) > 0 {
-		f.edits[callID] = edits
+	return false
+}
+
+// Both the generic reader and the wire decoder's untyped inputs use
+// the same invocation that will receive the eventual result.
+func (f *claudeFile) applyToolInput(a *model.Agent, s *model.Snapshot, call *claudeInvocation, in object, cwd string, at time.Time) bool {
+	name, id := call.tool.Name, call.tool.ID
+	activity := claudeToolActivity(name, in)
+	model.SetAgentStatus(a, model.Active, at)
+	a.ActTool(call.tool, activity, at)
+	call.background = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: at}
+	call.edits = claudeChanges(name, in, at)
+	call.wakeup = claudeWakeup(name, id, in, at)
+	a.Wakeup = call.wakeup
+	switch name {
+	case "Bash":
+		bg, _ := in["run_in_background"].(bool)
+		call.startShell(a, str(in["command"]), cwd, bg, at)
+	case "KillShell", "TaskStop":
+		call.stop = firstNonEmpty(str(in["shell_id"]), str(in["task_id"]), str(in["taskId"]))
+	case "Agent", "Task":
+		f.delegate(a, s, call, str(in["description"]), str(in["prompt"]), str(in["subagent_type"]), at)
+	case "Workflow":
+		call.dispatch = true
+		call.workflow = workflowCall(in, at)
+	case "TodoWrite", "TaskCreate", "TaskUpdate":
+		f.plan.call(a, call, in, at)
+	case "AskUserQuestion":
+		if ask := claudeAsk(in, at); ask != nil {
+			ask.ID = id
+			a.Ask, call.ask = ask, ask
+			return true
+		}
 	}
 	return false
+}
+
+// Both decoders consume the same pending invocation. A replay must not
+// close another step or attach the same image a second time.
+func (f *claudeFile) applyToolResult(agent *model.Agent, s *model.Snapshot, links map[string]string, ref claudeRecordRef, id string, result object, failed bool, content any, images []model.Image, stamp time.Time) {
+	call, owner := f.takeCall(agent, ref, id)
+	if f.jsonl.path != "" && agent.ParentID == "" {
+		// A record spanning multiple prompts has no single search target.
+		if f.resultOwner != nil && f.resultOwner != owner {
+			f.resultOwner = detached
+		} else {
+			f.resultOwner = owner
+		}
+		if owner != nil && owner.ID != "" && owner != f.owners.current {
+			agent.EarlierRevision = f.jsonl.offset
+		}
+	}
+	if call == nil {
+		return
+	}
+	tool := call.tool
+	addClaudeImagesList(agent, images, model.Entry{Time: stamp, Role: "user", Owner: owner, Call: tool})
+	if tool != nil {
+		f.endInvocation(agent, call, content, failed, stamp)
+		if !failed {
+			f.plan.result(agent, call, result, stamp)
+			if tool.Name == "TaskUpdate" && s != nil && result["success"] == true {
+				applyClaudeTaskTool(s, "TaskUpdate", call.task, stamp)
+			}
+			if count, ok := result["searchCount"].(float64); tool.Name == "WebSearch" && ok {
+				agent.NoteSearch(tool, stamp, count > 0)
+			}
+		}
+	}
+	if id := str(result["backgroundTaskId"]); id != "" && !failed {
+		task := call.background
+		if tool == nil {
+			task = model.BackgroundTask{Description: firstNonEmpty(str(result["description"]), id), Started: stamp}
+		}
+		if agent.Background == nil {
+			agent.Background = map[string]model.BackgroundTask{}
+		}
+		task.Output = claudeTaskOutput(f.jsonl.path, claudeContentResultText(content), id)
+		agent.Background[id] = task
+		f.backgroundChanges[id] = stamp
+		if f.launchedBackground == nil {
+			f.launchedBackground = map[string]bool{}
+		}
+		f.launchedBackground[id] = true
+	}
+	if tool != nil && (tool.Name == "KillShell" || tool.Name == "TaskStop") {
+		id := firstNonEmpty(call.stop, str(result["task_id"]), str(result["taskId"]), str(result["shell_id"]))
+		if id != "" && !failed {
+			delete(agent.Background, id)
+			f.backgroundChanges[id] = stamp
+			if runID := f.workflowTasks[id]; runID != "" {
+				f.noteWorkflowState(runID, model.WorkflowKilled, stamp)
+			} else if _, isRun := f.workflowRuns[id]; isRun {
+				f.noteWorkflowState(id, model.WorkflowKilled, stamp)
+			}
+			if s != nil {
+				if child := agentByID(s, id); child != nil && child.ID != agent.ID && !child.Status.Ended() {
+					model.SetAgentStatus(child, model.Stopped, stamp)
+				}
+				for i := range s.Tasks {
+					t := &s.Tasks[i]
+					if t.Owner == id && !t.Status.Ended() {
+						model.SetTaskStatus(t, model.Stopped, stamp)
+					}
+				}
+			}
+		}
+	}
+	if !failed {
+		f.workflowStarted(call.workflow, result, content, stamp)
+	}
+	if call.cli != "" || call.ephemeral != nil {
+		output := claudeJoinNonEmpty("\n", claudeToolResultText(content), claudeLazyStr(result["stdout"]))
+		if call.cli != "" {
+			f.launches = append(f.launches, externalLaunches(output, call.cli, agent.ID, stamp)...)
+		}
+		if call.ephemeral != nil {
+			noteEphemeralEnv(agent, *call.ephemeral, output, failed, stamp)
+		}
+	}
+	childID := str(result["agentId"])
+	if childID == "" {
+		childID = str(result["agent_id"])
+	}
+	childStatus := claudeSubagentResultStatus(str(result["status"]), failed)
+	if s != nil && tool != nil && (tool.Name == "Agent" || tool.Name == "Task") {
+		for i := range s.Tasks {
+			t := &s.Tasks[i]
+			if len(t.Entries) == 0 || t.Entries[0].Call != tool {
+				continue
+			}
+			if childID != "" {
+				t.Owner = childID
+			}
+			if childStatus.Ended() {
+				model.SetTaskStatus(t, childStatus, stamp)
+			}
+		}
+	}
+	if childID != "" {
+		title := call.title
+		if links != nil {
+			links[childID] = title
+		}
+		if childStatus == model.Active {
+			if f.asyncAgents == nil {
+				f.asyncAgents = map[string]bool{}
+			}
+			f.asyncAgents[childID] = true
+		}
+		if s != nil && childID != agent.ID {
+			child := agentByID(s, childID)
+			if child == nil {
+				s.Agents = append(s.Agents, model.Agent{ID: childID, ParentID: agent.ID, Name: title, Kind: "subagent", Status: model.Unknown, Task: title})
+				child = &s.Agents[len(s.Agents)-1]
+			}
+			if childStatus != "" {
+				model.SetAgentStatus(child, childStatus, stamp)
+				if child.Status.Ended() && child.Ask != nil && !child.Ask.At.After(child.StatusAt) {
+					child.Ask = nil
+				}
+			}
+		}
+	}
+}
+
+func (f *claudeFile) endInvocation(a *model.Agent, call *claudeInvocation, content any, failed bool, at time.Time) {
+	tool := call.tool
+	output := func() string { return claudeContentResultText(content) }
+	if call.ask != nil && a.Ask == call.ask {
+		a.Ask = nil
+	}
+	if call.wakeup != nil && a.Wakeup == call.wakeup {
+		a.Wakeup = wakeupResult(call.wakeup, output(), failed, at)
+	}
+	for _, edit := range call.edits {
+		if !failed && edit.Path != "" {
+			a.Changes = model.AddChange(a.Changes, edit)
+		}
+	}
+	r := model.ToolResult{Text: tool.Activity, At: at, Failed: failed, Wait: waitActivity(tool.Activity), Dispatch: call.dispatch && !failed}
+	if failed {
+		r.Error = failureLine(output())
+	}
+	if sh := call.shell; sh != nil {
+		if failed {
+			a.FailEffect(call.effectID())
+		}
+		commandReturned(a, tool.ID, func() (bool, string) { return failed, output() })
+		if i := slices.IndexFunc(a.Commands, func(c model.Command) bool { return c.Call == tool }); i >= 0 {
+			if cmd := claudeBashResultID(a.Commands[i:i+1], tool.ID, failed, at); cmd != nil {
+				noteCheck(a, *cmd)
+			}
+		}
+		end := commandEnd{Cwd: sh.cwd, Failed: failed, Reason: r.Error}
+		if failed {
+			end.Code, end.Silent = claudeExit(output())
+		}
+		r = commandResult(sh.command, at, end)
+	}
+	r.Call = tool
+	f.owners.result(a, call.owner, r, f.jsonl.offset)
 }
 
 func (f *claudeFile) applyUserOrAssistantWire(
 	w *claudeWireRecord,
 	contentStr string,
 	blocks []claudeContentBlockWire,
-	origin *claudeOriginWire,
-	hasOrigin bool,
+	origin claudeOriginWire,
 	tur *claudeToolUseResultWire,
-	hasTUR bool,
 	errStr string,
 	agent *model.Agent,
 	s *model.Snapshot,
@@ -1721,7 +1960,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
 		f.created = stamp
 	}
-	if w.Type == "user" && hasTUR && len(f.rules) > 0 {
+	if w.Type == "user" && tur != nil && len(f.rules) > 0 {
 		f.noteRuleRereadWire(tur, stamp)
 	}
 	if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
@@ -1740,9 +1979,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 				agent.Fallback = model.ModelFallback{}
 			}
 			if u := msg.Usage; u != nil {
-				if total := int(u.InputTokens) + int(u.CacheCreationInputTokens) + int(u.CacheReadInputTokens); total > 0 {
-					agent.Usage.Context = total
-					agent.Usage.At = stamp
+				if !w.IsAPIErrorMessage && msg.Model != "<synthetic>" {
+					if total := int(u.InputTokens) + int(u.CacheCreationInputTokens) + int(u.CacheReadInputTokens); total > 0 {
+						agent.Usage.Context = total
+						agent.Usage.At = stamp
+					}
 				}
 				if msg.Model != "" && msg.Model != "<synthetic>" {
 					agent.Usage.Model = model.Clip(model.OneLine(msg.Model), 120)
@@ -1750,9 +1991,9 @@ func (f *claudeFile) applyUserOrAssistantWire(
 			}
 		}
 	}
-	if w.Type == "user" && hasOrigin && origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification" {
+	if w.Type == "user" && origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification" {
 		if len(blocks) > 0 {
-			addClaudeImagesList(agent, claudeImagesWire(blocks, true), model.Entry{Time: stamp, Role: w.Type})
+			addClaudeImagesList(agent, collectClaudeImagesWire(blocks, false).images, model.Entry{Time: stamp, Role: w.Type})
 		}
 		text := contentStr
 		if text == "" {
@@ -1769,96 +2010,55 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		f.replied = false
 		return
 	}
-	if w.Type == "user" && hasOrigin && origin.Kind == "peer" {
-		text, stop, ok := claudePersonaPeerWire(origin, hasOrigin, contentStr, blocks)
-		if !ok || !f.noteCommandKeys(w.UUID, "", "", origin.MsgID, "") {
-			return
-		}
-		agent.Wakeup = nil
-		if !stop {
-			agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: text, NativeID: nativeID})
-			if s != nil && agent.Task == "" && text != "" {
-				agent.Task = promptTitle(text)
-			}
-		} else {
-			f.clearAsk(agent, stamp)
-		}
-		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: text, NativeID: nativeID})
-		model.SetAgentStatus(agent, model.Active, stamp)
-		f.replied = false
-		return
-	}
-	var prompted bool
-	var predecodedDirectImages []model.Image
-	hadDirectImageScan := false
+	entryImages := collectClaudeImagesWire(blocks, true)
+	var prompted, replayed bool
 	if w.Type == "user" && !w.IsMeta && !w.IsCompactSummary {
-		uText, uImages := claudeUserPromptWire(contentStr, blocks)
-		predecodedDirectImages = uImages
-		hadDirectImageScan = true
+		uText, uImages := claudeUserPromptWire(contentStr, blocks, entryImages.direct)
 		if uText != "" || len(uImages) > 0 {
-			var originMsgID string
-			if hasOrigin {
-				originMsgID = origin.MsgID
+			var peerKey string
+			if origin.MsgID != "" {
+				peerKey = "peer_msg:" + origin.MsgID
 			}
-			if !f.noteCommandKeys(w.UUID, "", "", originMsgID, "") {
-				return
-			}
+			replayed = !f.noteCommandKeys(w.UUID, peerKey)
+		}
+		if !replayed && (uText != "" || len(uImages) > 0) {
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
-			trimUserTurnImages(agent)
+			f.prompt(agent, model.Entry{Time: stamp, Role: "user", NativeID: nativeID, Text: uText})
+			if agent.AutoContinueHeld && !w.QueueTranscriptOnly && !w.TranscriptOnly && claudeHumanSource(origin.Kind, w.PromptSource, w.TurnOrigin) {
+				imageOnly := len(uImages) > 0 && strings.TrimSpace(claudeContentTextBlocks(blocks)) == ""
+				f.resumeOnPrompt(agent, nativeID, uText, imageOnly, stamp)
+			}
 			prompted = true
 		}
-	}
-	if len(blocks) > 0 {
-		var entryImages []model.Image
-		if hadDirectImageScan {
-			toolImgs := claudeImagesWireMode(blocks, false, true)
-			if len(predecodedDirectImages) > 0 && len(toolImgs) > 0 {
-				entryImages = append(append([]model.Image(nil), predecodedDirectImages...), toolImgs...)
-			} else if len(predecodedDirectImages) > 0 {
-				entryImages = predecodedDirectImages
-			} else {
-				entryImages = toolImgs
-			}
-		} else {
-			entryImages = claudeImagesWire(blocks, true)
-		}
-		addClaudeImagesList(agent, entryImages, model.Entry{Time: stamp, Role: w.Type})
 	}
 	titled := w.Type == "user" && s != nil && agent.Task == "" && !w.IsMeta && !w.IsCompactSummary
 	started := prompted || (w.Type == "user" && claudeHarnessTurnWire(w, contentStr, blocks))
 	if started {
 		agent.Wakeup = nil
 	}
-	if contentStr != "" {
-		if w.Type == "user" {
-			if effort := claudeEffortFromLocalCommand(contentStr); effort != "" {
-				agent.Effort = effort
-			}
-			if entryText := claudeUserEntryText(contentStr); entryText != "" {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: entryText, NativeID: nativeID})
-			}
-		} else {
-			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: contentStr, NativeID: nativeID})
-		}
+	if !replayed && contentStr != "" {
+		addClaudeMessage(agent, w.Type, contentStr, nativeID, stamp)
 		if titled {
 			agent.Task = promptTitle(contentStr)
 		}
 	}
 	asked := false
+	imageCursor := 0
 	for i := range blocks {
 		blk := &blocks[i]
+		firstImage := imageCursor
+		for imageCursor < len(entryImages.topBlocks) && entryImages.topBlocks[imageCursor] == i {
+			imageCursor++
+		}
+		if replayed && blk.Type != "tool_result" {
+			continue
+		}
+		if firstImage < imageCursor && blk.Type != "tool_result" {
+			addClaudeImagesList(agent, entryImages.images[firstImage:imageCursor], model.Entry{Time: stamp, Role: w.Type})
+		}
 		switch blk.Type {
 		case "text":
-			if w.Type == "user" {
-				if effort := claudeEffortFromLocalCommand(blk.Text); effort != "" {
-					agent.Effort = effort
-				}
-				if entryText := claudeUserEntryText(blk.Text); entryText != "" {
-					agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: entryText, NativeID: nativeID})
-				}
-			} else {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: w.Type, Text: blk.Text, NativeID: nativeID})
-			}
+			addClaudeMessage(agent, w.Type, blk.Text, nativeID, stamp)
 			if w.Type == "assistant" && agent.ParentID != "" {
 				msgID := ""
 				if msg != nil {
@@ -1874,213 +2074,17 @@ func (f *claudeFile) applyUserOrAssistantWire(
 				asked = true
 			}
 		case "tool_result":
-			callID := blk.ToolUseID
-			failed := blk.IsError
-			var lazy *claudeLazyContent
-			if len(blk.Content) > 0 {
-				lazy = &claudeLazyContent{raw: blk.Content}
+			var receipt object
+			if len(blocks) == 1 {
+				receipt = tur.receipt()
 			}
-			if failed {
-				agent.FailEffect(callID)
-			}
-			commandReturned(agent, callID, func() (bool, string) { return failed, lazy.resultText() })
-			if cmd := claudeBashResultID(agent.Commands, callID, failed, stamp); cmd != nil {
-				noteCheck(agent, *cmd)
-			}
-			if wk := agent.Wakeup; wk != nil && wk.CallID == callID {
-				agent.Wakeup = wakeupResult(wk, lazy.resultText(), failed, stamp)
-			}
-			if activity, ok := f.calls[callID]; ok {
-				delete(f.calls, callID)
-				r := model.ToolResult{Text: activity, At: stamp, Failed: failed, Wait: waitActivity(activity), Dispatch: f.dispatchCalls[callID] && !failed}
-				if failed {
-					r.Error = failureLine(lazy.resultText())
-				}
-				if call, ok := f.shellCalls[callID]; ok {
-					var code *int
-					var silent bool
-					if failed {
-						code, silent = claudeExit(lazy.resultText())
-					}
-					r = commandResult(call.command, stamp, commandEnd{Cwd: call.cwd, Code: code, Failed: failed, Silent: silent, Reason: r.Error})
-				}
-				agent.Result(r)
-			}
-			task, hadBgCall := f.backgroundCalls[callID]
-			if hadBgCall {
-				delete(f.backgroundCalls, callID)
-			}
-			if hasTUR && tur.BackgroundTaskID != "" && !failed {
-				id := tur.BackgroundTaskID
-				if !hadBgCall {
-					task = model.BackgroundTask{Description: firstNonEmpty(tur.Description, id), Started: stamp}
-				}
-				if agent.Background == nil {
-					agent.Background = map[string]model.BackgroundTask{}
-				}
-				task.Output = claudeTaskOutput(f.jsonl.path, lazy.resultText(), id)
-				agent.Background[id] = task
-				f.backgroundChanges[id] = stamp
-				if f.launchedBackground == nil {
-					f.launchedBackground = map[string]bool{}
-				}
-				f.launchedBackground[id] = true
-			}
-			if id, ok := f.stopCalls[callID]; ok {
-				delete(f.stopCalls, callID)
-				if hasTUR {
-					id = firstNonEmpty(id, tur.TaskIDSnake, tur.TaskID, tur.ShellID)
-				}
-				if id != "" && !failed {
-					delete(agent.Background, id)
-					f.backgroundChanges[id] = stamp
-					if runID := f.workflowTasks[id]; runID != "" {
-						f.noteWorkflowState(runID, model.WorkflowKilled, stamp)
-					} else if _, isRun := f.workflowRuns[id]; isRun {
-						f.noteWorkflowState(id, model.WorkflowKilled, stamp)
-					}
-					if s != nil {
-						if child := agentByID(s, id); child != nil && child.ID != agent.ID && !child.Status.Ended() {
-							model.SetAgentStatus(child, model.Stopped, stamp)
-						}
-						for i := range s.Tasks {
-							t := &s.Tasks[i]
-							if t.Owner == id && !t.Status.Ended() {
-								model.SetTaskStatus(t, model.Stopped, stamp)
-							}
-						}
-					}
-				}
-			}
-			if edits, ok := f.edits[callID]; ok {
-				delete(f.edits, callID)
-				for _, edit := range edits {
-					if !failed && edit.Path != "" {
-						agent.Changes = model.AddChange(agent.Changes, edit)
-					}
-				}
-			}
-			if len(f.plan.creates) > 0 || len(f.plan.updates) > 0 {
-				var taskID string
-				var success bool
-				if hasTUR {
-					success = tur.Success
-					if len(tur.Task) > 0 {
-						tb := bytes.TrimSpace(tur.Task)
-						if len(tb) > 0 && tb[0] == '{' {
-							var tw claudeToolUseResultTaskWire
-							if json.Unmarshal(tb, &tw) == nil {
-								taskID = tw.ID
-							}
-						}
-					}
-				}
-				f.plan.resultFields(agent, callID, failed, taskID, success, stamp)
-			}
-			if call, ok := f.searches[callID]; ok {
-				delete(f.searches, callID)
-				var sc *float64
-				if hasTUR {
-					sc = tur.SearchCount
-				} else if sb := bytes.TrimSpace(w.ToolUseResultSnake); len(sb) > 0 && sb[0] == '{' {
-					var sw struct {
-						SearchCount *float64 `json:"searchCount"`
-					}
-					if json.Unmarshal(sb, &sw) == nil {
-						sc = sw.SearchCount
-					}
-				}
-				if sc != nil && !failed {
-					agent.NoteSearch(callID, call.Text, call.Time, stamp, *sc > 0)
-				}
-			}
-			if f.asks[callID] {
-				delete(f.asks, callID)
-				agent.Ask = nil
-			}
-			delete(f.dispatchCalls, callID)
-			delete(f.shellCalls, callID)
-			var turPtr *claudeToolUseResultWire
-			if hasTUR {
-				turPtr = tur
-			}
-			f.workflowStartedWire(callID, failed, turPtr, lazy, stamp)
-			if cli := f.launchCalls[callID]; cli != "" {
-				delete(f.launchCalls, callID)
-				var stdout string
-				if hasTUR && len(tur.Stdout) > 0 {
-					ls := claudeLazyString{raw: tur.Stdout}
-					stdout = ls.value()
-				}
-				output := claudeJoinNonEmpty("\n", claudeToolResultText(lazy), stdout)
-				f.launches = append(f.launches, externalLaunches(output, cli, agent.ID, stamp)...)
-			}
-			if call, ok := f.ephemeralCalls[callID]; ok {
-				delete(f.ephemeralCalls, callID)
-				var stdout string
-				if hasTUR && len(tur.Stdout) > 0 {
-					ls := claudeLazyString{raw: tur.Stdout}
-					stdout = ls.value()
-				}
-				noteEphemeralEnv(agent, call, claudeJoinNonEmpty("\n", claudeToolResultText(lazy), stdout), failed, stamp)
-			}
-			if in, hasUpdate := f.taskUpdates[callID]; hasUpdate {
-				delete(f.taskUpdates, callID)
-				if s != nil && in != nil && !failed && hasTUR && tur.Success {
-					applyClaudeTaskTool(s, "TaskUpdate", in, stamp)
-				}
-			}
-			var childID, statusStr string
-			if hasTUR {
-				childID = tur.AgentID
-				if childID == "" {
-					childID = tur.AgentIDSnake
-				}
-				statusStr = tur.Status
-			}
-			childStatus := claudeSubagentResultStatus(statusStr, failed)
-			if s != nil {
-				if _, isDelegation := f.toolTitles[callID]; isDelegation {
-					for i := range s.Tasks {
-						t := &s.Tasks[i]
-						if len(t.Entries) == 0 || t.Entries[0].Text != callID {
-							continue
-						}
-						if childID != "" {
-							t.Owner = childID
-						}
-						if childStatus.Ended() {
-							model.SetTaskStatus(t, childStatus, stamp)
-						}
-					}
-				}
-			}
-			if childID != "" {
-				title := f.toolTitles[callID]
-				if links != nil {
-					links[childID] = title
-				}
-				if childStatus == model.Active {
-					if f.asyncAgents == nil {
-						f.asyncAgents = map[string]bool{}
-					}
-					f.asyncAgents[childID] = true
-				}
-				if s != nil && childID != agent.ID {
-					child := agentByID(s, childID)
-					if child == nil {
-						s.Agents = append(s.Agents, model.Agent{ID: childID, ParentID: agent.ID, Name: title, Kind: "subagent", Status: model.Unknown, Task: title})
-						child = &s.Agents[len(s.Agents)-1]
-					}
-					if childStatus != "" {
-						model.SetAgentStatus(child, childStatus, stamp)
-						if child.Status.Ended() && child.Ask != nil && !child.Ask.At.After(child.StatusAt) {
-							child.Ask = nil
-						}
-					}
-				}
-			}
+			result, status := matchClaudeReceipt(w.Type, len(blocks), blk.ToolUseID, blk.IsError, w.IsError, receipt)
+			content := &claudeLazyContent{raw: blk.Content}
+			f.applyToolResult(agent, s, links, w.claudeRecordRef, blk.ToolUseID, result, status == model.Failed, content, entryImages.images[firstImage:imageCursor], stamp)
 		}
+	}
+	if replayed {
+		return
 	}
 	stopReason := ""
 	if msg != nil {
@@ -2090,11 +2094,7 @@ func (f *claudeFile) applyUserOrAssistantWire(
 	case w.Type == "user":
 		switch {
 		case claudeInterruptWire(contentStr, blocks):
-			model.SetAgentStatus(agent, model.Done, stamp)
-			if agent.Status == model.Done && agent.StatusAt.Equal(stamp) {
-				agent.Interrupted = true
-			}
-			f.clearAsk(agent, stamp)
+			f.interrupt(agent, w.claudeRecordRef, stamp)
 		case started:
 			f.clearAsk(agent, stamp)
 			model.SetAgentStatus(agent, model.Active, stamp)
@@ -2102,11 +2102,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		}
 	case w.IsAPIErrorMessage:
 		f.clearAsk(agent, stamp)
-		text := claudeContentTextBlocks(blocks)
+		text := firstNonEmpty(claudeContentTextBlocks(blocks), contentStr)
 		claudeFail(agent, stamp, classifyAPIError(errStr, text, stamp, true), text)
 	case stopReason == "refusal":
 		f.clearAsk(agent, stamp)
-		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(claudeContentTextBlocks(blocks), "模型拒绝了这次请求"))
+		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(claudeContentTextBlocks(blocks), contentStr, "模型拒绝了这次请求"))
 	case claudeTurnEnd(stopReason):
 		if !asked {
 			f.clearAsk(agent, stamp)
@@ -2117,17 +2117,25 @@ func (f *claudeFile) applyUserOrAssistantWire(
 
 // applyWire applies a pre-decoded claudeWireRecord directly without re-boxing
 // to map[string]any. It returns needFallback=true (before mutating non-idempotent
-// state) when a field type mismatch or rare queued_command prompt requires
-// untyped applyRecord fallback.
+// state) for type mismatches, peer/queued prompts and historical replies.
 func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model.Snapshot, links map[string]string, after time.Time) (needFallback bool, err error) {
 	if err := f.checkCutoff(when(w.Timestamp)); err != nil {
 		return false, err
 	}
+	if !claudePlanOwnerWire(agent, w) {
+		return false, nil
+	}
+	defer func() {
+		if !needFallback && err == nil {
+			f.finishRecord(agent, w.claudeRecordRef)
+		}
+	}()
+	if f.jsonl.path != "" && agent.ParentID == "" && f.earlierReply(agent, w.Type, w.Subtype, w.claudeRecordRef) != nil {
+		// Keep history-only handling of late assistant blocks in applyRecord.
+		return w.Type == "assistant", nil
+	}
 	switch w.Type {
 	case "custom-title", "ai-title", "summary":
-		if !claudePlanOwnerWire(agent, w) {
-			return false, nil
-		}
 		f.seenAny = true
 		if w.Timestamp != "" {
 			if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
@@ -2150,9 +2158,6 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 		}
 		return false, nil
 	case "queue-operation":
-		if !claudePlanOwnerWire(agent, w) {
-			return false, nil
-		}
 		f.seenAny = true
 		stamp := when(w.Timestamp)
 		if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
@@ -2170,9 +2175,6 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 		}
 		return false, nil
 	case "system":
-		if !claudePlanOwnerWire(agent, w) {
-			return false, nil
-		}
 		f.seenAny = true
 		stamp := when(w.Timestamp)
 		if !stamp.IsZero() && (after.IsZero() || !stamp.Before(after)) && (f.created.IsZero() || stamp.Before(f.created)) {
@@ -2250,9 +2252,6 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 		if err := f.checkCutoff(stamp); err != nil {
 			return false, err
 		}
-		if !claudePlanOwnerWire(agent, w) {
-			return false, nil
-		}
 		if att.Type == "queued_command" {
 			var originKind string
 			if ob := bytes.TrimSpace(att.Origin); len(ob) > 0 && ob[0] == '{' {
@@ -2316,11 +2315,23 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 		}
 		return false, nil
 	case "user", "assistant":
-		if !claudePlanOwnerWire(agent, w) {
-			return false, nil
-		}
 		// Decode nested slices/objects BEFORE mutating non-idempotent state so
 		// any *json.UnmarshalTypeError cleanly falls back to applyRecord.
+		var origin claudeOriginWire
+		if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
+			if err := json.Unmarshal(ob, &origin); err != nil {
+				var typeErr *json.UnmarshalTypeError
+				if errors.As(err, &typeErr) {
+					return true, nil
+				}
+				return false, err
+			}
+			// Use the queued prompt reader for peer messages too. Its text
+			// blocks distinguish an empty paragraph from a missing field.
+			if w.Type == "user" && origin.Kind == "peer" {
+				return true, nil
+			}
+		}
 		var contentStr string
 		var blocks []claudeContentBlockWire
 		if w.Message != nil {
@@ -2341,21 +2352,12 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 				}
 			}
 		}
-		var origin claudeOriginWire
-		hasOrigin := false
-		if ob := bytes.TrimSpace(w.Origin); len(ob) > 0 && ob[0] == '{' {
-			if err := json.Unmarshal(ob, &origin); err != nil {
-				var typeErr *json.UnmarshalTypeError
-				if errors.As(err, &typeErr) {
-					return true, nil
-				}
-				return false, err
-			}
-			hasOrigin = true
+		var tur *claudeToolUseResultWire
+		tb := bytes.TrimSpace(w.ToolUseResult)
+		if len(tb) == 0 || tb[0] != '{' {
+			tb = bytes.TrimSpace(w.ToolUseResultSnake)
 		}
-		var tur claudeToolUseResultWire
-		hasTUR := false
-		if tb := bytes.TrimSpace(w.ToolUseResult); len(tb) > 0 && tb[0] == '{' {
+		if len(tb) > 0 && tb[0] == '{' {
 			if err := json.Unmarshal(tb, &tur); err != nil {
 				var typeErr *json.UnmarshalTypeError
 				if errors.As(err, &typeErr) {
@@ -2363,19 +2365,15 @@ func (f *claudeFile) applyWire(w *claudeWireRecord, agent *model.Agent, s *model
 				}
 				return false, err
 			}
-			hasTUR = true
 		}
 		var errStr string
 		if eb := bytes.TrimSpace(w.Error); len(eb) > 0 && eb[0] == '"' {
 			_ = json.Unmarshal(eb, &errStr)
 		}
 		f.seenAny = true
-		f.applyUserOrAssistantWire(w, contentStr, blocks, &origin, hasOrigin, &tur, hasTUR, errStr, agent, s, links, after)
+		f.applyUserOrAssistantWire(w, contentStr, blocks, origin, tur, errStr, agent, s, links, after)
 		return false, nil
 	default:
-		if !claudePlanOwnerWire(agent, w) {
-			return false, nil
-		}
 		f.seenAny = true
 		if w.Timestamp != "" {
 			if first := when(w.Timestamp); !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
@@ -2405,7 +2403,7 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 	if f.pastCutoff {
 		return f.jsonl.err()
 	}
-	return f.jsonl.readRecords(claudeParseRecord, func(line []byte) error {
+	return f.jsonl.readRecords(f.keepRecord, func(line []byte) error {
 		if int64(len(line)) > maxRecord && f.jsonl.acceptLarge != nil {
 			trimmed := bytes.TrimSpace(line)
 			if !json.Valid(trimmed) || (len(trimmed) > 0 && trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
@@ -2428,9 +2426,6 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			f.seenAny = true
 			f.applyRecord(record, agent, s, links, after)
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
 			return nil
 		}
 
@@ -2444,9 +2439,6 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 			}
 			f.seenAny = true
 			f.applyRecord(record, agent, s, links, after)
-			if f.jsonl.mark != nil {
-				f.jsonl.mark()
-			}
 			return nil
 		}
 
@@ -2464,9 +2456,6 @@ func (f *claudeFile) parse(agent *model.Agent, s *model.Snapshot, links map[stri
 		}
 		if needFallback {
 			return fallback()
-		}
-		if f.jsonl.mark != nil {
-			f.jsonl.mark()
 		}
 		return nil
 	})
@@ -2555,9 +2544,6 @@ func (f *claudeFile) clearAsk(agent *model.Agent, stamp time.Time) {
 	if agent != nil {
 		agent.Ask = nil
 	}
-	if len(f.asks) > 0 {
-		f.asks = map[string]bool{}
-	}
 }
 
 func claudeSubagentResultStatus(status string, failed bool) model.Status {
@@ -2588,8 +2574,15 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	if !claudePlanOwner(agent, o) {
 		return
 	}
-	toolTitles := f.toolTitles
-	taskUpdates := f.taskUpdates
+	ref := claudeRecordRefOf(o)
+	defer f.finishRecord(agent, ref)
+	var prior *model.PromptRef
+	if f.jsonl.path != "" && agent.ParentID == "" {
+		prior = f.earlierReply(agent, str(o["type"]), str(o["subtype"]), ref)
+		if prior != nil && o["type"] == "system" {
+			return
+		}
+	}
 	first := claudeRecordTime(o)
 	if !first.IsZero() && (after.IsZero() || !first.Before(after)) && (f.created.IsZero() || first.Before(f.created)) {
 		f.created = first
@@ -2653,30 +2646,31 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 			if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
 				return
 			}
-			if !f.noteCommand(o) {
+			keys := claudeCommandKeys(o)
+			if p.persona && claudeTranscriptOnly(o) || !f.newCommand(agent, keys) {
+				return
+			}
+			if p.persona && p.stop && stamp.Before(agent.StatusAt) {
+				f.linkCommand(keys, &model.PromptRef{Detached: true})
 				return
 			}
 			agent.Note(stamp)
 			nativeID := claudePromptID(o)
 			if p.persona {
-				agent.Wakeup = nil
-				if !p.stop {
-					agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: p.text, NativeID: nativeID})
-					if s != nil && agent.Task == "" && p.text != "" {
-						agent.Task = promptTitle(p.text)
-					}
-				} else {
-					f.clearAsk(agent, stamp)
-				}
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: p.text, NativeID: nativeID})
+				f.personaPrompt(agent, s, nativeID, p.text, stamp, p.stop)
 			} else {
 				addClaudeImages(agent, att["prompt"], model.Entry{Time: stamp, Role: "user", NativeID: nativeID})
 				addUserTurn(agent, nativeID, p.text, stamp, p.images)
+				f.prompt(agent, model.Entry{Time: stamp, Role: "user", NativeID: nativeID, Text: p.text})
+				if agent.AutoContinueHeld && claudeHumanRecord(o) {
+					imageOnly := len(p.images) > 0 && claudeLeadingPromptText(att["prompt"]) == ""
+					f.resumeOnPrompt(agent, nativeID, p.text, imageOnly, stamp)
+				}
 				agent.Wakeup = nil
 				if s != nil && agent.Task == "" && p.text != "" {
 					agent.Task = promptTitle(p.text)
 				}
-				if text := str(att["prompt"]); text != "" && !isHarnessInjectedUserText(text) && !strings.HasPrefix(strings.TrimSpace(text), "# AGENTS.md") {
+				if text := str(att["prompt"]); text != "" && !isHarnessInjectedUserText(text) {
 					if unwrapped := UnwrapPastedContent(text); unwrapped != "" {
 						agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: unwrapped, NativeID: nativeID})
 					}
@@ -2685,16 +2679,19 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 					c := obj(chunk)
 					if str(c["type"]) == "text" {
 						t := str(c["text"])
-						if !isHarnessInjectedUserText(t) && !strings.HasPrefix(strings.TrimSpace(t), "# AGENTS.md") {
+						if !isHarnessInjectedUserText(t) {
 							if unwrapped := UnwrapPastedContent(t); unwrapped != "" {
 								agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: unwrapped, NativeID: nativeID})
 							}
 						}
 					}
 				}
+				model.SetAgentStatus(agent, model.Active, stamp)
+				f.replied = false
 			}
-			model.SetAgentStatus(agent, model.Active, stamp)
-			f.replied = false
+			f.linkCommand(keys, f.owners.current)
+		} else if !claudeTranscriptOnly(o) && claudePersonaDelivery(o).relay {
+			f.relay(o)
 		}
 		return
 	}
@@ -2708,9 +2705,51 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 	if !after.IsZero() && (stamp.IsZero() || stamp.Before(after)) {
 		return
 	}
-	agent.Note(stamp)
 	message := obj(o["message"])
 	nativeID := str(o["uuid"])
+	if usage := obj(message["usage"]); role == "assistant" && usage != nil {
+		if o["isApiErrorMessage"] != true && str(message["model"]) != "<synthetic>" {
+			if total := claudeContextTokens(usage); total > 0 {
+				agent.Usage.Context = total
+				agent.Usage.At = stamp
+			}
+		}
+		if name := claudeModel(message); name != "" {
+			agent.Usage.Model = name
+		}
+	}
+	if prior != nil {
+		// Keep old answers searchable and link their tools without changing
+		// the active question, its status or its pending dialog.
+		if o["isApiErrorMessage"] == true {
+			return
+		}
+		content := message["content"]
+		if !prior.Detached {
+			addClaudeImages(agent, content, model.Entry{Time: stamp, Role: role})
+			if text := str(content); text != "" {
+				addClaudeMessage(agent, role, text, nativeID, stamp)
+			}
+		}
+		for _, block := range arr(content) {
+			b := obj(block)
+			switch str(b["type"]) {
+			case "tool_use":
+				if id := str(b["id"]); id != "" {
+					if call := f.startCall(agent, ref, id, str(b["name"])); call != nil {
+						call.tool = nil
+						call.owner = prior
+					}
+				}
+			case "text":
+				if !prior.Detached {
+					addClaudeMessage(agent, role, str(b["text"]), nativeID, stamp)
+				}
+			}
+		}
+		return
+	}
+	agent.Note(stamp)
 	if role == "assistant" {
 		f.replied = true
 		if effort := model.Clip(model.OneLine(str(o["effort"])), 40); effort != "" {
@@ -2766,15 +2805,6 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		}
 		return
 	}
-	if usage := obj(message["usage"]); role == "assistant" && usage != nil {
-		if total := claudeContextTokens(usage); total > 0 {
-			agent.Usage.Context = total
-			agent.Usage.At = stamp
-		}
-		if name := claudeModel(message); name != "" {
-			agent.Usage.Model = name
-		}
-	}
 	content := message["content"]
 	if claudeTaskNotification(o) {
 		addClaudeImages(agent, content, model.Entry{Time: stamp, Role: role})
@@ -2795,73 +2825,72 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		return
 	}
 	if role == "user" && str(nested(o["origin"], "kind")) == "peer" {
-		text, stop, ok := claudePersonaPeerUser(o)
-		if !ok || !f.noteCommand(o) {
+		if claudeTranscriptOnly(o) {
 			return
 		}
-		agent.Wakeup = nil
-		if !stop {
-			agent.UserTurns = model.AddUserTurn(agent.UserTurns, model.Entry{Time: stamp, Text: text, NativeID: nativeID})
-			if s != nil && agent.Task == "" && text != "" {
-				agent.Task = promptTitle(text)
-			}
-		} else {
-			f.clearAsk(agent, stamp)
+		delivery := claudePersonaDelivery(o)
+		if delivery.relay {
+			f.relay(o)
+			return
 		}
-		agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "user", Text: text, NativeID: nativeID})
-		model.SetAgentStatus(agent, model.Active, stamp)
-		f.replied = false
+		text, stop, ok := delivery.owner()
+		keys := claudeCommandKeys(o)
+		if !ok || !f.newCommand(agent, keys) {
+			return
+		}
+		if stop && stamp.Before(agent.StatusAt) {
+			f.linkCommand(keys, &model.PromptRef{Detached: true})
+			return
+		}
+		f.personaPrompt(agent, s, nativeID, text, stamp, stop)
+		f.linkCommand(keys, f.owners.current)
 		return
 	}
 	meta, _ := o["isMeta"].(bool)
 	summary, _ := o["isCompactSummary"].(bool)
-	var prompted bool
+	entryImages := collectClaudeImages(content, true)
+	var prompted, replayed bool
 	if role == "user" && !meta && !summary {
-		uText, uImages := claudeUserPrompt(content)
-		if uText != "" || len(uImages) > 0 {
-			if !f.noteCommand(o) {
-				return
-			}
+		uText, uImages := claudeUserPromptText(content), entryImages.direct
+		replayed = (uText != "" || len(uImages) > 0) && !f.noteCommand(o)
+		if !replayed && (uText != "" || len(uImages) > 0) {
 			addUserTurn(agent, nativeID, uText, stamp, uImages)
+			f.prompt(agent, model.Entry{Time: stamp, Role: "user", NativeID: nativeID, Text: uText})
+			if agent.AutoContinueHeld && claudeHumanRecord(o) {
+				imageOnly := len(uImages) > 0 && claudeLeadingPromptText(content) == ""
+				f.resumeOnPrompt(agent, nativeID, uText, imageOnly, stamp)
+			}
 			prompted = true
 		}
 	}
-	addClaudeImages(agent, content, model.Entry{Time: stamp, Role: role})
 	titled := role == "user" && s != nil && agent.Task == "" && !meta && !summary
 	started := prompted || (role == "user" && claudeHarnessTurn(o, content))
 	if started {
 		agent.Wakeup = nil // a new turn: the agreed wakeup is over (FT99-02)
 	}
-	if text := str(content); text != "" {
-		if role == "user" {
-			if effort := claudeEffortFromLocalCommand(text); effort != "" {
-				agent.Effort = effort
-			}
-			if entryText := claudeUserEntryText(text); entryText != "" {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: entryText, NativeID: nativeID})
-			}
-		} else {
-			agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: text, NativeID: nativeID})
-		}
+	if text := str(content); !replayed && text != "" {
+		addClaudeMessage(agent, role, text, nativeID, stamp)
 		if titled {
 			agent.Task = promptTitle(text)
 		}
 	}
 	asked := false
-	for _, chunk := range arr(content) {
+	imageCursor := 0
+	for i, chunk := range arr(content) {
 		c := obj(chunk)
+		firstImage := imageCursor
+		for imageCursor < len(entryImages.topBlocks) && entryImages.topBlocks[imageCursor] == i {
+			imageCursor++
+		}
+		if replayed && str(c["type"]) != "tool_result" {
+			continue
+		}
+		if firstImage < imageCursor && str(c["type"]) != "tool_result" {
+			addClaudeImagesList(agent, entryImages.images[firstImage:imageCursor], model.Entry{Time: stamp, Role: role})
+		}
 		switch str(c["type"]) {
 		case "text":
-			if role == "user" {
-				if effort := claudeEffortFromLocalCommand(str(c["text"])); effort != "" {
-					agent.Effort = effort
-				}
-				if entryText := claudeUserEntryText(str(c["text"])); entryText != "" {
-					agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: entryText, NativeID: nativeID})
-				}
-			} else {
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: role, Text: str(c["text"]), NativeID: nativeID})
-			}
+			addClaudeMessage(agent, role, str(c["text"]), nativeID, stamp)
 			if role == "assistant" && agent.ParentID != "" {
 				f.reply(agent, str(message["id"]), str(c["text"]), stamp)
 			}
@@ -2869,232 +2898,18 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 				agent.Task = promptTitle(str(c["text"]))
 			}
 		case "tool_use":
-			name := str(c["name"])
-			in := obj(c["input"])
-			callID := str(c["id"])
-			if name == "Bash" {
-				noteCommandEffect(agent, callID, str(in["command"]), stamp)
-				f.shellCalls[callID] = shellCall{command: str(in["command"]), cwd: firstNonEmpty(str(o["cwd"]), agent.Cwd)}
-				if cmd, ok := claudeBashCommand(c, stamp, firstNonEmpty(str(o["cwd"]), agent.Cwd)); ok {
-					agent.Commands.Start(cmd)
-				}
-			}
-			if name == "KillShell" || name == "TaskStop" {
-				f.stopCalls[callID] = firstNonEmpty(str(in["shell_id"]), str(in["task_id"]), str(in["taskId"]))
-			}
-			model.SetAgentStatus(agent, model.Active, stamp)
-			activity := claudeToolActivity(name, in)
-			agent.Act(activity, stamp)
-			f.calls[callID] = activity
-			f.backgroundCalls[callID] = model.BackgroundTask{Description: firstNonEmpty(str(in["description"]), str(in["command"]), activity), Started: stamp}
-			agent.Wakeup = claudeWakeup(name, callID, in, stamp)
-			if name == "WebSearch" {
-				f.searches[str(c["id"])] = model.Entry{Time: stamp, Text: activity}
-			}
-			if edits := claudeChanges(name, in, stamp); len(edits) > 0 {
-				f.edits[str(c["id"])] = edits
-			}
-			if name == "Agent" || name == "Task" || name == "Workflow" || name == "Bash" && dispatchCommand(str(in["command"])) {
-				f.dispatchCalls[str(c["id"])] = true
-			}
-			if cli := externalTaskCLI(str(in["command"])); name == "Bash" && cli != "" {
-				f.launchCalls[str(c["id"])] = cli
-			}
-			if ops := ephemeralOps(str(in["command"])); name == "Bash" && len(ops) > 0 {
-				f.ephemeralCalls[str(c["id"])] = ephemeralCall{ops: ops, at: stamp}
-			}
-			if name == "Workflow" {
-				f.workflowCall(str(c["id"]), in, stamp)
-			}
-			if name == "Bash" {
-				commandStarted(agent, str(c["id"]), str(in["command"]), stamp)
-			}
-			if name == "AskUserQuestion" {
-				if ask := claudeAsk(in, stamp); ask != nil {
-					ask.ID = str(c["id"])
-					agent.Ask = ask
-					f.asks[str(c["id"])] = true
-					asked = true
-				}
-			}
-			if name == "Agent" || name == "Task" {
-				title := str(in["description"])
-				if title == "" {
-					title = str(in["prompt"])
-				}
-				toolTitles[str(c["id"])] = model.Clip(model.OneLine(title), 100)
-				agent.Entries = model.AddEntry(agent.Entries, model.Entry{Time: stamp, Role: "delegated · " + str(in["subagent_type"]), Text: title})
-				if s != nil {
-					taskID := "delegate:" + str(c["id"])
-					s.Tasks = append(s.Tasks, model.Task{ID: taskID, DisplayID: "D" + fmt.Sprint(len(toolTitles)), Title: toolTitles[str(c["id"])], Description: str(in["prompt"]), Status: model.Active, StatusAt: stamp, Entries: []model.Entry{{Time: stamp, Role: "native call", Text: str(c["id"])}}})
-				}
-			}
-			if s != nil && name == "TaskUpdate" {
-				taskUpdates[str(c["id"])] = in
-			}
-			if claudePlanOwner(agent, o) {
-				f.plan.call(agent, name, str(c["id"]), in, stamp)
+			call := f.startCall(agent, ref, str(c["id"]), str(c["name"]))
+			if call != nil && f.applyToolInput(agent, s, call, obj(c["input"]), firstNonEmpty(str(o["cwd"]), agent.Cwd), stamp) {
+				asked = true
 			}
 		case "tool_result":
-			result := obj(o["toolUseResult"])
-			callID := str(c["tool_use_id"])
-			failed, _ := c["is_error"].(bool)
-			if failed {
-				agent.FailEffect(callID)
-			}
-			commandReturned(agent, callID, func() (bool, string) { return failed, claudeContentResultText(c["content"]) })
-			if cmd := claudeBashResult(agent.Commands, c, stamp); cmd != nil {
-				noteCheck(agent, *cmd)
-			}
-			if w := agent.Wakeup; w != nil && w.CallID == callID {
-				agent.Wakeup = wakeupResult(w, claudeContentResultText(c["content"]), failed, stamp)
-			}
-			if activity, ok := f.calls[callID]; ok {
-				delete(f.calls, callID)
-				r := model.ToolResult{Text: activity, At: stamp, Failed: failed, Wait: waitActivity(activity), Dispatch: f.dispatchCalls[callID] && !failed}
-				if failed {
-					r.Error = failureLine(claudeContentResultText(c["content"]))
-				}
-				if call, ok := f.shellCalls[callID]; ok {
-					var code *int
-					var silent bool
-					if failed {
-						code, silent = claudeExit(claudeContentResultText(c["content"]))
-					}
-					r = commandResult(call.command, stamp, commandEnd{Cwd: call.cwd, Code: code, Failed: failed, Silent: silent, Reason: r.Error})
-				}
-				agent.Result(r)
-			}
-			task, hadBgCall := f.backgroundCalls[callID]
-			if hadBgCall {
-				delete(f.backgroundCalls, callID)
-			}
-			if id := str(result["backgroundTaskId"]); id != "" && !failed {
-				if !hadBgCall {
-					task = model.BackgroundTask{Description: firstNonEmpty(str(result["description"]), id), Started: stamp}
-				}
-				if agent.Background == nil {
-					agent.Background = map[string]model.BackgroundTask{}
-				}
-				task.Output = claudeTaskOutput(f.jsonl.path, claudeContentResultText(c["content"]), id)
-				agent.Background[id] = task
-				f.backgroundChanges[id] = stamp
-				if f.launchedBackground == nil {
-					f.launchedBackground = map[string]bool{}
-				}
-				f.launchedBackground[id] = true
-			}
-			if id, ok := f.stopCalls[callID]; ok {
-				delete(f.stopCalls, callID)
-				id = firstNonEmpty(id, str(result["task_id"]), str(result["taskId"]), str(result["shell_id"]))
-				if id != "" && !failed {
-					delete(agent.Background, id)
-					f.backgroundChanges[id] = stamp
-					if runID := f.workflowTasks[id]; runID != "" {
-						f.noteWorkflowState(runID, model.WorkflowKilled, stamp)
-					} else if _, isRun := f.workflowRuns[id]; isRun {
-						f.noteWorkflowState(id, model.WorkflowKilled, stamp)
-					}
-					if s != nil {
-						if child := agentByID(s, id); child != nil && child.ID != agent.ID && !child.Status.Ended() {
-							model.SetAgentStatus(child, model.Stopped, stamp)
-						}
-						for i := range s.Tasks {
-							t := &s.Tasks[i]
-							if t.Owner == id && !t.Status.Ended() {
-								model.SetTaskStatus(t, model.Stopped, stamp)
-							}
-						}
-					}
-				}
-			}
-			if edits, ok := f.edits[callID]; ok {
-				delete(f.edits, callID)
-				for _, edit := range edits {
-					if !failed && edit.Path != "" {
-						agent.Changes = model.AddChange(agent.Changes, edit)
-					}
-				}
-			}
-			if claudePlanOwner(agent, o) {
-				f.plan.result(agent, callID, failed, result, stamp)
-			}
-			if call, ok := f.searches[callID]; ok {
-				delete(f.searches, callID)
-				if ran, known := webSearchRan(o); known && !failed {
-					agent.NoteSearch(callID, call.Text, call.Time, stamp, ran)
-				}
-			}
-			if f.asks[callID] {
-				delete(f.asks, callID)
-				agent.Ask = nil
-			}
-			delete(f.dispatchCalls, callID)
-			delete(f.shellCalls, callID)
-			f.workflowStarted(callID, failed, result, c["content"], stamp)
-			if cli := f.launchCalls[callID]; cli != "" {
-				delete(f.launchCalls, callID)
-				output := claudeJoinNonEmpty("\n", claudeToolResultText(c["content"]), claudeLazyStr(result["stdout"]))
-				f.launches = append(f.launches, externalLaunches(output, cli, agent.ID, stamp)...)
-			}
-			if call, ok := f.ephemeralCalls[callID]; ok {
-				delete(f.ephemeralCalls, callID)
-				noteEphemeralEnv(agent, call, claudeJoinNonEmpty("\n", claudeToolResultText(c["content"]), claudeLazyStr(result["stdout"])), failed, stamp)
-			}
-			tuID := str(c["tool_use_id"])
-			if in, hasUpdate := taskUpdates[tuID]; hasUpdate {
-				delete(taskUpdates, tuID)
-				bad, _ := c["is_error"].(bool)
-				success, _ := result["success"].(bool)
-				if s != nil && in != nil && !bad && success {
-					applyClaudeTaskTool(s, "TaskUpdate", in, stamp)
-				}
-			}
-			childID := str(result["agentId"])
-			if childID == "" {
-				childID = str(result["agent_id"])
-			}
-			childStatus := claudeSubagentResultStatus(str(result["status"]), failed)
-			if s != nil {
-				for i := range s.Tasks {
-					t := &s.Tasks[i]
-					if len(t.Entries) == 0 || t.Entries[0].Text != callID {
-						continue
-					}
-					if childID != "" {
-						t.Owner = childID
-					}
-					if childStatus.Ended() {
-						model.SetTaskStatus(t, childStatus, stamp)
-					}
-				}
-			}
-			if childID != "" {
-				title := toolTitles[callID]
-				if links != nil {
-					links[childID] = title
-				}
-				if childStatus == model.Active {
-					if f.asyncAgents == nil {
-						f.asyncAgents = map[string]bool{}
-					}
-					f.asyncAgents[childID] = true
-				}
-				if s != nil && childID != agent.ID {
-					child := agentByID(s, childID)
-					if child == nil {
-						s.Agents = append(s.Agents, model.Agent{ID: childID, ParentID: agent.ID, Name: title, Kind: "subagent", Status: model.Unknown, Task: title})
-						child = &s.Agents[len(s.Agents)-1]
-					}
-					if childStatus != "" {
-						model.SetAgentStatus(child, childStatus, stamp)
-						if child.Status.Ended() && child.Ask != nil && !child.Ask.At.After(child.StatusAt) {
-							child.Ask = nil
-						}
-					}
-				}
-			}
+			id := str(c["tool_use_id"])
+			result, status := matchClaudeReceipt(role, len(arr(content)), id, c["is_error"], o["is_error"] == true, claudeReceipt(o))
+			f.applyToolResult(agent, s, links, ref, id, result, status == model.Failed, c["content"], entryImages.images[firstImage:imageCursor], stamp)
 		}
+	}
+	if replayed {
+		return
 	}
 	switch {
 	case role == "user":
@@ -3103,11 +2918,7 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		// other harness text are not a turn, and Esc ends the one running.
 		switch {
 		case claudeInterrupt(content):
-			model.SetAgentStatus(agent, model.Done, stamp)
-			if agent.Status == model.Done && agent.StatusAt.Equal(stamp) {
-				agent.Interrupted = true
-			}
-			f.clearAsk(agent, stamp)
+			f.interrupt(agent, ref, stamp)
 		case started:
 			// A text prompt, one with images (an array content), or a
 			// harness-triggered turn (scheduled wakeup, peer, teammate/agent).
@@ -3120,11 +2931,11 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		// stream) as a synthetic assistant message and ends the turn.
 		// The record's "error" is the kind StopFailure reports too.
 		f.clearAsk(agent, stamp)
-		text := contentText(content)
+		text := firstNonEmpty(contentText(content), str(content))
 		claudeFail(agent, stamp, classifyAPIError(str(o["error"]), text, stamp, true), text)
 	case str(message["stop_reason"]) == "refusal":
 		f.clearAsk(agent, stamp)
-		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(contentText(content), "模型拒绝了这次请求"))
+		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(contentText(content), str(content), "模型拒绝了这次请求"))
 	case claudeTurnEnd(str(message["stop_reason"])):
 		// An assistant turn ended; a subagent can receive another prompt, so
 		// only a parent's completion result or native Stop hook completes it.
@@ -3817,30 +3628,39 @@ func addClaudeUserTurn(a *model.Agent, o object) bool {
 // and images outside tool_result blocks are kept. It never inspects another
 // record, so snapshot/replay idempotence stays with AddUserTurn.
 func claudeUserPrompt(content any) (string, []model.Image) {
-	if text := str(content); text != "" {
-		if isHarnessInjectedUserText(text) {
-			return "", nil
-		}
-		return text, nil
-	}
-	parts := []string{}
 	plain := []any{}
 	for _, block := range arr(content) {
 		c := obj(block)
 		switch str(c["type"]) {
-		case "tool_result":
-			continue // tool output, not a user prompt
-		case "text":
-			text := str(c["text"])
-			if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
-				continue
-			}
-			parts = append(parts, text)
+		case "tool_result", "text":
+			continue
 		default:
 			plain = append(plain, block)
 		}
 	}
-	return strings.Join(parts, "\n"), claudeImages(plain)
+	return claudeUserPromptText(content), claudeImages(plain)
+}
+
+func claudeUserPromptText(content any) string {
+	if text := str(content); text != "" {
+		if isHarnessInjectedUserText(text) {
+			return ""
+		}
+		return text
+	}
+	parts := []string{}
+	for _, block := range arr(content) {
+		c := obj(block)
+		if str(c["type"]) != "text" {
+			continue
+		}
+		text := str(c["text"])
+		if strings.TrimSpace(text) == "" || isHarnessInjectedUserText(text) {
+			continue
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // claudeWakeup is the turn's agreed wakeup after a tool call (FT99-02): set by
@@ -3906,7 +3726,7 @@ func claudeTaskOutput(transcript, text, id string) string {
 	if len(parts) != 4 || parts[0] == ".." || parts[1] != session || parts[2] != "tasks" || parts[3] != id+".output" {
 		return ""
 	}
-	return path
+	return strings.Clone(path)
 }
 
 // failureMark finds the line that names a failure in a command's output.
@@ -3917,26 +3737,38 @@ var failureMark = regexp.MustCompile(`(?i)\bFAIL\b|error|panic|fatal|错误|失�
 // the failure wins, else the first output line, else the header itself.
 func failureLine(text string) string {
 	text = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "<tool_use_error>"), "</tool_use_error>")
-	var lines []string
-	for _, l := range strings.Split(model.Clean(text), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			lines = append(lines, l)
+	var header, first string
+	seenFirst := false
+	for len(text) > 0 {
+		var raw string
+		if i := strings.IndexByte(text, '\n'); i >= 0 {
+			raw, text = text[:i], text[i+1:]
+		} else {
+			raw, text = text, ""
 		}
-	}
-	if len(lines) == 0 {
-		return ""
-	}
-	header, rest := "", lines
-	if strings.HasPrefix(lines[0], "Exit code ") {
-		header, rest = lines[0], lines[1:]
-	}
-	for _, l := range rest {
+		l := strings.TrimSpace(model.Clean(raw))
+		if l == "" {
+			continue
+		}
+		if !seenFirst {
+			seenFirst = true
+			if strings.HasPrefix(l, "Exit code ") {
+				header = l
+				continue
+			}
+		}
 		if failureMark.MatchString(l) {
-			return l
+			return strings.Clone(l)
+		}
+		if first == "" {
+			first = l
 		}
 	}
-	if len(rest) > 0 {
-		return rest[0]
+	if first != "" {
+		return strings.Clone(first)
 	}
-	return header
+	if header != "" {
+		return strings.Clone(header)
+	}
+	return ""
 }

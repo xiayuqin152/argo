@@ -7,6 +7,74 @@ function elementOf(node) {
   return node.nodeType === 1 ? node : (node.parentElement || node.parentNode || null);
 }
 
+const QUOTE_BLOCK_TAGS = new Set(['p', 'li', 'div', 'blockquote', 'pre', 'ul', 'ol', 'table', 'thead', 'tbody', 'tr', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+
+function serializeClonedSelection(root) {
+  let out = '';
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      out += node.nodeValue || '';
+      return;
+    }
+    const kids = node.childNodes;
+    if (!kids) return;
+    const tag = node.nodeType === 1 ? String(node.tagName || node.localName || '').toLowerCase() : '';
+    if (tag === 'br') {
+      out += '\n';
+      return;
+    }
+    const isCell = tag === 'td' || tag === 'th';
+    const isBlock = QUOTE_BLOCK_TAGS.has(tag);
+    if (isBlock && out && !out.endsWith('\n')) out += '\n';
+    for (let i = 0; i < kids.length; i++) {
+      walk(kids[i]);
+    }
+    if (isCell && node.nextSibling) out += '\t';
+    else if (isBlock && !out.endsWith('\n')) out += '\n';
+  };
+  walk(root);
+  return out;
+}
+
+function extractSelectionTextWithMath(range, selection, container) {
+  if (!range || typeof range.cloneContents !== 'function' || !container?.querySelector?.('[data-tex]')) {
+    return selection.toString();
+  }
+  const startMath = elementOf(range.startContainer)?.closest?.('[data-tex]');
+  const endMath = elementOf(range.endContainer)?.closest?.('[data-tex]');
+  if (startMath && startMath === endMath && container.contains?.(startMath)) {
+    const rawSel = selection.toString().replace(/[​\s]/g, '');
+    if (!rawSel) return selection.toString();
+    const tex = startMath.dataset?.tex || '';
+    const isDisplay = startMath.classList?.contains?.('sv-math-block') || startMath.classList?.contains?.('sv-math-inline-display');
+    return isDisplay ? `$$${tex}$$` : `$${tex}$`;
+  }
+  try {
+    const frag = range.cloneContents();
+    const mathNodes = frag.querySelectorAll?.('[data-tex]');
+    if (!mathNodes || !mathNodes.length) return selection.toString();
+    const doc = container.ownerDocument;
+    let replacedAny = false;
+    for (const m of mathNodes) {
+      // Ignore empty boundary shells produced by Range.cloneContents() at block boundaries.
+      const visible = String(m.textContent || '').replace(/[​\s]/g, '');
+      if (!visible) {
+        m.remove?.();
+        continue;
+      }
+      const tex = m.dataset?.tex || '';
+      const isDisplay = m.classList?.contains?.('sv-math-block') || m.classList?.contains?.('sv-math-inline-display');
+      m.replaceWith(doc.createTextNode(isDisplay ? `\n$$${tex}$$\n` : `$${tex}$`));
+      replacedAny = true;
+    }
+    if (!replacedAny) return selection.toString();
+    return serializeClonedSelection(frag).replace(/\n{3,}/g, '\n\n').trim() || selection.toString();
+  } catch {
+    return selection.toString();
+  }
+}
+
 // Code toolbars live inside the rendered body, but are not message text.
 export function messageSelection(body) {
   const selection = body.ownerDocument.getSelection();
@@ -16,7 +84,7 @@ export function messageSelection(body) {
   for (const control of body.querySelectorAll(EXCLUDED_SELECTION_CONTROLS)) {
     if (range.intersectsNode(control)) return '';
   }
-  const text = selection.toString();
+  const text = extractSelectionTextWithMath(range, selection, body);
   return text.trim() ? text : '';
 }
 
@@ -42,7 +110,7 @@ export function selectionInChat(listEl) {
   for (const control of startBody.querySelectorAll?.(EXCLUDED_SELECTION_CONTROLS) || []) {
     if (typeof range.intersectsNode === 'function' && range.intersectsNode(control)) return null;
   }
-  const text = sel.toString();
+  const text = extractSelectionTextWithMath(range, sel, startBody);
   if (!text || !text.trim()) return null;
   const rawOffset = article.dataset?.offset;
   const parsedOffset = rawOffset !== undefined && rawOffset !== '' ? Number(rawOffset) : NaN;

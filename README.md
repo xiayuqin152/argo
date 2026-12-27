@@ -1,103 +1,114 @@
 # Argo
 
-Argo 是连接 Mac 和 Linux 开发机的开发工作台，提供代码编辑、终端、Agent 团队与浏览器。
+Argo 是一款 Mac 开发工作台。可以直接使用本机的项目、终端、Agent 和浏览器，也可以连接独立运行的 Linux 服务。
 
 ## 下载与安装
 
-需要 macOS 14 或更新版本。安装包按 CPU 架构分成两个，**必须选对**：Apple Silicon（M 系列）用 `Argo-macos-arm64`，Intel Mac 用 `Argo-macos-amd64`。在「关于本机」里可以看到芯片类型；选错架构的包无法启动。不再提供 universal 包。
+系统要求为 macOS 14 或更高版本。Apple Silicon 用户从 [GitHub Releases](https://github.com/xiayuqin152/argo/releases/latest) 下载 `Argo-macos-arm64.dmg`，打开后把 Argo 拖入「应用程序」。也可以解压同架构的 ZIP。首次启动如被系统拦截，在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
-- 版本安装包：[GitHub Releases](https://github.com/xiayuqin152/argo/releases)（由固定签名证书签名的正式发布包，支持应用内直接检查与更新）。
-- 手动验证构建：[mac Actions](https://github.com/xiayuqin152/argo/actions/workflows/mac.yml) → `Run workflow` → 选择要构建的分支并确认 → 进入该次成功的运行 → 下载与你的 Mac 架构匹配的 `Argo-macos-arm64` 或 `Argo-macos-amd64` artifact。
+正式包使用固定证书签名，支持从应用菜单检查并安装更新。「关于 Argo」可以查看签名类型。Intel Mac 使用 `amd64` 构建，当前正式发布流程只生成 Apple Silicon 包。两个架构都可以[本地构建](#本地构建)或使用 [mac Actions](https://github.com/xiayuqin152/argo/actions/workflows/mac.yml) 的手动验证包。验证包使用临时签名，只能手动换包，macOS 可能要求重新授权。
 
-每个发布包包含同架构的 `Argo-macos-<arch>.dmg` 和 `.zip`；打开 DMG 把 Argo 拖入「应用程序」，也可解压 ZIP。
+## 从本地开始
 
-**日常使用请安装 [GitHub Releases](https://github.com/xiayuqin152/argo/releases) 发布的签名包（或本地 `LOOM_SIGNING=local` 签名包），不要用手动 ad-hoc 验证包。** `mac.yml` 手动触发产出的 artifact 采用临时签名（ad-hoc），仅用于验证构建：
+选择「本地」，添加项目时指定一次目录。首个工作区名为 `default`。选中工作区后，侧栏的铅笔按钮会沿用它当前的目录。已有的工作区名、终端和分栏保留原样。
 
-- 装上后**不能应用内更新**（菜单栏显示「更新不可用：当前 Argo 是临时签名（ad-hoc）…」），每次都要手动换包；
-- 每次手动换包，macOS 都可能要求重新授权辅助功能、屏幕录制等隐私权限；
-- 首次启动被拦截时，在「系统设置 → 隐私与安全性」里选「仍要打开」。
+| 工作方式 | 适合的场景 | 主要操作 |
+| --- | --- | --- |
+| 会话 | 连续提问，读长回答，跟进并行任务 | 本人消息靠右，助手回复和工具过程靠左。展开工具摘要看细节，点侧栏任务看执行记录。 |
+| 终端 | 直接操作 CLI，调试命令，使用交互式程序 | 保持原始终端输入。历史里的代码改动默认折叠，可以展开或在设置中关闭折叠。 |
 
-「关于 Argo」里的「签名」一行写明当前装的是哪一种。GitHub Releases（`release.yml`）与本地 `mac/build.sh`（默认 `LOOM_SIGNING=local`）使用同一张固定签名证书签发，同一证书签出的各版本之间可以直接通过 GitHub Releases 或已配对远程进行应用内更新。
+默认打开终端模式。侧栏顶部可以切换工作方式。在会话模式下按 ⌘F，留空可以浏览自己问过的问题，输入关键词可以搜索双方的消息。切换时保留会话进程和分栏。新会话草稿按主机、工作区和目录保存。「新建终端」和启动菜单仍可单独使用。Agent 操作浏览器时，可以在旁边的小窗观察，按需展开或接管。
 
-## 连接开发机
+本轮子任务默认在回答下方合为一行。展开可看各项进度。同一轮追发给同一个子代理只计一次，派发记录分别保留。终端模式下，侧栏只显示数量。
 
-Mac 包里已经带了 Linux amd64/arm64 的 Argo，开发机上不需要 Go、源码或 GitHub 权限。在 Argo 里点「添加开发机」，填开发机的 SSH 地址，点「复制安装命令」，在 Mac 的终端粘贴执行。命令会按开发机架构把包里的 Argo 拷过去并运行 `argo setup`，不含任何密钥。也可以手动执行（Apple Silicon 与 Intel 的 Mac 包里都有两种架构，按开发机的 `uname -m` 选 `linux-amd64` 或 `linux-arm64`）：
+新会话支持粘贴、拖入或选择图片，可以只发图片。发送前可放大预览或移除。按发送后，Argo 先确认目标主机支持带图启动，再将图文作为一条消息投递。
 
-```sh
-scp /Applications/Argo.app/Contents/Resources/remote/linux-amd64/argo <开发机>:argo-setup
-ssh -t <开发机> './argo-setup setup; rm -f argo-setup'
-```
+### Linux 单机使用
 
-`argo setup` 只做三件事：安装 Argo（`~/.local/bin/argo`）、开机自启、打印一次性配对码。rg 和内置 VS Code（约 75 MB）由 Argo 在后台下载安装，下载慢或失败都不影响配对，进度和重试在编辑器页。开发机没有外网时，用 `--rg-tarball`/`--vscode-tarball` 指定离线包。
-
-在 Argo 的「添加开发机」里粘贴配对码。配对码有效期为 10 分钟，后续可用 `argo pair` 生成新码。
-
-开发者从源码安装（需要 Go 1.24.2 或更新版本和 python3；构建 Tailcat 时会通过 Go 工具链自动下载固定的 Go 1.27.1，需能访问 Go 模块代理，也可设置 `TAILCAT_GO` 指向本地的 Go 1.27.1）：
+已安装 `argo` 时，可以只在 Linux 本机运行。下面的命令仅在回环地址提供页面，网关和 Tailcat 保持关闭。
 
 ```sh
-git clone https://github.com/xiayuqin152/argo.git
-cd argo
-make install
-~/.local/bin/argo setup
+argo serve --local --daemon --port 3430
+argo status --json
 ```
 
-源码构建的 build 号是 0，连上后 Mac 会把自带的 Argo 推上去替换它。
+在这台机器的浏览器中打开 `http://127.0.0.1:3430/`。需要登录时，用同一用户执行 `argo token`，把 `http://127.0.0.1:3430/?t=<口令>` 中的占位符换成输出的口令后打开。如果启动时指定了 `--token-file PATH`，取口令时也传入相同参数。`argo stop` 停止页面服务，已有终端继续由 ptyd 持有。需要连接 Mac 时，先停掉单机服务，再按下文配对。
 
-## 从 A 升级到 A2
+## 连接远程
 
-A 没有应用内更新，所以**先手动换 Mac 上的 Argo，再让新版 Argo 把 Argo 推到开发机**。不要反过来先手动换开发机上的 Argo。
+Mac 包只携带本机使用的运行时。每台 Linux 主机独立安装、配对和更新。多台 Mac 可连接同一台主机，连接或重连不会替换主机上的服务。
 
-1. 退出旧版 Argo，手动安装 A2 的 Mac 包：按架构选 `Argo-macos-arm64` 或 `Argo-macos-amd64`，直接覆盖 `/Applications/Argo.app`。
-2. 打开新版 Argo，连接开发机并打开一个窗口。窗口状态栏会显示「正在升级开发机上的 Argo…」；新版 Argo 用网关把自带的 Argo 推上去，serve 重启一次，页面重载一次。终端和 Agent 由 ptyd 保持，不受影响，也不会弹确认（ptyd 协议相同）。
-3. 确认：在开发机上运行 `argo version --json`，`commit` 等于 A2 包里的 commit，`build` 等于 A2 包的 `CFBundleVersion`；菜单栏出现「检查更新…」。
-4. 之后 A2→A3 走应用内更新：`mac/build.sh` 成功构建本地签名包后自动归档发布。也可用 `argo app publish <Argo-macos-<arch>.zip> --notes 更新说明.txt` 发布现有包。更新说明是给用户看的中文（每行一条，最多 30 行、每行 80 字），显示在更新确认框和「关于 Argo」里；不写就只显示版本号。
+### 已安装服务
 
-### 没人在你的开发机上发布更新包时
+在远程终端执行 `argo pair`。如果还没有运行中的服务，该命令会按默认模式启动服务。只需要文本码时可加 `--no-qr`。在 Mac 的「添加远程」里粘贴一次性配对码，也可以从剪贴板读取二维码截图。配对码 10 分钟内有效，请保密。已有配对继续使用原凭据。
 
-应用内更新从已配对的远程取包，复用 Argo 的加密网关连接，不另配 SSH 凭据。Mac 的「设置 → 关于 → 检查更新」可向当前远程检查一次；菜单栏仍可检查已允许提供更新的远程。构建机尚未生成或发布过安装包时，会提示尚无更新包。
+无法直连时执行 `argo pair --transport tailcat`，在 Mac 上选择 Tailcat。已配对的主机可执行 `argo tailcat code`，在编辑主机时切换连接方式。两条命令都会启用 Tailcat。详见 [Tailcat](docs/tailcat.md)。
 
-1. 向发包的人要新版 `Argo-macos-<arch>.zip`，自己在开发机上 `argo app publish` 它，或者直接覆盖 `/Applications/Argo.app`。
-2. 已经装了更新版本（本地签名）的 Mac 可以把自己发布到开发机：手动「检查更新…」发现开发机上没有更新的包时，提示里有「发布到开发机」。确认后 Argo 把自己打包上传（`POST /api/app/publish`，与 `argo app publish` 同样的检查，只接受比已发布更大的 build）。之后连这台开发机、签名相同的其它 Mac（你的另一台 Mac、共用这台开发机的同事）就能应用内更新。开发机上已有别的证书签名的包（例如 LD 发布的）时不提供这个按钮，开发机也拒绝替换；LD 用 `argo app publish` 发布时不受同事上传的包的 build 号影响。
-3. 直接通过 GitHub Releases 自动检查更新：Argo 启动和手动「检查更新…」时会自动并发检查 GitHub Releases 与已配对远程，选择 build 号更高的签名版本。
+### 首次安装 Linux 服务
 
-注意事项：
+使用运行服务的普通用户在 Linux 主机上执行。安装器根据架构选择同一版本的 `argo-linux-amd64` 或 `argo-linux-arm64`，用脚本内的 SHA-256 校验后运行 `setup`。
 
-- 在所有 Mac 都换成 A2 之前，不要让还装着 A 的 Mac（笔记本、旧设备）连接这台开发机。A 壳会把自带的旧 Argo 推回来；A2 的 Argo 会**拒绝降级**并在连接提示里说明「开发机上运行的是较新的 Argo（build N）…请把这台 Mac 上的 Argo 升级到新版本」。
-- 多台 Mac 共用一台开发机时，先把每台都升级到 A2 再连接；否则各台会互相试图覆盖 Argo。A2 之间 build 更高按正常升级处理；build 相同但 commit 不同时（不同分支的包），开发机会拒绝自动替换，状态栏显示「Argo 来自另一个提交」，确实要换时点「替换…」确认。
-- 推上去的 Argo 启动失败会被 supervisor 回滚，开发机记住这个版本（sha256）：之后同一个包不会再推，状态栏显示「这个版本已回滚」和原因。排除原因后在开发机执行 `argo rollbacks clear`，再重新连接。
-- 不要在 A 的 Mac 还连着的时候手动换开发机上的 Argo：页面会立刻变成 A2 页面而壳仍是 A，⌘F 查找、⌘= / ⌘- / ⌘0 缩放和「清除浏览历史」等入口会没有反应（新页面在旧壳里会禁用这些入口并提示升级 Mac 上的 Argo）。
-- 保持主机的「自动升级开发机上的 Argo」开关为开（默认开）。关掉后 Argo 不推送 Argo，版本不一致时状态栏写明开关已关，以及在「Argo → 管理开发机… → 编辑…」里重新打开它。
-- 升级前先只读检查开发机 `~/.config/loom/config.json`：A2 **不再读取或迁移顶层 `"proxy"` 字段**，依赖下载和浏览器出网会按 `network` 或环境变量直连。需要代理时在「设置 → 网络」里配置，或先执行 `argo setup --proxy <URL>` 写入 `network`。
-- A 接受过的定时任务里如果有已启用、但 5 年内不会触发的表达式（例如 `0 0 31 2 *`），A2 不会因此起不来：它会在设置 ›「定时任务」里把该条标为无效并说明原因，同时通过通知提醒一次。修正或删除即可，状态文件不会被改写。
-- 旧页面配新 Argo 时，同题比较里删除含 `.gitignore` 忽略文件的工作树会返回 `ignored_files`，旧页面只能显示「确认删除请加 --force」，没有对应操作；「一键清理安全工作树」也会静默跳过这些工作树。遇到这种情况先升级 Mac 上的 Argo，再到新页面操作。
+```sh
+curl -fLsS --proto '=https' --proto-redir '=https' -o argo-install.sh \
+  https://github.com/xiayuqin152/argo/releases/latest/download/argo-install.sh
+sh argo-install.sh
+```
 
-走错顺序时的现象：
+首次安装建立 `~/.local/bin/argo` 和 `argo-cli` 链接、启用用户级自启动并打印配对码。若命令不在 PATH 中，直接使用 `~/.local/bin/argo`。需要中继时执行 `sh argo-install.sh --transport tailcat`。`sh argo-install.sh --proxy URL` 会用该代理下载程序，并把代理保存到这台 Linux 主机的 Argo 配置。安装脚本本身的下载使用当前 shell 的网络设置。`sh argo-install.sh --help` 可以离线查看所有参数。
 
-| 错误顺序 | 用户会看到 |
-|-|-|
-| 先换开发机上的 Argo，A 的 Mac 仍在线 | 页面重载成 A2 页面、壳仍是 A：查找、缩放、清除浏览历史无反应；A 的 Mac 一旦重连会把 Argo 推回 A，A2 若在运行则会拒绝降级 |
-| 先装 A2 的 Mac，但关了自动升级或推送失败 | 旧 Argo 没有 `app.update` 能力：检查更新提示「这台开发机的 Argo 不支持应用内更新，升级 Argo 后重试」；新版页面在旧 Argo 上缺少部分接口 |
-| 多台 A/A2 的 Mac 轮流连同一台开发机 | 旧 Mac 的降级请求被拒绝，开发机不再来回翻转 |
+离线安装请从同一条 Release 取得安装脚本和对应架构的文件。以下示例适用于 x86_64，aarch64 使用 `argo-linux-arm64`。
 
-## 后台程序改名为 argo
+```sh
+sh argo-install.sh --binary ./argo-linux-amd64
+```
 
-Argo 1.0.9 及更早版本里，开发机上的后台程序叫 `loomd`，现在叫 `argo`（`argo-cli` 仍可用）。升级不需要手动处理：
+如果主机上缺少 ripgrep（`rg`），Linux 服务启动后会在后台下载安装，不影响配对。离线时可在上面的命令后加 `--rg-tarball PATH`，指定与主机架构匹配的官方 musl 压缩包。固定版本和 SHA-256 见 [rgdist](internal/rgdist/rgdist.go)。
 
-- Mac 连上旧开发机后把新版推上去，新的 `argo` 接管；终端和 Agent 留在 ptyd 里，不受影响。推上去之后 `argo` 和 `argo-cli` 马上可用：旧的看护进程只认 `loomd` 这条链接，在它管着守护进程期间它们是 `loomd` 的别名，升级失败回滚时三个名字一起回到上一个版本；守护进程重启（换上新的看护进程）后，`argo` 才成为独立链接，旧的 `loomd` 链接和 `loomd.service` 随后清理。
-- 在开发机上手动 `argo install`（或 `argo setup`）也会把 `~/.local/bin/loomd` 换成 `~/.local/bin/argo`，自启动的 `loomd.service` 换成 `argo.service`。`~/.local/bin/loomd` 如果不是 Argo 装的链接，会保留并提示。
-- 升级前启动的 Agent 的钩子写死了旧路径：旧链接 `~/.local/bin/loomd` 暂时保留（已指向新版），这些 Agent 结束后自动清理；它们所在的 ptyd 进程在 `ps` 里仍叫 `loomd`，直到最后一个终端结束。
-- 状态目录 `~/.local/state/loom`、`LOOM_*` 环境变量和 Mac 的数据目录都不变。
-- 开发机还没升级时，要在上面输入的命令是 `loomd pair`、`loomd serve --daemon`；Argo 的提示会同时写出新旧两种。
+自启动优先使用已开启 lingering 的 systemd 用户服务，其次使用 crontab。两者都不可用时，安装会在配对前停下。如果安装链接已经建立，修复问题后执行 `~/.local/bin/argo setup`，重新传入原来的代理、连接方式、主机地址和离线依赖参数，省略 `--binary` 及其路径。
 
-## 回退到旧版本
+### 更新与回退
 
-A2 回退到 A 时，已有文件格式都没有变化，不会崩溃或丢数据，但会留下三处残留：
+从 1.0.95 及更早的 Linux 服务升级时，如果用过内嵌编辑器，请先保存其中的文件，在旧版本仍可用时执行 `argo vscode stop`，再更新服务。已经升级的主机可用 `argo doctor` 检查旧编辑器是否仍在运行。若有提示，确认所有窗口都已保存后，使用保留的旧版可执行文件运行 `vscode stop`。这一步只涉及原先的编辑器，独立的终端继续运行。
 
-1. **已启动的 Agent 会话**：A2 启动的 Claude/Codex 会话带 `argo_phone` MCP。Argo 回到 A 后，这些会话里调用 `phone.action` 会得到未知方法错误；Claude 重启该 MCP 时，A 的 `argo phone mcp` 会报用法错误。都是明确的工具失败提示，重启会话即可。
-2. **Mac 本机的浏览历史和缩放设置**：A2 按主机写进 UserDefaults 的地址历史和缩放，A 不认识；在 A 里删除主机时不会清掉这些键（A2 会清）。浏览历史内容是 URL 列表。
-3. **开发机的更新包目录**：`~/.local/state/loom/app-updates/` 里留着已发布的 zip，A 不读也不删除；确认不再需要时可以手动清理。
+在 Linux 主机上执行更新。在线检查使用 Release 的 `argo-linux.json`，安装前核对对应架构的摘要、版本、build 和提交号。
 
-手动回退时，先退出新版 Argo，把旧版 `Argo.app` 覆盖回 `/Applications`，再连接开发机。旧壳会试图把自带的旧 Argo 推上去；A2 的 Argo 会拒绝降级并在连接提示里说明。确实要同时回退开发机上的 Argo 时，先临时用 A2 的 Argo 在确认框里同意降级（新版 Mac 会发送 `allowDowngrade:true`），或按 `argo version --json` 记录的版本目录手动替换二进制并重启 serve。
+```sh
+argo update --check
+argo update
+argo status
+```
+
+离线更新先对照同一版本清单中的 `sha256.amd64` 或 `sha256.arm64` 核实文件来源及摘要，再执行下列命令。`--binary` 会在本机运行所给程序，请只使用可信文件。
+
+```sh
+sha256sum argo-linux-amd64
+chmod +x argo-linux-amd64
+argo update --check --binary ./argo-linux-amd64
+argo update --binary ./argo-linux-amd64
+```
+
+自定义安装在检查和更新时都可传 `--link PATH` 指定原安装入口。运行时，这个路径须与看护进程的回滚入口一致。服务停用时，使用同一参数可以选中原来的安装，避免改动其他安装。
+
+运行中的服务在切换前检查版本、数据格式和现有终端能否接管。遇到不兼容的终端，先保存工作并按提示处理。受看护的服务通过重启切换，客户端会短暂重连。新版本启动失败时看护进程会尝试恢复原版本。使用 `argo logs --component supervise` 检查原因，确认问题已解决后可用 `argo rollbacks clear` 解除对失败版本的拦截。
+
+### 从 1.0.89 等旧服务迁移
+
+安装脚本会拒绝覆盖已有实例。旧版没有 `update` 命令时，从 Release 下载并校验对应架构的 Linux 程序，给予执行权限。先记录 `argo status`、原服务的启动用户、启动参数、环境和链接路径。可以用新程序在切换前执行预检。
+
+```sh
+./argo-linux-amd64 update --check --binary ./argo-linux-amd64
+```
+
+使用旧版默认看护进程和默认安装路径时，预检通过后在同一台 Linux 主机执行以下步骤。`stop` 停止服务和看护进程，终端仍由原来的 ptyd 持有。
+
+```sh
+argo stop
+./argo-linux-amd64 install --link "$HOME/.local/bin/argo"
+"$HOME/.local/bin/argo" serve --daemon
+"$HOME/.local/bin/argo" status
+```
+
+原实例若使用 `--link`，请在安装、启动和核对时沿用同一路径。由其他服务管理器托管时，使用原管理器和原参数停启。旧的 `loomd` 安装沿用原状态目录及 `LOOM_*` 环境变量，保留运行中 Agent 钩子需要的旧入口。不要再运行旧 Mac 生成的复制安装命令。
 
 ## 内置 Argo CLI
 
@@ -112,18 +123,39 @@ argo-cli settings get limits
 argo-cli skills get argo-cli references/browser.md
 ```
 
-也可用 `argo cli …` 调用相同命令。CLI 与界面共用配置存储、校验和后台任务权限；浏览器使用 Argo 已连接的 Mac，Agent 操作默认显示在其终端右侧。文件树、文件搜索与 `ui open` 在 Argo 标签中打开文件，VS Code 保留为显式编辑入口。
+也可用 `argo cli …` 调用相同命令。CLI 与界面共用配置存储、校验和后台任务权限；浏览器使用 Argo 已连接的 Mac，Agent 操作默认显示在其终端右侧。文件树、搜索结果和 `ui open` 共用当前上下文的代码区。
 
-## 代码导航的范围
+## 代码区
 
-内嵌编辑器里的跳转定义、符号搜索和文件大纲来自 Argo 自己的名字索引（开发机上不装 gopls、clangd，也不装需要它们的第三方 VS Code 扩展）。所以：
+在当前工作区直接打开文件或搜索仓库。代码区首次打开源码时加载随应用提供的 CodeMirror，不需要额外安装编辑器。单击文件复用预览，双击或开始编辑即可保留。文件有独立的标签行，会话顺序保持不变。
 
-- 跳转定义按名字找，候选按同文件 > 同目录 > 同仓库 > 其他仓库排序，重名时可能要在候选里选；
-- 没有「查找引用」「调用层级」「类型层级」和重命名重构，C++ 的虚函数、模板实例化也不能精确跳转；需要这些时用本地 IDE；
-- 被 gitignore 的生成代码（kitex_gen 等）默认不进索引，可在 `~/.config/loom/config.json` 里用 `"index": {"include": ["kitex_gen"]}` 加进来（见 docs/api.md 的符号索引一节）。
+点击「代码」回到上个会话，再点一次返回文件。旁边的关闭按钮可以一次关闭整个代码区，有多份草稿时可以全部保存。关闭页面前请先保存草稿。
+
+| 操作 | macOS | Linux / Windows |
+| --- | --- | --- |
+| 文件树、快速打开 | ⇧⌘E、⌘P | Ctrl+Shift+E、Ctrl+P |
+| 搜索仓库、查找当前文件 | ⇧⌘F、⌘F | Ctrl+Shift+F、Ctrl+F |
+| 文件大纲、仓库符号 | ⇧⌘O、⌘T | Ctrl+Shift+O、Ctrl+T |
+| 转到定义、查找引用 | F12、⇧F12 | F12、Shift+F12 |
+| 跳行、后退、前进 | ⌃G、⌃-、⌃⇧- | Ctrl+G、Alt+←、Alt+→ |
+| 引用到会话、查看改动 | ⌘L、⇧⌘G | Ctrl+L、Ctrl+Shift+G |
+| 保存、关闭当前文件 | ⌘S、⌘W | Ctrl+S、Ctrl+W |
+
+以上按键在代码区内使用。快速打开支持 `文件名:行:列`。仓库新建或删除文件后可点「刷新」，输入关键词时在本地筛选。多仓任务按仓库名区分同名文件，切换文件树的范围会单独记住，不会改变下次启动终端的目录。
+
+超出编辑上限的源码文件可只读浏览前 1 MiB。长文件支持在这段范围内跳行、查找和复制，关闭语法解析以保持滚动流畅。重新读取变小的文件后即可编辑。
+
+查找引用按完整标识符匹配，也会列出注释里的同名词。连接暂不支持符号导航的旧服务端时，可以继续使用文件树、正文搜索和编辑保存。
+
+### 索引范围
+
+Argo 自带工作区代码索引。用 `argo index def <name>` 按名称查找定义，用 `argo index symbols <query>` 模糊搜索符号。
+
+被 Git 忽略的生成代码默认不进索引。要包含 `kitex_gen` 目录，可在 `~/.config/loom/config.json` 里设置 `"index": {"include": ["kitex_gen"]}`（见 docs/api.md 的符号索引一节）。
+
 ## 旧版看护进程
 
-从 A 升级上来的开发机，看护进程（`argo _supervise`）还是升级前启动的那个：看护进程不会替换自己，旧版也不写身份记录（`~/.local/state/loom/supervise/supervisor.start`、`supervisor.exec`）。这时 `argo stop` 拒绝给它发信号，并给出它的 PID 和下面的步骤：
+部分早期版本的开发机上，看护进程（`argo _supervise`）还是升级前启动的那个：看护进程不会替换自己，旧版也不写身份记录（`~/.local/state/loom/supervise/supervisor.start`、`supervisor.exec`）。这时 `argo stop` 拒绝给它发信号，并给出它的 PID 和下面的步骤：
 
 ```sh
 argo status                          # 看护进程: 运行中（pid N）
@@ -136,8 +168,8 @@ argo serve --daemon                  # 新版启动看护进程和 serve，写�
 
 ## 磁盘满
 
-- Argo 推送 Argo 时，开发机先检查 `~/.local/share/loom/bin` 所在分区能放下上传和安装两份（约 2 倍包大小），不够就拒绝并在状态栏说明剩余多少、需要多少，继续使用现有版本。
-- 内置 VS Code、rg 后台安装时磁盘满，编辑器页显示「开发机磁盘空间不足：<目录> 所在分区只剩 N MB」，清理后点「重试」。
+- Linux 更新会在版本目录中暂存下载文件。若空间不足，请先清理无关文件，保留当前运行版本和回退所需的版本。
+- 若 `rg` 后台安装因磁盘空间不足而失败，清理空间后运行 `argo rg install` 重试，再用 `argo rg status` 核对安装路径。离线重试用 `argo rg install --tarball PATH`。
 
 ## 卸载开发机上的 Argo
 
@@ -151,11 +183,11 @@ argo uninstall --delete-worktrees   # 连 Argo 目录里的 git 工作树一起�
 
 **这些目录里的 git 工作树默认保留。** 没有配置 `tasks.worktreeRoot` 时，`argo task --worktree` 和同题比较的工作树建在 `~/.local/share/loom/worktrees/` 里。卸载清单会逐个列出这些工作树（以及这些目录里的独立仓库）：分支、未提交的改动数、被 .gitignore 忽略的文件（如 .env、构建产物）、不在任何远程上的提交数、分离 HEAD 上不在任何分支的提交数，会丢东西的标红。默认只删 Argo 自己的数据，工作树原样留下，主仓库的 `git worktree list` 也不变；不再需要时自己 `git worktree remove`。确实要一起删时加 `--delete-worktrees`，确认 yes 之后还要再输入 `delete-worktrees`；删除前会再扫一遍，和你确认时的清单不一致就停下、什么都不删。数据目录本身是符号链接时只删链接。
 
-会先停止 serve、看护进程和 ptyd（终端和其中的 Agent 随之结束）；任一步失败就不删文件，修好后重新执行即可。还有别的进程在运行这些目录里的程序（例如内置 VS Code）时，在停止任何进程之前就拒绝并列出它们。要在 Argo 之外的 SSH 终端里执行（在 Argo 的终端或内置 VS Code 的终端里执行会被拒绝，因为卸载会结束这个终端）。卸载后在 Mac 的「管理开发机…」里删除这台开发机。
+请在 Argo 之外的 SSH 终端里执行卸载。Argo 会拒绝从它托管的终端或由其目录下的程序启动的终端卸载。若有其他进程在运行这些目录里的程序，卸载命令会先列出它们并退出。检查通过后，命令会停止 serve、看护进程和 ptyd，终端及其中的 Agent 随之结束。停止失败时不会删除文件，修好后可重试。卸载后可在 Mac 上移除这台主机的配对。
 
 ## 本地构建
 
-Mac 需要完整 Xcode 和 Go；构建会同时打包 Linux amd64/arm64 的 Argo。产物按单架构生成，不再有 universal 包：
+Mac 原生构建需要完整 Xcode 和 Go。每次生成一个架构的 Mac 客户端及本机运行时。
 
 ```sh
 mac/build.sh                     # Mac 上构建当前架构；Linux 默认 Apple Silicon arm64
@@ -165,13 +197,15 @@ LOOM_ARCH=amd64 mac/build.sh     # Linux 上交叉构建 amd64
 
 产物为 `dist/Argo-macos-<arch>.zip`，Mac 原生构建另有 DMG。Linux 默认使用 Swift 6.2.4 和 macOS SDK 26.2。应用版本按该架构已发布版本的末位自动加一，例如 `1.0.1 → 1.0.2 → 1.0.3`；尚未发布时从 `1.0.1` 开始，切换主版本时可用 `LOOM_VERSION=1.1.0` 明确指定。失败的构建不会推进已发布版本。
 
-内部 build 号取仓库提交数与已发布 build 的下一号中的较大值，同一提交重新编译也能识别为新版本；可用 `LOOM_BUILD=<正整数>` 指定。该值同时写进 Mac 包的 `CFBundleVersion`、包内 Argo 和 manifest，应用版本同时写进 `CFBundleShortVersionString` 及本地、远程 Argo。固定签名证书、bundle id 与原地安装路径保持连续。
+内部 build 号取仓库提交数与已发布 build 的下一号中的较大值，同一提交重新编译也能识别为新版本；可用 `LOOM_BUILD=<正整数>` 指定。该值同时写进 Mac 包的 `CFBundleVersion`、包内 Argo 和 manifest，应用版本同时写进 `CFBundleShortVersionString` 及本地 Argo。固定签名证书、bundle id 与原地安装路径保持连续。
 
 成功的本地签名构建会自动归档到 `argo app dir` 输出的专用目录（默认 `~/.local/state/loom/app-updates/`）。每个版本保存带架构、build 和摘要的 ZIP 与 JSON；`Argo-macos-arm64.json` 指向最新 Apple Silicon 包，旧版本保留。Mac 点击「检查更新」后下载、校验并原地安装，不会自动强制安装。`LOOM_UPDATE_NOTES_FILE=<文件>` 提供本次更新说明；只编译而不发布时用 `LOOM_PUBLISH_UPDATE=0`。临时签名包 `LOOM_SIGNING=adhoc` 不自动发布。
 
 发布后、交付前运行 `argo app verify --arch <arch> --serve`：命令只读核对更新索引、ZIP 实际大小/SHA-256 和全条目 CRC，并探测运行中 serve 的 latest 元数据及 Range 206 响应；不加 `--serve` 时只检查磁盘，加 `--json` 可取得机器可读结果。任何不一致都会非零退出，不会修复或重写已发布文件。
 
 正式签名发布由 `.github/workflows/release.yml` 在 push 到 `master`/`main`、`v*` tag 或手动触发时自动构建、签名并原子发布到 GitHub Releases；`.github/workflows/mac.yml` 仅支持手动触发，用于双架构 ad-hoc 验证构建。
+
+Linux 服务端在独立的目录中构建。`scripts/build-linux-release.sh OUTPUT_DIR VERSION BUILD COMMIT` 生成两个架构的二进制、校验清单和版本固定的安装脚本。`VERSION` 使用 `vX.Y.Z`，`BUILD` 使用正整数，`COMMIT` 使用 40 位提交号。开发时也可以在 Linux 上运行 `make install` 后执行 `~/.local/bin/argo setup`。主模块需要 Go 1.24.2 或更高版本，Tailcat 构建使用 Go 1.27.1，可通过 `TAILCAT_GO` 指定工具链。
 
 协议与详细功能见 [docs/api.md](docs/api.md)。
 

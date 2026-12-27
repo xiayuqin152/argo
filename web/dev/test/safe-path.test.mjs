@@ -182,7 +182,7 @@ test('the agent CLI list is the one the Go tests use', () => {
 const PATH_FROM_SYSTEM = /(?:\bPATH\s*[:=]|env\.PATH\s*=|'PATH'\s*,).*(?:\/usr\/(?:local\/)?s?bin\b|:\/s?bin\b|'\/s?bin\b)/;
 
 function fixtures() {
-  const dirs = [path.join(REPO, 'web/dev'), path.join(REPO, 'vscode-ext/loom-bridge/test')];
+  const dirs = [path.join(REPO, 'web/dev')];
   return dirs.flatMap((dir) => fs.readdirSync(dir).filter((f) => f.endsWith('.mjs')).map((f) => path.join(dir, f)));
 }
 

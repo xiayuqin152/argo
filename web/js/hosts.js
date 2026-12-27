@@ -25,7 +25,7 @@ import { markAuthFailed } from './host-auth.js';
 import { forgetHostStorage } from './native-layout.js';
 import { ReconnectCycle } from './reconnect-policy.js';
 import {
-  cleanShellHosts, directoryOf, makeCatalog, mergeHosts, parseCatalog, sameViews,
+  cleanProjectLayout, cleanShellHosts, directoryOf, makeCatalog, mergeHosts, parseCatalog, sameViews,
 } from './hosts-model.js';
 
 const CATALOG_KEY = 'loom.hostCatalog';
@@ -70,7 +70,7 @@ function readSnapshot(id) {
   return parseCatalog(raw, id);
 }
 function saveSnapshot(c) {
-  store.set(storageSlot(CATALOG_KEY, c.hostID), makeCatalog(c.hostID, c.projects, c.workspaces, c.fetchedAt));
+  store.set(storageSlot(CATALOG_KEY, c.hostID), makeCatalog(c.hostID, c.projects, c.workspaces, c.fetchedAt, c.projectLayout));
 }
 
 const stamp = (rows, hostID) => rows.map((row) => ({ ...row, hostID }));
@@ -85,16 +85,21 @@ const stripHostStamp = (rows) => rows.map((row) => {
 // `fetchedAt` is when they were actually read: leaving a host must not make its
 // cache look fresh (L3). A re-save on the way out also must not clear a read
 // issue the host may still have.
-export function noteCatalog(hostID, projects, workspaces, { persist = true, fetchedAt = Date.now(), clearIssue = true } = {}) {
+export function noteCatalog(hostID, projects, workspaces, { persist = true, fetchedAt = Date.now(), clearIssue = true, projectLayout } = {}) {
   const prev = catalogs.get(hostID);
+  const nextLayout = cleanProjectLayout(projectLayout) ?? prev?.projectLayout ?? null;
   const hadIssue = clearIssue && issues.has(hostID);
   if (prev && !hadIssue
     && JSON.stringify(stripHostStamp(prev.projects)) === JSON.stringify(stripHostStamp(projects))
-    && JSON.stringify(stripHostStamp(prev.workspaces)) === JSON.stringify(stripHostStamp(workspaces))) {
+    && JSON.stringify(stripHostStamp(prev.workspaces)) === JSON.stringify(stripHostStamp(workspaces))
+    && JSON.stringify(prev.projectLayout || null) === JSON.stringify(nextLayout)) {
     prev.fetchedAt = fetchedAt;
     return;
   }
-  const c = { hostID, projects: stamp(projects, hostID), workspaces: stamp(workspaces, hostID), fetchedAt };
+  const c = {
+    hostID, projects: stamp(projects, hostID), workspaces: stamp(workspaces, hostID), fetchedAt,
+    ...(nextLayout ? { projectLayout: nextLayout } : {}),
+  };
   catalogs.set(hostID, c);
   if (clearIssue) issues.delete(hostID);
   if (persist) saveSnapshot(c);
@@ -295,12 +300,13 @@ export async function loadCatalog(hostID, { manual = false } = {}) {
   try {
     const bound = apiFor(hostID);
     const opts = ctl ? { signal: ctl.signal } : undefined;
-    const [projects, workspaces] = await Promise.all([bound.projects(opts), bound.workspaces(opts)]);
+    const layoutReq = typeof bound.projectLayout === 'function' ? bound.projectLayout(opts).catch(() => undefined) : Promise.resolve(undefined);
+    const [projects, workspaces, projectLayout] = await Promise.all([bound.projects(opts), bound.workspaces(opts), layoutReq]);
     if (loading.get(hostID)?.seq !== my || !hostView(hostID)?.online) return false;
     if (!Array.isArray(projects) || !Array.isArray(workspaces)) throw new Error('项目或工作区列表格式异常');
     cycle.reset();
     bus.emit('workspace-list-read', { hostID, workspaces });
-    if (hostID !== activeHostID()) noteCatalog(hostID, projects, workspaces);
+    if (hostID !== activeHostID()) noteCatalog(hostID, projects, workspaces, projectLayout ? { projectLayout } : undefined);
     return true;
   } catch (e) {
     if (loading.get(hostID)?.seq !== my || hostID === activeHostID() || !hostView(hostID)?.online) return false;
@@ -337,7 +343,7 @@ function refreshAll() {
 // A plain browser has no shell to ask.
 export function hostAction(op, hostID = '') {
   if (!inNativeShell()) return false;
-  if (op === 'reconnect' || op === 'connect' || op === 'upgrade') { if (hostID) cycleOf(hostID).reset(); }
+  if (op === 'reconnect' || op === 'connect') { if (hostID) cycleOf(hostID).reset(); }
   return post({ type: 'hostAction', op, hostID });
 }
 

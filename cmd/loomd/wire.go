@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -57,12 +56,12 @@ import (
 	"loom/internal/uimcp"
 	"loom/internal/usagestats"
 	"loom/internal/usertz"
-	"loom/internal/vscode"
-	"loom/internal/watch"
 	"loom/internal/workspace"
 	"loom/internal/worktrees/protection"
 	"loom/internal/wsdata"
 )
+
+var errServerStarting = errors.New("Argo 正在启动")
 
 // features are the packages mounted next to the core API: they get their
 // routes through server.Registrar and their agent CLI methods through the
@@ -71,7 +70,7 @@ import (
 type features struct {
 	srv      atomic.Pointer[server.Server]
 	control  *control.Server
-	vscode   *vscode.Manager
+	login    *loginPath
 	ide      *ide.Manager
 	ui       *uibus.Bus
 	browser  *browser.Hub
@@ -113,11 +112,13 @@ type features struct {
 	// gateway (v1.14) is set by startGateway, after the channels already
 	// listen; they reach it through gatewayReverse.
 	gateway    atomic.Pointer[gateway.Gateway]
+	updating   atomic.Bool // held through handover, including in local mode
 	apiAddress atomic.Pointer[string]
 	tailcat    *tailtransport.Manager
 	// drift (UD-03) is the component version board; serve sets it before
 	// the routes are built.
-	drift *drift.Board
+	drift      *drift.Board
+	argoUpdate *argoUpdateHandler
 }
 
 func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Service) (feats *features, retErr error) {
@@ -140,10 +141,26 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	f.ui.Snapshot = f.health.Snapshot
 	f.health.OnPush(func(frame []byte) { f.ui.Broadcast(frame) })
 	handleTextRewritten(f.control)
+	rv.Open = func(ctx context.Context, req control.Request, ev review.Event) error {
+		var c uibus.Comparison
+		if ev.MR != nil {
+			c.Mode, c.MR = review.KindMR, ev.MR.Ref.URL
+		} else {
+			c.Mode, c.Base, c.Head, c.CompareMode = ev.Spec.Kind, ev.Spec.Base, ev.Spec.Head, ev.Spec.Mode
+		}
+		return f.ui.OpenReview(ctx, req, ev.WS, ev.Repo, ev.Title, c)
+	}
 	// WF-08: an Agent's answer to a review note is noted once on its pane
 	// head; the page finds the pane by run, in whichever workspace shows it.
 	rv.OnAgentReply = func(run string, n review.Note) {
 		f.ui.Post(uibus.Event{Op: "review.replied", Run: run, Repo: n.Repo, Path: filepath.Join(n.Repo, filepath.FromSlash(n.Path)), Line: n.StartLine, Note: n.ID})
+	}
+	rv.CallerWorkspaces = func(ctx context.Context, req control.Request) ([]string, bool, error) {
+		s := f.srv.Load()
+		if s == nil {
+			return nil, true, errServerStarting
+		}
+		return s.ReviewCallerWorkspaces(ctx, req)
 	}
 	f.browser, err = browser.New(browser.Options{
 		Workspace:   func(ws string) error { _, e := store.Get(ws); return e },
@@ -155,6 +172,13 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 				return "", errServerStarting
 			}
 			return s.CallerWorkspace(ctx, c, ws)
+		},
+		ExternalWS: func(peer int) (string, bool) {
+			s := f.srv.Load()
+			if s == nil {
+				return "", false
+			}
+			return s.ExternalPeerWorkspace(peer)
 		},
 		Describe: func(c browser.Caller) string {
 			if s := f.srv.Load(); s != nil {
@@ -257,94 +281,67 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 	// terminal's workspace (BG3-01).
 	f.ui.TerminalWS = func(id string) (string, error) {
 		s := f.srv.Load()
-		if s == nil || s.PTY == nil {
+		if s == nil {
 			return "", errors.New("Argo 正在启动，终端信息尚不可用")
 		}
-		t, err := s.PTY.Get(id)
-		return t.WS, err
+		return s.TerminalWorkspace(id)
 	}
-	f.ui.RegisterControl(f.control)
-	f.images = &artifact.Service{Store: store, PTY: func() *ptyd.Client { return f.srv.Load().PTY }, Target: f.ui.Target, Preview: f.ui.Preview}
-	f.images.RegisterControl(f.control)
-	f.browser.RegisterControl(f.control)
-	// loom-bridge's review requests reach internal/review in process
-	// (v1.9/v1.11/v1.12), with ws bound to the VS Code window.
-	reviewMux := http.NewServeMux()
-	f.review.Register(reviewMux)
-	// FT85-01: which run wrote a previewed report (read only).
-	reviewMux.HandleFunc("GET /api/files/writer", func(w http.ResponseWriter, r *http.Request) {
+	f.ui.TerminalWSFor = func(id, preferredWS string) (string, error) {
 		s := f.srv.Load()
 		if s == nil {
-			http.Error(w, `{"error":"argo 正在启动"}`, http.StatusServiceUnavailable)
-			return
+			return "", errors.New("Argo 正在启动，终端信息尚不可用")
 		}
-		s.FileWriter(w, r)
-	})
-	// The IDE manager (v1.22) answers Claude Code's WebSocket MCP; its tool
-	// calls go through the VS Code bridge, whose selection events come back
-	// into the IDE sessions.
-	ideSrv, err := ide.New(ide.Options{
-		AuthorizeContext: func(ws, context, window string, folders []string, path string) error {
-			if f.vscode == nil {
-				return errors.New("编辑器尚未就绪")
+		return s.TerminalWorkspaceFor(id, preferredWS)
+	}
+	f.ui.ExternalWS = func(peer int) (string, bool) {
+		s := f.srv.Load()
+		if s == nil {
+			return "", false
+		}
+		return s.ExternalPeerWorkspace(peer)
+	}
+	f.ui.RegisterControl(f.control)
+	f.images = &artifact.Service{
+		Store: store,
+		PTY: func() *ptyd.Client {
+			if s := f.srv.Load(); s != nil {
+				return s.PTY
 			}
-			return f.vscode.AuthorizeContext(ws, context, window, folders, path)
+			return nil
 		},
-		Bridge:   lazyBridge{f},
-		Live:     f.liveAgents,
-		Followed: func(run string) bool { return f.srv.Load() != nil && f.srv.Load().AgentFollowed(run) },
+		ResolveTerminal: func(info ptyd.Info, preferredWS string) ptyd.Info {
+			if s := f.srv.Load(); s != nil {
+				return s.ResolveExternalTerminal(info, preferredWS)
+			}
+			return info
+		},
+		TerminalWorkspaces: func(info ptyd.Info) []string {
+			if s := f.srv.Load(); s != nil {
+				return s.TerminalWorkspaces(info)
+			}
+			if info.WS != "" {
+				return []string{info.WS}
+			}
+			return nil
+		},
+		Target:  f.ui.Target,
+		Preview: f.ui.Preview,
+	}
+	f.images.RegisterControl(f.control)
+	f.browser.RegisterControl(f.control)
+	// Claude Code opens files and read-only previews through the same bus as argo ui.
+	f.ide, err = ide.New(ide.Options{
+		Bridge: f.ui,
+		Live:   f.liveAgents,
+		Followed: func(run string) bool {
+			s := f.srv.Load()
+			return s != nil && s.AgentFollowed(run)
+		},
 	})
 	if err != nil {
 		return nil, err
 	}
-	f.ide = ideSrv
-	if runtime.GOOS != "darwin" {
-		vs, err := vscode.New(vscode.Options{Roots: f.vscodeRoots, Index: lazyIndex{f}, Review: reviewMux, ExtCall: f.ext.VSCodeCall, ImagePath: f.images.CheckImage, ExtraEnv: f.ext.VSCodeEnv, OnSelection: f.onSelection,
-			// WF-06: the review view refreshes from the server's one watch
-			// hub, and editor saves tell the Agent attribution what the user
-			// wrote.
-			Watch: func(roots []string) (*watch.Sub, error) {
-				s := f.srv.Load()
-				if s == nil {
-					return nil, errServerStarting
-				}
-				return s.WatchFiles(roots)
-			},
-			OnSaved: review.EditorSaved,
-			// RV-05: thread changes (an Agent's answer) reach the extension.
-			NoteEvents: func() (<-chan vscode.NoteEvent, func()) {
-				events, cancel := f.review.SubscribeNotes()
-				out := make(chan vscode.NoteEvent, 32)
-				done := make(chan struct{})
-				go func() {
-					for {
-						select {
-						case <-done:
-							return
-						case ev := <-events:
-							if ev.Type != "notes" && ev.Type != "resync" {
-								continue
-							}
-							change := ev.Change
-							if ev.Type == "resync" {
-								change = "resync"
-							}
-							select {
-							case out <- vscode.NoteEvent{WS: ev.WS, Repo: ev.Repo, ID: ev.ID, Change: change}:
-							case <-done:
-								return
-							}
-						}
-					}
-				}()
-				return out, func() { cancel(); close(done) }
-			}})
-		if err != nil {
-			ideSrv.Close()
-			return nil, err
-		}
-		f.vscode = vs
-	}
+	f.ui.OnSelection = f.ide.Selection
 	f.mac = mac.New(mac.Options{Token: func() string { return token }, RevokeChannels: func(phoneOnly bool) {
 		if f.channels != nil {
 			f.channels.Revoke(phoneOnly)
@@ -424,9 +421,6 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 		Env:          func() []string { return f.channels.ManagedTerminalEnv() }, Paths: ptyd.PathsFor(socket),
 		Usage: func(run string, by time.Time) (model.Usage, bool) { return f.srv.Load().RunUsage(run, by) },
 	})
-	// v1.26 host resource bar: ptyd and VS Code pids are looked up at
-	// request time, so a daemon restart or a VS Code start/stop needs no
-	// state kept here.
 	// FT25-01: the history persists under stateDir (resolved above for the
 	// phone takeovers, which need it).
 	f.hostres = hostres.New(hostres.Options{
@@ -440,12 +434,6 @@ func newFeatures(store *workspace.Store, token, exe string, sv *supervise.Servic
 				return 0
 			}
 			return pid
-		},
-		VSCode: func() int {
-			if f.vscode == nil {
-				return 0
-			}
-			return vscode.SupervisorPID(f.vscode.Layout())
 		},
 		// FT25-01: minute points persist under the state directory.
 		StateDir: stateDir,
@@ -582,12 +570,27 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 			continue
 		}
 		binding := providers.BindExplicit(m)
-		sessions := []string{binding.SessionID}
-		if m.RootSessionID != "" && m.RootSessionID != sessions[0] {
+		// A rejected Codex path leaves no current binding. We can still
+		// count the launch session, keeping its transcript with its ID.
+		if binding.SessionID == "" || (binding.SessionID == m.RootSessionID && binding.Transcript == "") {
+			binding = providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+		}
+		var sessions []string
+		if binding.SessionID != "" {
+			sessions = []string{binding.SessionID}
+		}
+		// A move can preserve the session ID. Keep both recorded paths.
+		// Use the launch home only when the session has no recorded path.
+		moved := m.Transcript != "" && m.Transcript != binding.Transcript
+		if m.RootSessionID != "" && (m.RootSessionID != binding.SessionID || moved) {
 			sessions = append(sessions, m.RootSessionID)
 		}
+		home := m.NativeHome
+		if home == "" {
+			home = m.Profile.NativeHome
+		}
 		out = append(out, usagestats.Run{ID: m.ID, Workspace: m.WorkspaceID, CLI: m.Profile.Name, Engine: m.Profile.Engine, Sessions: sessions,
-			Title: model.OneLine(m.Title), Transcript: binding.Transcript,
+			Title: model.OneLine(m.Title), Transcript: binding.Transcript, RootTranscript: m.Transcript, NativeHome: home,
 			Place: nametags.Place(rootsOf(m.WorkspaceID), m.CWD), Started: m.Created})
 	}
 	return out, nil
@@ -596,11 +599,7 @@ func usageRuns(ws *workspace.Store) ([]usagestats.Run, error) {
 var activeExtMgr atomic.Pointer[extmgr.Manager]
 
 func (f *features) registrars() []server.Registrar {
-	out := []server.Registrar{f.drift, f.ide, f.ui, f.browser, f.phone, f.review, f.mac, f.channels, f.ext, f.supervise, f.restore, f.heal, f.images, f.hostres, f.auto, f.checkpoints, f.sched, f.notify, f.usage, f.tps, f.digest, f.zone, f.health, doctorFeature{f}, diagBundleFeature{f}, gatewayFeature{f}, slots.API{}}
-	if f.vscode != nil {
-		out = append([]server.Registrar{f.vscode}, out...)
-	}
-	return out
+	return []server.Registrar{f.drift, f.ide, f.ui, f.browser, f.phone, f.review, f.mac, f.channels, f.ext, f.supervise, f.restore, f.heal, f.images, f.hostres, f.auto, f.checkpoints, f.sched, f.notify, f.usage, f.tps, f.digest, f.zone, f.health, doctorFeature{f}, diagBundleFeature{f}, gatewayFeature{f}, argoUpdateFeature{f}, slots.API{}}
 }
 
 func extWebStyles(in []extmgr.WebStyle) []server.ExtWebStyle {
@@ -619,9 +618,7 @@ func extBootEntries(in []extmgr.WebBootEntry) []server.ExtBootEntry {
 	return out
 }
 
-// start binds the control socket once the server exists, gives new
-// terminals the channels' environment (ADB_SERVER_SOCKET) and listens again
-// on the channels left open.
+// start wires the server and restores the channels left open.
 func (f *features) start(s *server.Server) error {
 	f.srv.Store(s)
 	if err := s.SetExtensionWeb(f.ext.ImportMapEntries(), extWebStyles(f.ext.WebStyles()), extBootEntries(f.ext.WebBootEntries())); err != nil {
@@ -638,16 +635,10 @@ func (f *features) start(s *server.Server) error {
 	s.Simulator = &simulator.Service{Connected: f.mac.Connected, Request: f.mac.RequestResult}
 	review.SetSnapshots(s.ReviewSnapshot)
 	warnings := []*statefile.Warning{f.browser.StartupWarning(), f.browser.AuditWarning(), f.checkpoints.StartupWarning(), takeStackRestartFailure()}
-	if f.vscode != nil {
-		warnings = append(warnings, f.vscode.StartupWarning())
-	}
 	for _, w := range warnings {
 		if w != nil {
 			s.StartupWarnings = append(s.StartupWarnings, *w)
 		}
-	}
-	if f.vscode != nil {
-		f.vscode.Start() // N13 prewarm (only where the editor was used recently), E-01 pruning
 	}
 	s.LiveWarnings = func() []statefile.Warning {
 		if w := stackRestartWarning(); w != nil {
@@ -666,7 +657,8 @@ func (f *features) start(s *server.Server) error {
 		// process PATH too, so the watcher only stats the rc files. Before
 		// auto/sched/usage start and before LoginEnv/ShellEnv are published:
 		// cached login PATH seeds synchronously and every capture applies.
-		startLoginPath(snap)
+		f.login = startLoginPath(snap)
+		s.LoginPathReady = f.login.ready
 		s.LoginEnv, s.LoginEnvLast = snap.Get, snap.Last
 		s.LoginEnvPeek = snap.Peek
 		// 「跟随开发机环境」 reads the login shell's proxies (FT158-02); the
@@ -718,9 +710,13 @@ func (f *features) start(s *server.Server) error {
 	s.WorkspaceData = []wsdata.Owner{f.checkpoints, f.browser, f.browser.Demos()}
 	s.CheckpointKeep = func() int { return f.checkpoints.Settings().Keep }
 	s.SweepDownloads = f.browser.SweepDownloads
-	// A closed Agent terminal ends its run: the browser hub closes the tabs it
-	// owned, and every phone activity gets its done event even if no call returns.
+	// A closed Agent terminal ends its run: the IDE endpoint stops, the browser
+	// hub closes the tabs it owned, and every phone activity gets its done event
+	// even if no call returns.
 	s.OnAgentTerminalClosed = func(ws, run string) {
+		if f.ide != nil {
+			f.ide.StopSession(run)
+		}
 		f.browser.AgentTerminalClosed(ws, run)
 		f.mac.EndRunActivity(run)
 	}
@@ -747,7 +743,7 @@ func (f *features) start(s *server.Server) error {
 	}
 	// Budget guard: the live token counters are priced by the usage service's
 	// configured table; a crossing also reaches the off-machine targets.
-	s.BudgetCost = f.usage.Cost
+	s.BudgetCost = f.usage.CostByModel
 	providers.SetUpstreamGate(func() (providers.UpstreamGate, error) {
 		gate, err := f.usage.Gate()
 		return gate.UpstreamGate, err
@@ -813,20 +809,23 @@ func (f *features) start(s *server.Server) error {
 	s.RegisterWorktreeControl(f.control)     // worktree.protection (M4)
 	s.RegisterForkControl(f.control)         // agent.fork (v1.20)
 	s.RegisterContinueControl(f.control)     // agent.continue (v1.45)
-	s.RegisterTaskStuckControl(f.control)    // task.stuck (FT129-02)
+	s.RegisterTaskStuckControl(f.control)                  // task.stuck (FT129-02)
+	s.RegisterTaskWakeQueueControl(f.control)              // task.wake-queue
+	server.RegisterTaskUpstreamGateControl(f.control, f.usage.Gate) // task.upstream-gate
 	s.RegisterIndexControl(f.control)        // index.def, index.symbols (FT161-01)
 	s.RegisterTerminalReadControl(f.control) // terminal.list/read/wait (FT107-01)
 	s.RegisterAutoManageControl(f.control)   // terminal.promote / terminal.promote.check
 	s.RegisterCLIControl(f.control)          // version-matched argo-cli JSON commands
-	go func() {
-		if err := ptyd.RefreshAutoAliases(); err != nil {
-			log.Printf("auto-manage: refresh shell aliases: %v", err)
-		}
-	}()
+	s.StartAutoAliases()
 	s.TerminalSplit = f.ui.SplitTerminal
 	s.TerminalNew = f.ui.NewTerminal
 	f.ui.TerminalApproval = s.ApproveUITerminal
 	s.AgentIDE = f.agentIDE
+	s.StopAgentIDE = func(run string) {
+		if f.ide != nil {
+			f.ide.StopSession(run)
+		}
+	}
 	s.ConfigSwitches = f.configSwitches()
 	if f.notify != nil {
 		s.ConfigNotify = f.notify
@@ -857,19 +856,9 @@ func (f *features) start(s *server.Server) error {
 		}
 		return out
 	})
-	if err := f.channels.Start(); err != nil {
-		return err
-	}
-	path, err := control.SocketPath()
-	if err != nil {
-		return err
-	}
-	return f.control.Listen(path)
+	return f.channels.Start()
 }
 
-// startGateway starts the v1.14 TLS gateway in front of the API on port;
-// its control methods go on the one control socket. restart gets the new
-// binary after an upgrade and must not block.
 // startNotificationThenScheduler encodes the one ordering that keeps the
 // scheduler's restart-reconciliation notices: subscribe first, then let the
 // scheduler publish. The regression test drives this function directly.
@@ -882,8 +871,8 @@ func startNotificationThenScheduler(startNotify, startScheduler func()) {
 	}
 }
 
-func (f *features) startGateway(port int, token string, layout install.Layout, restart func(exe, confirm string)) (*gateway.Gateway, error) {
-	g, err := startGateway(f.control, port, token, layout, restart)
+func (f *features) startGateway(port int, token string) (*gateway.Gateway, error) {
+	g, err := startGateway(f.control, port, token)
 	if err != nil {
 		return nil, err
 	}
@@ -918,6 +907,9 @@ func (r gatewayReverse) OpenReverse(ctx context.Context, name string) (io.ReadWr
 }
 
 func (f *features) close() {
+	if f.login != nil {
+		f.login.close()
+	}
 	if f.tailcat != nil {
 		f.tailcat.Close()
 	}
@@ -934,6 +926,7 @@ func (f *features) close() {
 	f.usage.Close()
 	f.tps.Close()
 	f.hostres.Close()
+	f.channels.BeginShutdown()
 	f.control.Close()
 	if f.scmAgents != nil {
 		f.scmAgents()
@@ -943,60 +936,7 @@ func (f *features) close() {
 	f.channels.Shutdown()
 	f.mac.Close()
 	f.browser.Close()
-	if f.vscode != nil {
-		f.vscode.Close()
-	}
 	f.ide.Close()
-}
-
-func (f *features) vscodeRoots(ws string) ([]vscode.Root, error) {
-	s := f.srv.Load()
-	if s == nil {
-		return nil, errServerStarting
-	}
-	roots, err := s.WorkspaceRoots(ws)
-	if errors.Is(err, workspace.ErrNotFound) {
-		return nil, errors.Join(vscode.ErrWorkspaceNotFound, err)
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := make([]vscode.Root, len(roots))
-	for i, r := range roots {
-		out[i] = vscode.Root{Path: r.Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}
-	}
-	return out, nil
-}
-
-// lazyBridge lets the IDE manager exist before the VS Code manager does.
-type lazyBridge struct{ f *features }
-
-func (l lazyBridge) IDEOpen(ctx context.Context, ws, context, path string, preview, preserveFocus bool, line, column int) error {
-	if l.f.vscode == nil {
-		return errors.New("本地模式不提供 VS Code 编辑器")
-	}
-	return l.f.vscode.IDEOpen(ctx, ws, context, path, preview, preserveFocus, line, column)
-}
-
-func (l lazyBridge) IDEDiff(ctx context.Context, ws, context, path, oldContent, newContent, title string, preview, preserveFocus bool) error {
-	if l.f.vscode == nil {
-		return errors.New("本地模式不提供 VS Code 编辑器")
-	}
-	return l.f.vscode.IDEDiff(ctx, ws, context, path, oldContent, newContent, title, preview, preserveFocus)
-}
-
-func (l lazyBridge) IDEDiagnostics(ctx context.Context, ws, context, path string) ([]byte, error) {
-	if l.f.vscode == nil {
-		return nil, errors.New("本地模式不提供 VS Code 编辑器")
-	}
-	return l.f.vscode.IDEDiagnostics(ctx, ws, context, path)
-}
-
-func (l lazyBridge) IDECloseTab(ctx context.Context, ws, context, name string) error {
-	if l.f.vscode == nil {
-		return errors.New("本地模式不提供 VS Code 编辑器")
-	}
-	return l.f.vscode.IDECloseTab(ctx, ws, context, name)
 }
 
 func (f *features) liveAgents() (map[string]bool, error) {
@@ -1011,27 +951,19 @@ func (f *features) agentIDE(run, engine, ws, context, cwd string) ([]string, err
 	if engine != "claude" || f.ide == nil {
 		return nil, nil
 	}
-	var roots []ide.Root
-	if f.srv.Load() != nil {
-		if list, err := f.srv.Load().WorkspaceRoots(ws); err == nil {
-			roots = make([]ide.Root, len(list))
-			for i, r := range list {
-				roots[i] = ide.Root{Path: r.Path}
-			}
-		}
+	s := f.srv.Load()
+	if s == nil {
+		return nil, errServerStarting
+	}
+	list, err := s.WorkspaceRoots(ws)
+	if err != nil {
+		return nil, err
+	}
+	roots := make([]ide.Root, len(list))
+	for i, r := range list {
+		roots[i] = ide.Root{Path: r.Path}
 	}
 	return f.ide.StartSession(run, ide.SessionInfo{WorkspaceID: ws, Context: context, CWD: cwd, Roots: roots})
-}
-
-// onSelection feeds loom-bridge selections into Claude's selection_changed.
-func (f *features) onSelection(sel vscode.Selection) {
-	if f.ide != nil {
-		f.ide.Selection(ide.Selection{
-			Workspaces: sel.Workspaces, Path: sel.Path,
-			StartLine: sel.StartLine, EndLine: sel.EndLine, StartChar: sel.StartChar, EndChar: sel.EndChar,
-			Text: sel.Text,
-		})
-	}
 }
 
 // watchTranscripts puts the live output rate's transcript roots on the
@@ -1087,19 +1019,23 @@ func (f *features) configSwitches() []server.ConfigSwitch {
 
 // tpsAgents names the Token speed's per Agent lines like the usage
 // statistics' 按 Agent rows (FT162-02): the same runs and title cache.
-func (f *features) tpsAgents() (map[string]tpsmeter.AgentRef, error) {
+func (f *features) tpsAgents(files map[string]usagestats.Home) (map[string]tpsmeter.AgentRef, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
 	runs, err := usageRuns(nil)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]tpsmeter.AgentRef{}
-	for _, r := range runs {
-		ref := tpsmeter.AgentRef{Name: f.usage.AgentName(r), Run: r.ID}
-		for _, sid := range r.Sessions {
-			if key := tpsmeter.AgentKey(r.Engine, sid); sid != "" && out[key].Run == "" {
-				out[key] = ref
-			}
+	byID := map[string]tpsmeter.AgentRef{}
+	for path, r := range usagestats.RunsForTranscripts(runs, files) {
+		ref, ok := byID[r.ID]
+		if !ok {
+			ref = tpsmeter.AgentRef{Name: f.usage.AgentName(r), Run: r.ID}
+			byID[r.ID] = ref
 		}
+		out[path] = ref
 	}
 	return out, nil
 }

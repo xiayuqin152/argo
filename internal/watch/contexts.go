@@ -1,6 +1,9 @@
 package watch
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // SubscribeContext watches an open context and retains the most recently
 // used three closed contexts. Scopes with identical roots share one slot;
@@ -31,12 +34,16 @@ func (h *Hub) dropSubLocked(s *Sub, toRemove *[]string) {
 			h.releaseLocked(r, toRemove)
 		}
 	}
+	s.roots = nil
+	if s.released != nil {
+		close(s.released)
+	}
 }
 
 func (h *Hub) forgetRecentLocked(s *Sub, toRemove *[]string) {
 	for i, old := range h.recent {
 		if sameScope(s, old) {
-			h.recent = append(h.recent[:i], h.recent[i+1:]...)
+			h.recent = slices.Delete(h.recent, i, i+1)
 			h.dropSubLocked(old, toRemove)
 			return
 		}
@@ -49,7 +56,7 @@ func (h *Hub) closeSubLocked(s *Sub, toRemove *[]string) {
 		return
 	}
 	for other := range h.subs {
-		if sameScope(s, other) {
+		if other.keep && sameScope(s, other) {
 			h.dropSubLocked(s, toRemove)
 			return
 		}
@@ -57,8 +64,8 @@ func (h *Hub) closeSubLocked(s *Sub, toRemove *[]string) {
 	h.recent = append(h.recent, s)
 	sort.Slice(h.recent, func(i, j int) bool { return h.recent[i].used > h.recent[j].used })
 	if len(h.recent) > 3 {
-		old := h.recent[len(h.recent)-1]
-		h.recent = h.recent[:len(h.recent)-1]
+		old := h.recent[3]
+		h.recent = slices.Delete(h.recent, 3, len(h.recent))
 		h.dropSubLocked(old, toRemove)
 	}
 }

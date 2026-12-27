@@ -29,6 +29,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -373,6 +374,30 @@ func (s *Service) drop(ids map[string]bool) error {
 	})
 }
 
+// Repeated disconnects can leave several PTYs for a run, oldest first.
+// Give the current launch the run's first slot before session deduplication.
+// The launch is still checked under the manifest lock when reopening.
+func preferCurrentLaunch(chosen []ptyd.ManifestEntry) {
+	first := map[string]int{}
+	for i, e := range chosen {
+		a := agentOf(e)
+		if a == nil {
+			continue
+		}
+		j, ok := first[a.Run]
+		if !ok {
+			first[a.Run] = i
+			continue
+		}
+		if a.Launch == "" || a.Launch == agentOf(chosen[j]).Launch {
+			continue
+		}
+		if m, err := store.ManifestReadOnly(a.Run); err == nil && m.LaunchID == a.Launch {
+			chosen[j], chosen[i] = e, chosen[j]
+		}
+	}
+}
+
 // reopen restores the chosen entries in order, Gap apart.
 func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []ptyd.ManifestEntry, cols, rows int, viewer ...bool) result {
 	res := result{Restored: []Restored{}, Skipped: []Skipped{}, Failed: []Failed{}}
@@ -384,9 +409,46 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 			}
 		}
 	}
-	seen := map[string]string{} // dedup key -> first entry
+	preferCurrentLaunch(chosen)
+	// Within one native session keep the newest run: resuming an older run
+	// would hold the session so the newer one cannot continue it. Only the
+	// first entry of each run (its current launch after preferCurrentLaunch)
+	// competes; older launches of the same run never replace it.
+	keys := make([]string, len(chosen))
+	type dedupWinner struct {
+		index   int
+		run     string
+		created time.Time
+	}
+	winners := map[string]dedupWinner{}
+	seenRun := map[string]bool{}
+	for i, e := range chosen {
+		a := agentOf(e)
+		if a == nil {
+			continue
+		}
+		firstOfRun := !seenRun[a.Run]
+		seenRun[a.Run] = true
+		key := dedupKey(e, a)
+		if key == "" {
+			continue
+		}
+		keys[i] = key
+		if !firstOfRun {
+			continue
+		}
+		created := runCreated(a.Run, e.Created)
+		cur, ok := winners[key]
+		if !ok {
+			winners[key] = dedupWinner{index: i, run: a.Run, created: created}
+			continue
+		}
+		if a.Run != cur.run && created.After(cur.created) {
+			winners[key] = dedupWinner{index: i, run: a.Run, created: created}
+		}
+	}
 	launched := 0
-	for _, e := range chosen {
+	for i, e := range chosen {
 		if ctx.Err() != nil {
 			res.Failed = append(res.Failed, Failed{From: e.ID, Error: "请求已取消"})
 			continue
@@ -397,12 +459,11 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 				res.Skipped = append(res.Skipped, Skipped{From: e.ID, Reason: "running"})
 				continue
 			}
-			if key := dedupKey(e, a); key != "" {
-				if first, dup := seen[key]; dup {
-					res.Skipped = append(res.Skipped, Skipped{From: e.ID, Reason: "duplicate", Of: first})
+			if key := keys[i]; key != "" {
+				if w, dup := winners[key]; dup && w.index != i {
+					res.Skipped = append(res.Skipped, Skipped{From: e.ID, Reason: "duplicate", Of: chosen[w.index].ID})
 					continue
 				}
-				seen[key] = e.ID
 			}
 		}
 		if launched > 0 && s.o.Gap > 0 {
@@ -410,6 +471,8 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 			select {
 			case <-ctx.Done():
 				gapTimer.Stop()
+				res.Failed = append(res.Failed, Failed{From: e.ID, Error: "请求已取消"})
+				continue
 			case <-gapTimer.C:
 			}
 		}
@@ -424,7 +487,7 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 			// library: the session check and the launch are one step.
 			err = providers.WithTaskLaunchLock(func() error {
 				var err error
-				info, resumed, err = s.reopenAgentWithContext(ws, e, a, cols, rows, nil, model.CodexContextUpdate{}, "", false, viewer...)
+				info, resumed, err = s.reopenAgentWithContext(ws, e, a, cols, rows, nil, model.CodexContextUpdate{}, SessionKey{}, false, viewer...)
 				return err
 			})
 		} else {
@@ -444,30 +507,59 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 	return res
 }
 
-// dedupKey is cwd + session of an agent. Shells have no session and are not
-// deduplicated: several shells in one directory (splits) are all reopened.
+// SessionKey identifies a native conversation across CLI launches and working directories.
+type SessionKey struct {
+	Engine, Home, ID string
+}
+
+// BoundSession resolves the home from the same observation as the session ID.
+func BoundSession(m model.Manifest, b providers.Binding) SessionKey {
+	if b.SessionID == "" {
+		return SessionKey{}
+	}
+	return SessionKey{m.Profile.Engine, providers.SessionDir(providers.RunSessionHomeFor(m, b)), b.SessionID}
+}
+
+// runCreated is the run's creation time for session deduplication: the
+// manifest is authoritative, falling back to the terminal entry only when the
+// manifest cannot be read.
+func runCreated(run string, fallback time.Time) time.Time {
+	if m, err := store.ManifestReadOnly(run); err == nil && !m.Created.IsZero() {
+		return m.Created
+	}
+	return fallback
+}
+
+// A session ID is local to an engine and native home. Shells have no
+// session and are never deduplicated.
 func dedupKey(e ptyd.ManifestEntry, a *agentMeta) string {
 	m, err := store.Manifest(a.Run)
 	if err != nil {
 		return "run\x00" + a.Run
 	}
-	sid, _ := session(m)
-	if sid == "" {
-		sid = "run:" + a.Run
+	key := BoundSession(m, resumableBinding(m, providers.BindExplicit(m)))
+	if key.ID == "" {
+		return "run\x00" + a.Run
 	}
-	return m.CWD + "\x00" + sid
+	return m.CWD + "\x00" + key.Engine + "\x00" + key.Home + "\x00" + key.ID
 }
 
-// dirIn returns dir when it is an existing directory inside the workspace.
-func dirIn(ws workspace.Workspace, dir string) (string, error) {
+// resolveDir keeps both the requested and physical paths for a directory
+// inside the workspace.
+func resolveDir(ws workspace.Workspace, dir string) (workspace.Resolved, error) {
 	res, err := ws.Resolve(dir)
 	if err != nil {
-		return "", err
+		return workspace.Resolved{}, err
 	}
 	if st, err := os.Stat(res.Real); err != nil || !st.IsDir() {
-		return "", fmt.Errorf("%s 不是目录", dir)
+		return workspace.Resolved{}, fmt.Errorf("%s 不是目录", dir)
 	}
-	return res.Path, nil
+	return res, nil
+}
+
+func dirIn(ws workspace.Workspace, dir string) (string, error) {
+	res, err := resolveDir(ws, dir)
+	return res.Path, err
 }
 
 func checkContext(c string) error {
@@ -487,58 +579,96 @@ func (s *Service) env() []string {
 // reopenShell opens a login shell where the terminal last was. The recorded
 // command is not run again.
 func (s *Service) reopenShell(ws workspace.Workspace, e ptyd.ManifestEntry, cols, rows int) (ptyd.Info, error) {
-	if err := checkContext(e.Context); err != nil {
+	spec, err := s.shellSpec(ws, e, cols, rows)
+	if err != nil {
 		return ptyd.Info{}, err
+	}
+	return s.o.PTY().Create(spec)
+}
+
+func (s *Service) shellSpec(ws workspace.Workspace, e ptyd.ManifestEntry, cols, rows int) (ptyd.CreateSpec, error) {
+	if err := checkContext(e.Context); err != nil {
+		return ptyd.CreateSpec{}, err
 	}
 	cwd, err := dirIn(ws, lastDir(e))
 	if err != nil && e.CwdNow != "" {
 		cwd, err = dirIn(ws, e.CWD)
 	}
 	if err != nil {
-		return ptyd.Info{}, fmt.Errorf("原目录不可用：%w", err)
+		return ptyd.CreateSpec{}, fmt.Errorf("原目录不可用：%w", err)
 	}
 	title := ""
 	if e.Pinned {
 		title = e.Title
 	}
-	return s.o.PTY().Create(ptyd.CreateSpec{WS: e.WS, WSName: strings.TrimSpace(ws.Name), CWD: cwd, Env: s.env(), Cols: cols, Rows: rows, Title: title, Context: e.Context, EndedAgent: e.EndedAgent, Creator: e.Creator})
+	// A restored shell gets a new creation time. Carrying a superseded
+	// launch forward can make that shell take over the current run's card.
+	if a := agentOf(ptyd.ManifestEntry{Agent: e.EndedAgent}); a != nil && a.Launch != "" {
+		if m, err := store.ManifestReadOnly(a.Run); err == nil && m.LaunchID != "" && m.LaunchID != a.Launch {
+			e.EndedAgent = nil
+		}
+	}
+	return ptyd.CreateSpec{
+		WS: e.WS, WSName: strings.TrimSpace(ws.Name), CWD: cwd, Env: s.env(),
+		Cols: cols, Rows: rows, Title: title, Context: e.Context, EndedAgent: e.EndedAgent, Creator: e.Creator,
+	}, nil
 }
 
 // session is the run's native session to resume and whether it has a
 // record to resume from; "" when there is none.
 func session(m model.Manifest) (string, bool) {
-	b := providers.BindExplicit(m)
-	switch m.Profile.Engine {
-	case "claude":
-		sid := b.SessionID // follows /clear and /resume inside the CLI
-		if sid == "" {
-			return "", false
-		}
-		path := b.Transcript
-		if path == "" {
-			path = providers.ClaudeTranscriptPath(providers.NativeHome(m), m.CWD, sid)
-		}
-		if st, err := os.Stat(path); err != nil || st.Size() == 0 {
-			return "", false // never got a first message: nothing to resume
-		}
-		return sid, true
-	case "codex":
-		return b.SessionID, b.SessionID != ""
+	b := resumableBinding(m, providers.BindExplicit(m))
+	return b.SessionID, b.SessionID != ""
+}
+
+func resumableBinding(m model.Manifest, b providers.Binding) providers.Binding {
+	if b.SessionID == "" {
+		return providers.Binding{}
 	}
-	return "", false
+	switch m.Profile.Engine {
+	case "codex":
+		return b
+	case "claude":
+		b.Transcript = providers.RunTranscriptFor(m, b)
+		if st, err := os.Stat(b.Transcript); err == nil && st.Size() > 0 {
+			return b
+		}
+	}
+	return providers.Binding{}
 }
 
-// Resumable reports that run m has a native session to resume (Claude Code
-// with a first message on disk, Codex with a bound thread). 「重启」
-// (FT13-02) refuses before ending anything when it has none.
+func sessionDirMatches(m model.Manifest, b providers.Binding, real string) bool {
+	physical := filepath.Clean(m.CWD) == real
+	if physical && m.Resume {
+		// History can explicitly resume in a different physical directory.
+		return true
+	}
+	recorded := providers.SessionLaunchCWD(m.Profile.Engine, b)
+	if recorded == "" {
+		return physical // a session ID alone cannot verify an alias
+	}
+	// A native getcwd is historical. Resolving it again could follow a
+	// replacement link, making both paths agree on the wrong checkout.
+	return recorded == real
+}
+
+// Resumable checks the session and its directory before a restart ends the
+// old CLI. Reopening checks again at manifest commit.
 func Resumable(m model.Manifest) bool {
-	_, ok := session(m)
-	return ok
+	b := resumableBinding(m, providers.BindExplicit(m))
+	if b.SessionID == "" {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(m.CWD)
+	if err != nil || !sessionDirMatches(m, b, real) {
+		return false
+	}
+	st, err := os.Stat(real)
+	return err == nil && st.IsDir()
 }
 
-// ErrSessionChanged means a model restart's confirmed native session moved
-// before the new launch could be committed. The caller must ask again rather
-// than resume a conversation the user did not choose.
+// ErrSessionChanged means the native session changed before the launch could
+// be committed, so the checked session can no longer be resumed.
 var ErrSessionChanged = errors.New("原聊天会话已变化")
 
 // Reopen starts run again in a new terminal of workspace ws, resuming its
@@ -549,18 +679,18 @@ var ErrSessionChanged = errors.New("原聊天会话已变化")
 // profile instead and records it in the manifest with the new launch (the
 // caller checked that it can continue the session: CheckSwitchProfile).
 func (s *Service) Reopen(wsID, run, context, title string, cols, rows int, to *model.Profile) (ptyd.Info, bool, error) {
-	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, model.CodexContextUpdate{}, "", false)
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, model.CodexContextUpdate{}, SessionKey{}, false)
 }
 
 // ReopenWithContext commits session options under the same restore/manifest
 // locks as the launch id, and rolls them back if no process could be started.
 func (s *Service) ReopenWithContext(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error) {
-	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, "", false, viewer...)
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, SessionKey{}, false, viewer...)
 }
 
 // ReopenWithContextSession additionally requires the native session confirmed
 // by a Chat model switch to remain current through the manifest commit.
-func (s *Service) ReopenWithContextSession(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+func (s *Service) ReopenWithContextSession(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession SessionKey, viewer ...bool) (ptyd.Info, bool, error) {
 	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, expectedSession, false, viewer...)
 }
 
@@ -569,10 +699,10 @@ func (s *Service) ReopenWithContextSession(wsID, run, context, title string, col
 // ErrSessionChanged if a native session already exists or appears before the
 // manifest commit.
 func (s *Service) ReopenFreshModel(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error) {
-	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, "", true, viewer...)
+	return s.reopenWithContext(wsID, run, context, title, cols, rows, to, update, SessionKey{}, true, viewer...)
 }
 
-func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, allowFresh bool, viewer ...bool) (ptyd.Info, bool, error) {
+func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession SessionKey, allowFresh bool, viewer ...bool) (ptyd.Info, bool, error) {
 	wsp, err := s.o.WS.Get(wsID)
 	if err != nil {
 		return ptyd.Info{}, false, err
@@ -606,10 +736,10 @@ func (s *Service) reopenWithContext(wsID, run, context, title string, cols, rows
 // reopenAgent restarts the run in a new terminal, resuming its session. A
 // non-nil to is the profile it starts on instead of the manifest's own.
 func (s *Service) reopenAgent(ws workspace.Workspace, e ptyd.ManifestEntry, a *agentMeta, cols, rows int, to *model.Profile) (ptyd.Info, bool, error) {
-	return s.reopenAgentWithContext(ws, e, a, cols, rows, to, model.CodexContextUpdate{}, "", false)
+	return s.reopenAgentWithContext(ws, e, a, cols, rows, to, model.CodexContextUpdate{}, SessionKey{}, false)
 }
 
-func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.ManifestEntry, a *agentMeta, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, allowFresh bool, viewer ...bool) (ptyd.Info, bool, error) {
+func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.ManifestEntry, a *agentMeta, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession SessionKey, allowFresh bool, viewer ...bool) (ptyd.Info, bool, error) {
 	if err := checkContext(e.Context); err != nil {
 		return ptyd.Info{}, false, err
 	}
@@ -617,19 +747,21 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 	if err != nil {
 		return ptyd.Info{}, false, fmt.Errorf("读不到这个 Agent 的记录：%w", err)
 	}
-	if m.InPlace && m.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(m) {
-		return ptyd.Info{}, false, errors.New("原位托管会话未记录全权限绕过，不能静默升级为全权限续接")
+	if err := providers.CheckInPlaceResume(m); err != nil {
+		return ptyd.Info{}, false, err
 	}
+	source := m
 	if to != nil {
 		m.Profile = *to
 	}
 	if err := update.Apply(&m); err != nil {
 		return ptyd.Info{}, false, err
 	}
-	cwd, err := dirIn(ws, m.CWD)
+	dir, err := resolveDir(ws, m.CWD)
 	if err != nil {
 		return ptyd.Info{}, false, fmt.Errorf("原目录不可用：%w", err)
 	}
+	cwd := dir.Path
 	// Alias/function profiles are expanded by the shared launcher's login
 	// shell, just as on their first launch; only file profiles need a path.
 	cli := m.Profile.Command
@@ -639,29 +771,30 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 			return ptyd.Info{}, false, fmt.Errorf("%s 未安装或不在 PATH 中", m.Profile.Command)
 		}
 	}
-	sid, ok := session(m)
+	binding := resumableBinding(source, providers.BindExplicit(source))
+	checked := BoundSession(source, binding)
+	sid := checked.ID
 	if allowFresh {
-		if ok || sid != "" || (m.Profile.Engine == "codex" && providers.LiveCodexThread(m) != "") {
+		if sid != "" || (m.Profile.Engine == "codex" && providers.LiveCodexThread(m) != "") {
 			return ptyd.Info{}, false, ErrSessionChanged
 		}
-		sid = ""
 	} else {
-		if expectedSession != "" && ok && sid != expectedSession {
-			return ptyd.Info{}, false, ErrSessionChanged
-		}
-		if !ok && to != nil {
+		if sid == "" && to != nil {
 			return ptyd.Info{}, false, fmt.Errorf("原生会话已不可用，没有新建会话；请检查原会话后重试切换")
 		}
-		if !ok {
-			sid = ""
+		if expectedSession.ID != "" && checked != expectedSession {
+			return ptyd.Info{}, false, ErrSessionChanged
 		}
 	}
 	if sid != "" {
+		if checked.Home == "" {
+			return ptyd.Info{}, false, errors.New("无法确定原生会话目录，不能恢复")
+		}
 		// Another task or a live Agent run (on any ptyd) owns the session: a
 		// second CLI on it would interleave both.
 		// The run's own CLI still running is handled before: reopen skips it,
 		// 「全部续接」 refuses a lost one.
-		if err := providers.SessionBusy(m.Profile.Engine, providers.NativeHome(m), sid); err != nil {
+		if err := providers.SessionBusy(checked.Engine, checked.Home, sid); err != nil {
 			if errors.Is(err, providers.ErrTaskSessionBusy) {
 				msg := providers.SessionBusyMessage(err)
 				var holder providers.ExternalSessionError
@@ -688,7 +821,7 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 	// A new launch id: hooks of the previous launch are late events. It goes
 	// into the manifest as it is now, under the manifest lock: m was read
 	// before the checks, and a purge or rename may have rewritten the file.
-	launch, previous := store.UUID(), ""
+	launch, previous, previousHome := store.UUID(), "", ""
 	var was model.Profile
 	var previousContext *model.CodexContext
 	var previousInPlace bool
@@ -697,29 +830,45 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 		if err != nil {
 			return err
 		}
-		if cur.InPlace && cur.Autonomy == "" && !providers.InPlaceHasVerifiedBypass(cur) {
-			return errors.New("原位托管会话未记录全权限绕过，不能静默升级为全权限续接")
+		if err := providers.CheckInPlaceResume(cur); err != nil {
+			return err
 		}
-		// The ended offer and its optional terminal mapping describe one
-		// launch. Another resume may have replaced it while we checked it.
-		if e.ID == "run:"+a.Run && a.Launch != "" && (cur.LaunchID != a.Launch || cur.WorkspaceID != e.WS) {
+		// Workspace roots can overlap. A valid cwd alone does not transfer
+		// a run or its replacement launch to a different workspace.
+		if (a.Launch != "" && cur.LaunchID != a.Launch) || cur.LaunchID != m.LaunchID ||
+			cur.WorkspaceID != m.WorkspaceID || (cur.WorkspaceID != "" && cur.WorkspaceID != e.WS) {
 			return errors.New("这个 Agent 已再次启动或移到其他工作区，请刷新后重试")
 		}
-		if allowFresh {
-			if current, valid := session(cur); valid || current != "" || (cur.Profile.Engine == "codex" && providers.LiveCodexThread(cur) != "") {
-				return ErrSessionChanged
+		// A late hook can create the first binding or select another
+		// home's copy after the check for other session owners.
+		bound := providers.BindExplicit(cur)
+		binding = resumableBinding(cur, bound)
+		if BoundSession(cur, binding) != checked || allowFresh && cur.Profile.Engine == "codex" && providers.LiveCodexThread(cur) != "" {
+			return ErrSessionChanged
+		}
+		// A missing Claude transcript clears the resumable binding. Its
+		// recorded path still distinguishes it from an unused session ID.
+		if sid != "" || cur.Profile.Engine == "claude" && bound.Transcript != "" {
+			current, err := resolveDir(ws, cur.CWD)
+			if err != nil {
+				return fmt.Errorf("原目录不可用：%w", err)
 			}
-		} else if expectedSession != "" {
-			current, valid := session(cur)
-			if !valid || current != expectedSession {
-				return ErrSessionChanged
+			if current.Real != dir.Real || !sessionDirMatches(cur, binding, current.Real) {
+				return fmt.Errorf("%w：无法确认工作目录仍是原目录，请检查目录链接后重试", ErrSessionChanged)
 			}
+			// A subsequent repoint must not redirect the launch. Keep the
+			// user's spelling in the saved manifest and context.
+			cwd = current.Real
 		}
 		previous, was = cur.LaunchID, cur.Profile
+		previousHome = cur.NativeHome
 		previousContext = cur.CodexContext
 		previousInPlace = cur.InPlace
 		cur.LaunchID = launch
 		cur.InPlace = false
+		if sid != "" {
+			cur.NativeHome = checked.Home
+		}
 		if to != nil {
 			cur.Profile = *to
 		}
@@ -734,7 +883,11 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 	}); err != nil {
 		return ptyd.Info{}, false, err
 	}
-	info, err := s.o.Launch(resumeLaunch(m, sid, cwd), cli, e.WS, cwd, e.Context, cols, rows, awaitViewer)
+	launchManifest := resumeLaunch(m, sid, cwd)
+	if sid != "" {
+		launchManifest.NativeHome, launchManifest.Transcript = checked.Home, binding.Transcript
+	}
+	info, err := s.o.Launch(launchManifest, cli, e.WS, cwd, e.Context, cols, rows, awaitViewer)
 	if err != nil {
 		// Nothing started: the run keeps its last launch (its end reason and
 		// its place in 「全部续接」) and its profile, so the user can retry.
@@ -744,6 +897,7 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 				return nil
 			}
 			cur.LaunchID, cur.Profile = previous, was
+			cur.NativeHome = previousHome
 			cur.CodexContext = previousContext
 			cur.InPlace = previousInPlace
 			return store.Write(m.ID, "manifest.json", cur)
@@ -765,11 +919,14 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 // resumeLaunch is the manifest the shared launch path starts: the run itself
 // resumed on native session sid ("" starts the session fresh in place). A fork
 // resumes its own session, it is not forked again, and the terminal directory
-// is the one Codex's scoped trust must name.
+// is the one Codex's scoped trust must name. A fork that never got a native
+// session of its own keeps ForkSourceID so the fresh launch still forks from
+// its source instead of losing the parent conversation.
 func resumeLaunch(m model.Manifest, sid, cwd string) model.Manifest {
-	m.ForkSourceID, m.CWD = "", cwd
+	m.CWD = cwd
 	m.Resume = sid != ""
 	if sid != "" {
+		m.ForkSourceID = ""
 		m.RootSessionID = sid
 	}
 	return m

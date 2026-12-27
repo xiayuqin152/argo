@@ -17,8 +17,11 @@ import (
 	"sync"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"loom/internal/gitx"
 	"loom/internal/imageinfo"
+	"loom/internal/paths"
 	"loom/internal/workspace"
 )
 
@@ -55,6 +58,11 @@ type RepoPlan struct {
 	// IndexUnknown: the checkpoint (or the current snapshot) has no index
 	// tree, so Staged cannot be computed and the index cannot be reset.
 	IndexUnknown bool `json:"indexUnknown,omitempty"`
+
+	target   Repo     // includes the checkout observed for a legacy checkpoint
+	root     *os.Root // held only while executing a restore
+	observed map[string]os.FileInfo
+	skipWT   map[string]bool // absent CE_SKIP_WORKTREE paths in Rewrite to clear on materialization
 }
 
 // HeadDrift is HEAD and the branch at the checkpoint (From*) and now (To*).
@@ -319,14 +327,6 @@ func (s *Service) planRepos(ctx context.Context, cp Checkpoint, repos []Repo, sc
 	if len(repos) == 0 {
 		return []RepoPlan{}, nil
 	}
-	for _, r := range repos {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if _, err := os.Stat(r.Path); err != nil {
-			return nil, fmt.Errorf("%w：仓库目录不可用：%s（%v）", ErrBusy, r.Root, err)
-		}
-	}
 	if len(repos) == 1 {
 		rp, err := s.planRepo(ctx, repos[0], scopes[repos[0].Path])
 		if err != nil {
@@ -368,7 +368,31 @@ func (s *Service) planRepos(ctx context.Context, cp Checkpoint, repos []Repo, sc
 	return plans, nil
 }
 
+func (r Repo) currentCheckout() (string, error) {
+	// A former checkout can now be a plain directory inside another repo.
+	// Do not let the snapshot add that directory to its parent.
+	info, err := os.Lstat(r.Path)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("%w：仓库目录不可用：%s", ErrBusy, r.Root)
+	}
+	gd, common, ok := gitx.Dirs(r.Path)
+	if !ok || !gitx.IsGitDir(gd, common) {
+		return "", fmt.Errorf("%w：仓库目录不可用：%s", ErrBusy, r.Root)
+	}
+	id, err := gitx.WorktreeIDFromDirs(r.Path, gd, common)
+	if err != nil || r.CheckoutID != "" && r.CheckoutID != id || r.CommonDir != "" && !paths.SameDir(r.CommonDir, common) {
+		return "", fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, r.Path)
+	}
+	return id, nil
+}
+
 func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, error) {
+	// Bind old records for this operation only.
+	id, err := r.currentCheckout()
+	if err != nil {
+		return RepoPlan{}, err
+	}
+	r.CheckoutID = id
 	snap, err := s.snapshot(ctx, r.Path, false)
 	if err != nil {
 		var busy *busyError
@@ -377,12 +401,15 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 		}
 		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
+	if snap.CheckoutID != id {
+		return RepoPlan{}, fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, r.Path)
+	}
 	out, err := s.git(ctx, r.Path, nil, nil, "diff-tree", "-r", "-z", "--name-status", "--no-renames", r.Tree, snap.Tree)
 	if err != nil {
 		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
 	fields := splitZ(out)
-	rp := RepoPlan{Root: r.Root, Path: r.Path, Name: r.Name, Rewrite: []FileChange{}, Delete: []FileChange{}, Skipped: []SkippedFile{}}
+	rp := RepoPlan{Root: r.Root, Path: r.Path, Name: r.Name, target: r, Rewrite: []FileChange{}, Delete: []FileChange{}, Skipped: []SkippedFile{}}
 	currentOversize := map[string]bool{}
 	for _, name := range snap.Oversize {
 		currentOversize[name] = true
@@ -439,10 +466,59 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 	for _, d := range r.SkippedDirs {
 		skipDir(d, "创建检查点时超过未跟踪总量上限，未被记录，无法恢复，也不会被删除")
 	}
+	rp.Staged = []StagedChange{}
+	var rawStaged []StagedChange
+	if r.Index == "" || snap.Index == "" {
+		rp.IndexUnknown = true
+	} else if r.Index != snap.Index {
+		rawStaged, err = s.stagedChanges(ctx, r.Path, r.Index, snap.Index, snap.Head, sc)
+		if err != nil {
+			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+		}
+	}
+	candidateRels := make([]string, 0, len(fields)/2+len(rawStaged))
+	for i := 0; i+1 < len(fields); i += 2 {
+		if sc.has(fields[i+1]) {
+			candidateRels = append(candidateRels, fields[i+1])
+		}
+	}
+	for _, c := range rawStaged {
+		candidateRels = append(candidateRels, c.Rel)
+	}
+	skipWT, sparseExcluded, err := s.absentSparseState(ctx, r.Path, snap.GitDir, snap.CommonDir, r.Tree, candidateRels)
+	if err != nil {
+		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+	}
+	var absentSparseRewrite []string
+	if len(skipWT) > 0 || len(sparseExcluded) > 0 {
+		for i := 0; i+1 < len(fields); i += 2 {
+			status, name := fields[i], fields[i+1]
+			if status != "A" && sc.has(name) && (skipWT[name] || sparseExcluded[name]) {
+				absentSparseRewrite = append(absentSparseRewrite, name)
+			}
+		}
+	}
+	var cpWorktreeChanged map[string]bool
+	if len(absentSparseRewrite) > 0 {
+		cpWorktreeChanged, err = s.checkpointWorktreeChangedPaths(ctx, r.Path, r.Head, r.Index, r.Tree, absentSparseRewrite)
+		if err != nil {
+			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
+		}
+	}
+	var rewriteSkipWT map[string]bool
 	for i := 0; i+1 < len(fields); i += 2 {
 		status, name := fields[i], fields[i+1]
 		if !sc.has(name) {
 			continue
+		}
+		// Absent out-of-cone sparse-checkout entries representing pure HEAD
+		// drift must neither appear as phantom deletions nor be materialized
+		// onto disk outside the cone. Entries the checkpoint itself modified
+		// or added relative to r.Head/r.Index remain restorable.
+		if skipWT[name] || sparseExcluded[name] {
+			if status == "A" || !cpWorktreeChanged[name] {
+				continue
+			}
 		}
 		// The invariant: a restore may only touch paths whose current
 		// content the pre-restore checkpoint fully recorded, and may only
@@ -463,7 +539,18 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 			rp.Delete = append(rp.Delete, change)
 		default: // M, D, T, C
 			rp.Rewrite = append(rp.Rewrite, change)
+			if skipWT[name] {
+				if rewriteSkipWT == nil {
+					rewriteSkipWT = map[string]bool{}
+				}
+				rewriteSkipWT[name] = true
+			}
 		}
+	}
+	rp.skipWT = rewriteSkipWT
+	rp.Staged, _, err = s.filterStagedSparseWithState(ctx, r.Path, r.Head, r.Index, rawStaged, skipWT, sparseExcluded)
+	if err != nil {
+		return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 	}
 	for _, s := range skipped {
 		rp.Skipped = append(rp.Skipped, s)
@@ -477,16 +564,6 @@ func (s *Service) planRepo(ctx context.Context, r Repo, sc scope) (RepoPlan, err
 			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
 		}
 		rp.Head.Ahead = ahead
-	}
-	rp.Staged = []StagedChange{}
-	if r.Index == "" || snap.Index == "" {
-		rp.IndexUnknown = true
-	} else if r.Index != snap.Index {
-		staged, err := s.stagedChanges(ctx, r.Path, r.Index, snap.Index, snap.Head, sc)
-		if err != nil {
-			return RepoPlan{}, fmt.Errorf("%s：%w", r.Name, err)
-		}
-		rp.Staged = staged
 	}
 	return rp, nil
 }
@@ -597,19 +674,20 @@ func sizeLabelApprox(n int64) string {
 }
 
 // restoreRepos applies a plan. The caller holds the workspace lock.
-func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoPlan) (rewritten, deleted []FileChange, failures []Failure) {
-	commits := map[string]string{}
-	for _, r := range cp.Repos {
-		commits[r.Path] = r.Commit
-	}
+func (s *Service) restoreRepos(ctx context.Context, plans []RepoPlan) (rewritten, deleted []FileChange, failures []Failure) {
 	for _, rp := range plans {
-		commit := commits[rp.Path]
+		commit := rp.target.Commit
 		// Execute deletions first so path-type replacements (file <-> directory)
 		// clear conflicting files before git restore recreates directories or
 		// files at the same paths.
 		failedDeletes := map[string]bool{}
+		validDir := gitx.NewWorktreeDirCheck(rp.Path)
 		for _, f := range rp.Delete {
-			if err := os.Remove(f.Path); err != nil {
+			err := ErrUnsafe
+			if validDir(filepath.Dir(f.Rel)) {
+				err = rp.root.Remove(f.Rel)
+			}
+			if err != nil {
 				failedDeletes[f.Rel] = true
 				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
 				continue
@@ -622,9 +700,13 @@ func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoP
 				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: "冲突路径未能删除，无法恢复此文件"})
 				continue
 			}
-			if info, err := os.Lstat(f.Path); err == nil && info.IsDir() {
-				if _, gitErr := os.Lstat(filepath.Join(f.Path, ".git")); gitErr != nil {
-					if err := removeEmptyTree(f.Path); err != nil {
+			if _, blocked := blockingNonDirAncestor(rp.Path, f.Rel); blocked {
+				failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: "上级目录已改变，无法恢复此文件"})
+				continue
+			}
+			if info, err := rp.root.Lstat(f.Rel); err == nil && info.IsDir() {
+				if _, gitErr := rp.root.Lstat(filepath.Join(f.Rel, ".git")); errors.Is(gitErr, os.ErrNotExist) {
+					if err := removeEmptyTree(rp.root, f.Rel); err != nil {
 						failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: err.Error()})
 						continue
 					}
@@ -632,6 +714,7 @@ func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoP
 			}
 			readyRewrite = append(readyRewrite, f)
 		}
+		var repoRewritten []FileChange
 		if len(readyRewrite) > 0 {
 			if _, err := s.restoreFiles(ctx, rp.Path, commit, readyRewrite); err != nil {
 				// Report per file rather than one opaque failure.
@@ -639,11 +722,17 @@ func (s *Service) restoreRepos(ctx context.Context, cp Checkpoint, plans []RepoP
 					if e := s.restoreOne(ctx, rp.Path, commit, f.Rel); e != nil {
 						failures = append(failures, Failure{Repo: rp.Root, Path: f.Path, Rel: f.Rel, Err: e.Error()})
 					} else {
-						rewritten = append(rewritten, f)
+						repoRewritten = append(repoRewritten, f)
 					}
 				}
 			} else {
-				rewritten = append(rewritten, readyRewrite...)
+				repoRewritten = readyRewrite
+			}
+		}
+		if len(repoRewritten) > 0 {
+			rewritten = append(rewritten, repoRewritten...)
+			if skipFails := s.clearSkipWorktree(ctx, rp.Path, rp.Root, repoRewritten, rp.skipWT); len(skipFails) > 0 {
+				failures = append(failures, skipFails...)
 			}
 		}
 	}
@@ -662,26 +751,31 @@ func blockedByFailedDelete(rel string, failedDeletes map[string]bool) bool {
 	return false
 }
 
-// removeEmptyTree removes root and any empty subdirectories beneath it
+// removeEmptyTree removes rel and any empty subdirectories beneath it
 // bottom-up, refusing to delete non-directory entries (including symlinks).
-func removeEmptyTree(root string) error {
-	entries, err := os.ReadDir(root)
+func removeEmptyTree(root *os.Root, rel string) error {
+	dir, err := root.Open(rel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
-		p := filepath.Join(root, e.Name())
+		p := filepath.Join(rel, e.Name())
 		if !e.IsDir() {
-			return fmt.Errorf("目录 %s 非空（仍有 %s）", filepath.Base(root), e.Name())
+			return fmt.Errorf("目录 %s 非空（仍有 %s）", filepath.Base(rel), e.Name())
 		}
-		if err := removeEmptyTree(p); err != nil {
+		if err := removeEmptyTree(root, p); err != nil {
 			return err
 		}
 	}
-	if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -797,20 +891,50 @@ func keepConfirmed(plan *Plan, files []FileRef) []Unconfirmed {
 	return out
 }
 
-func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreOptions) (RestoreResult, error) {
+// Git can run hooks while saving the undo snapshot. Remember missing
+// destinations and their ancestors too, before a new directory can arrive.
+func (rp *RepoPlan) observeFiles() error {
+	rp.observed = map[string]os.FileInfo{}
+	for _, files := range [][]FileChange{rp.Rewrite, rp.Delete} {
+		for _, f := range files {
+			for path := f.Path; path != rp.Path; path = filepath.Dir(path) {
+				if _, seen := rp.observed[path]; seen {
+					break
+				}
+				info, err := os.Lstat(path)
+				if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+					return err
+				}
+				rp.observed[path] = info
+			}
+		}
+	}
+	return nil
+}
+
+func (rp *RepoPlan) checkRoot() error {
+	pinned, err := rp.root.Stat(".")
+	current, statErr := os.Lstat(rp.Path)
+	if err != nil || statErr != nil || !os.SameFile(pinned, current) || gitx.CheckWorktreeID(rp.Path, rp.target.CheckoutID) != nil {
+		return fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, rp.Path)
+	}
+	return nil
+}
+
+func (s *Service) Restore(wsID, cpID, repo string, selected []string, opts RestoreOptions) (RestoreResult, error) {
 	resetIndex := opts.ResetIndex
 	if opts.Files == nil {
 		return RestoreResult{}, fmt.Errorf("%w：恢复需要附上确认过的文件清单", ErrInvalid)
-	}
-	w, err := s.ws.Get(wsID)
-	if err != nil {
-		return RestoreResult{}, err
 	}
 	unlockGC := s.rlockGC()
 	defer unlockGC()
 	unlock := s.lock(wsID)
 	defer unlock()
-	plan, err := s.planLocked(context.Background(), w, cpID, repo, paths, false)
+	w, err := s.ws.Get(wsID)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	plan, err := s.planLocked(context.Background(), w, cpID, repo, selected, false)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -832,7 +956,6 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 			return RestoreResult{}, fmt.Errorf("%w（%s），请重新确认", ErrPlanChanged, diff)
 		}
 	}
-	afterStagedCheck()
 	res := RestoreResult{Checkpoint: plan.Checkpoint, Warnings: plan.Warnings, Unconfirmed: keepConfirmed(&plan, opts.Files)}
 	for _, rp := range plan.Repos {
 		res.Skipped = append(res.Skipped, rp.Skipped...)
@@ -840,6 +963,28 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 	if plan.Files == 0 && (!resetIndex || plan.Staged == 0) {
 		res.Empty = true
 		return res, nil
+	}
+	for i := range plan.Repos {
+		rp := &plan.Repos[i]
+		if len(rp.Rewrite)+len(rp.Delete) == 0 && (!resetIndex || len(rp.Staged) == 0) {
+			continue
+		}
+		rp.root, err = os.OpenRoot(rp.Path)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		defer rp.root.Close()
+		if err := rp.observeFiles(); err != nil {
+			return RestoreResult{}, err
+		}
+	}
+	afterStagedCheck()
+	for _, rp := range plan.Repos {
+		if rp.root != nil {
+			if err := rp.checkRoot(); err != nil {
+				return RestoreResult{}, err
+			}
+		}
 	}
 	// The note stays the user's: what a pre-restore checkpoint undoes is
 	// restoreOf, shown as 「恢复「<target>」之前」.
@@ -850,24 +995,29 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 	// Invariant: every repository this restore will touch must have been
 	// recorded by the pre-restore checkpoint. A repository skipped there
 	// (for example because a lock appeared) must not be modified at all.
-	recorded := map[string]bool{}
+	recorded := map[string]Repo{}
 	for _, r := range pre.Checkpoint.Repos {
-		recorded[r.Path] = true
+		recorded[r.Path] = r
 	}
 	for _, rp := range plan.Repos {
-		if len(rp.Rewrite)+len(rp.Delete) == 0 && (!resetIndex || len(rp.Staged) == 0) {
+		if rp.root == nil {
 			continue
 		}
-		if !recorded[rp.Path] {
+		before, ok := recorded[rp.Path]
+		if !ok {
 			return RestoreResult{}, fmt.Errorf("%w：仓库 %s 未进入恢复前检查点，已取消恢复", ErrUnsafe, rp.Name)
+		}
+		if before.CheckoutID != rp.target.CheckoutID {
+			return RestoreResult{}, fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, rp.Path)
 		}
 	}
 	// The index reset is computed against what the pre-restore checkpoint
 	// recorded, so exactly the replaced entries can be undone from it.
 	var unstage map[string][]FileChange
+	var absentSparseByRepo map[string]map[string]bool
 	var unconfirmed []Failure
 	if resetIndex {
-		if unstage, err = s.indexResets(context.Background(), plan, pre.Checkpoint); err != nil {
+		if unstage, absentSparseByRepo, err = s.indexResets(context.Background(), plan, pre.Checkpoint); err != nil {
 			return RestoreResult{}, fmt.Errorf("无法核对恢复前检查点的暂存区，已取消恢复：%w", err)
 		}
 		// The index may still change between the check above and the
@@ -904,9 +1054,31 @@ func (s *Service) Restore(wsID, cpID, repo string, paths []string, opts RestoreO
 		res.Empty = true
 		return res, nil
 	}
-	res.Rewritten, res.Deleted, res.Failed = s.restoreRepos(context.Background(), plan.Checkpoint, plan.Repos)
+	for _, rp := range plan.Repos {
+		if rp.root == nil {
+			continue
+		}
+		before := recorded[rp.Path]
+		to, undo := repoRef(wsID, cpID, rp.target), repoRef(wsID, pre.Checkpoint.ID, before)
+		refs, err := s.directRefs(context.Background(), before.CommonDir, to, undo)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if refs[to] != rp.target.Commit || refs[undo] != before.Commit {
+			return RestoreResult{}, fmt.Errorf("%w：仓库 %s 的检查点引用已被清理或改变", ErrNotFound, rp.Name)
+		}
+		if err := rp.checkRoot(); err != nil {
+			return RestoreResult{}, err
+		}
+		for path, info := range rp.observed {
+			if !paths.FileUnchanged(path, info) {
+				return RestoreResult{}, fmt.Errorf("%w：%s 在创建恢复前检查点时已改变", ErrUnsafe, path)
+			}
+		}
+	}
+	res.Rewritten, res.Deleted, res.Failed = s.restoreRepos(context.Background(), plan.Repos)
 	if resetIndex {
-		res.Unstaged, res.Failed = s.resetIndex(context.Background(), plan, unstage, res.Failed)
+		res.Unstaged, res.Failed = s.resetIndex(context.Background(), plan, unstage, absentSparseByRepo, res.Failed)
 		res.Failed = append(res.Failed, unconfirmed...)
 	}
 	return res, nil
@@ -944,48 +1116,57 @@ func stagedMismatch(plan Plan, confirmed map[StagedRef]bool) string {
 }
 
 // indexResets lists, per repository, the index entries that differ between
-// the pre-restore checkpoint's recorded index and the target checkpoint's.
-func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (map[string][]FileChange, error) {
-	preIndex := map[string]string{}
+// the pre-restore checkpoint's recorded index and the target checkpoint's,
+// applying the same absent non-carried sparse filter as planRepo. It also
+// returns the kept paths that are absent out-of-cone so resetIndex can restore
+// their CE_SKIP_WORKTREE bits after `git restore --staged`.
+func (s *Service) indexResets(ctx context.Context, plan Plan, pre Checkpoint) (map[string][]FileChange, map[string]map[string]bool, error) {
+	preRepo := map[string]Repo{}
 	for _, r := range pre.Repos {
-		preIndex[r.Path] = r.Index
-	}
-	target := map[string]Repo{}
-	for _, r := range plan.Checkpoint.Repos {
-		target[r.Path] = r
+		preRepo[r.Path] = r
 	}
 	out := map[string][]FileChange{}
+	absentSparseByRepo := map[string]map[string]bool{}
 	for _, rp := range plan.Repos {
 		if len(rp.Staged) == 0 {
 			continue
 		}
-		cur, cp := preIndex[rp.Path], target[rp.Path].Index
+		before := preRepo[rp.Path]
+		cur, cp := before.Index, rp.target.Index
 		if cur == "" || cp == "" {
-			return nil, fmt.Errorf("%w：仓库 %s 的暂存区未被恢复前检查点记录", ErrUnsafe, rp.Name)
+			return nil, nil, fmt.Errorf("%w：仓库 %s 的暂存区未被恢复前检查点记录", ErrUnsafe, rp.Name)
 		}
 		if cur == cp {
 			continue
 		}
-		changes, err := s.stagedChanges(ctx, rp.Path, cp, cur, "", plan.scopes[rp.Path])
+		changes, err := s.stagedChanges(ctx, rp.Path, cp, cur, before.Head, plan.scopes[rp.Path])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for _, c := range changes {
+		gitDir, commonDir, _ := gitx.Dirs(rp.Path)
+		kept, absentSparse, err := s.filterStagedSparse(ctx, rp.Path, gitDir, commonDir, rp.target.Head, cp, changes)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(absentSparse) > 0 {
+			absentSparseByRepo[rp.Path] = absentSparse
+		}
+		for _, c := range kept {
 			out[rp.Path] = append(out[rp.Path], c.FileChange)
 		}
 	}
-	return out, nil
+	return out, absentSparseByRepo, nil
 }
 
 // restoreStagedOne resets one index entry (the per-file fallback).
 func (s *Service) restoreStagedOne(ctx context.Context, repo, source, rel string) error {
-	_, err := s.git(ctx, repo, nil, nil, "restore", "--source="+source, "--staged", "--", literalSpec(rel))
+	_, err := s.git(ctx, repo, nil, nil, "-c", "index.sparse=false", "restore", "--source="+source, "--staged", "--ignore-skip-worktree-bits", "--", literalSpec(rel))
 	return err
 }
 
 // resetIndex sets the listed index entries to the checkpoint's staged tree:
 // `git restore --staged` only writes the index (no work tree, HEAD or branch).
-func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string][]FileChange, failures []Failure) ([]FileChange, []Failure) {
+func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string][]FileChange, absentSparseByRepo map[string]map[string]bool, failures []Failure) ([]FileChange, []Failure) {
 	var done []FileChange
 	for _, r := range plan.Checkpoint.Repos {
 		files := unstage[r.Path]
@@ -997,16 +1178,21 @@ func (s *Service) resetIndex(ctx context.Context, plan Plan, unstage map[string]
 			input.WriteString(literalSpec(f.Rel))
 			input.WriteByte(0)
 		}
-		if _, err := s.git(ctx, r.Path, nil, input.Bytes(), "restore", "--source="+r.Index, "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"); err == nil {
-			done = append(done, files...)
-			continue
-		}
-		for _, f := range files {
-			if err := s.restoreStagedOne(ctx, r.Path, r.Index, f.Rel); err != nil {
-				failures = append(failures, Failure{Repo: r.Root, Path: f.Path, Rel: f.Rel, Err: err.Error(), Index: true})
-			} else {
-				done = append(done, f)
+		var repoDone []FileChange
+		if _, err := s.git(ctx, r.Path, nil, input.Bytes(), "-c", "index.sparse=false", "restore", "--source="+r.Index, "--staged", "--ignore-skip-worktree-bits", "--pathspec-from-file=-", "--pathspec-file-nul"); err == nil {
+			repoDone = files
+		} else {
+			for _, f := range files {
+				if err := s.restoreStagedOne(ctx, r.Path, r.Index, f.Rel); err != nil {
+					failures = append(failures, Failure{Repo: r.Root, Path: f.Path, Rel: f.Rel, Err: err.Error(), Index: true})
+				} else {
+					repoDone = append(repoDone, f)
+				}
 			}
+		}
+		done = append(done, repoDone...)
+		if skipFails := s.reapplySkipWorktree(ctx, r.Path, r.Root, repoDone, absentSparseByRepo[r.Path]); len(skipFails) > 0 {
+			failures = append(failures, skipFails...)
 		}
 	}
 	return done, failures
@@ -1322,18 +1508,30 @@ func (s *Service) CompareCheckpoint(wsID, cpID, repo string) (Compare, error) {
 		return Compare{}, fmt.Errorf("%w：这个检查点包含 %d 个仓库，请选择一个仓库再对比", ErrInvalid, len(repos))
 	}
 	r := repos[0]
-	if _, err := os.Stat(r.Path); err != nil {
-		return Compare{}, fmt.Errorf("%w：仓库目录不可用：%s", ErrBusy, r.Root)
+	id, err := r.currentCheckout()
+	if err != nil {
+		return Compare{}, err
 	}
 	snap, err := s.snapshot(context.Background(), r.Path, true)
 	if err != nil {
 		return Compare{}, err
 	}
-	commit, err := s.commit(context.Background(), r.Path, snap.Tree, snap.Head, "", wsID, "compare")
+	if snap.CheckoutID != id {
+		return Compare{}, fmt.Errorf("%w：工作树 %s 已改变", ErrUnsafe, r.Path)
+	}
+	commit, err := s.commit(context.Background(), snap.CommonDir, snap.Tree, snap.Head, "", wsID, "compare")
 	if err != nil {
 		return Compare{}, err
 	}
-	if err := s.updateRef(context.Background(), r.Path, refPrefix(wsID)+compareRef, commit); err != nil {
+	ref := refPrefix(wsID) + compareRef
+	refs, err := s.directRefs(context.Background(), snap.CommonDir, ref)
+	if err != nil {
+		return Compare{}, err
+	}
+	if err := gitx.CheckWorktreeID(r.Path, id); err != nil {
+		return Compare{}, err
+	}
+	if _, err := s.git(context.Background(), snap.CommonDir, nil, nil, "--git-dir="+snap.CommonDir, "update-ref", "--no-deref", ref, commit, refs[ref]); err != nil {
 		return Compare{}, err
 	}
 	return Compare{
@@ -1396,15 +1594,188 @@ func firstMime(mimes ...string) string {
 	return ""
 }
 
+// checkpointBlobSize reports the byte size of commit:rel when it exists in the
+// checkpoint as a Git blob. Missing paths, trees, and gitlink commits return
+// ok=false so callers treat them as absent rather than trying to read them as
+// blobs.
+func (s *Service) checkpointBlobSize(ctx context.Context, repo, commit, rel string) (int64, bool, error) {
+	spec := commit + ":" + rel
+	if strings.ContainsAny(rel, "\r\n") {
+		kind, err := s.gitText(ctx, repo, "cat-file", "-t", spec)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
+			return 0, false, nil
+		}
+		if kind != "blob" {
+			return 0, false, nil
+		}
+		sizeText, err := s.gitText(ctx, repo, "cat-file", "-s", spec)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
+			return 0, false, nil
+		}
+		size, err := strconv.ParseInt(sizeText, 10, 64)
+		if err != nil {
+			return 0, false, nil
+		}
+		return size, true, nil
+	}
+	out, err := s.git(ctx, repo, nil, []byte(spec+"\n"), "cat-file", "--batch-check=%(objecttype) %(objectsize)")
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		return 0, false, nil
+	}
+	line := strings.TrimSpace(string(out))
+	kind, sizeText, ok := strings.Cut(line, " ")
+	if !ok || kind != "blob" {
+		return 0, false, nil
+	}
+	size, err := strconv.ParseInt(sizeText, 10, 64)
+	if err != nil {
+		return 0, false, nil
+	}
+	return size, true, nil
+}
+
+type workingFileKind int
+
+const (
+	workingFileAbsent workingFileKind = iota
+	workingFileRegular
+	workingFileDir
+	workingFileOther
+)
+
+func openNoIntr(path string, flags int) (int, error) {
+	for {
+		fd, err := unix.Open(path, flags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+func openatNoIntr(dirfd int, name string, flags int) (int, error) {
+	for {
+		fd, err := unix.Openat(dirfd, name, flags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+// openWorkingFileNoFollow walks repoPath/rel one component at a time using
+// descriptor-relative O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC opens, pinning every
+// ancestor directory descriptor so concurrent swaps to symlinks or FIFOs
+// cannot escape the repository or block the caller.
+func openWorkingFileNoFollow(repoPath, rel string) (*os.File, os.FileInfo, workingFileKind, error) {
+	parts := strings.Split(rel, "/")
+	if len(parts) == 0 {
+		return nil, nil, workingFileAbsent, fmt.Errorf("%w：请指定一个文件", ErrInvalid)
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, 0) {
+			return nil, nil, workingFileAbsent, fmt.Errorf("%w：无效路径：%s", ErrInvalid, rel)
+		}
+	}
+	dirfd, err := openNoIntr(repoPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC)
+	if err != nil {
+		var st unix.Stat_t
+		if errors.Is(err, unix.ELOOP) || (errors.Is(err, unix.ENOTDIR) && unix.Lstat(repoPath, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK) {
+			return nil, nil, workingFileAbsent, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
+		}
+		switch {
+		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+			return nil, nil, workingFileAbsent, nil
+		default:
+			return nil, nil, workingFileAbsent, err
+		}
+	}
+	for _, part := range parts[:len(parts)-1] {
+		next, err := openatNoIntr(dirfd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+		if err != nil {
+			var st unix.Stat_t
+			if errors.Is(err, unix.ELOOP) || (errors.Is(err, unix.ENOTDIR) && unix.Fstatat(dirfd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK) {
+				_ = unix.Close(dirfd)
+				return nil, nil, workingFileAbsent, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
+			}
+			_ = unix.Close(dirfd)
+			switch {
+			case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+				return nil, nil, workingFileAbsent, nil
+			default:
+				return nil, nil, workingFileAbsent, err
+			}
+		}
+		_ = unix.Close(dirfd)
+		dirfd = next
+	}
+	leaf := parts[len(parts)-1]
+	fd, err := openatNoIntr(dirfd, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+	_ = unix.Close(dirfd)
+	if err != nil {
+		switch {
+		case errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR):
+			return nil, nil, workingFileAbsent, nil
+		case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENXIO), errors.Is(err, unix.EOPNOTSUPP):
+			return nil, nil, workingFileOther, nil
+		default:
+			return nil, nil, workingFileAbsent, err
+		}
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(repoPath, filepath.FromSlash(rel)))
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, workingFileAbsent, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, info, workingFileDir, nil
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, info, workingFileOther, nil
+	}
+	if fl, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0); err == nil {
+		_, _ = unix.FcntlInt(f.Fd(), unix.F_SETFL, fl&^unix.O_NONBLOCK)
+	}
+	return f, info, workingFileRegular, nil
+}
+
+func readLimitedImage(r io.Reader, declaredSize, limit int64) ([]byte, error) {
+	if declaredSize > limit {
+		return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
+	}
+	return data, nil
+}
+
 // imageFileDiff answers an image path before the ordinary 512 KB text path.
 // ok=false means "not a usable image comparison" and the caller keeps the
 // existing text/binary behaviour (e.g. the path changed from png to text).
 func (s *Service) imageFileDiff(ctx context.Context, r Repo, rel string) (FileDiff, bool, error) {
 	out := FileDiff{Rel: rel}
 	var beforeMime, afterMime string
-	if size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel); err == nil {
+	size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
+	if err != nil {
+		return FileDiff{}, false, err
+	}
+	if ok {
 		out.Before = true
-		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxImageBytes {
+		if size > MaxImageBytes {
 			out.TooLarge = true
 		} else {
 			blob, err := s.git(ctx, r.Path, nil, nil, "cat-file", "blob", r.Commit+":"+rel)
@@ -1413,32 +1784,50 @@ func (s *Service) imageFileDiff(ctx context.Context, r Repo, rel string) (FileDi
 			}
 			beforeMime, _ = imageMime(blob)
 		}
-	} else if ctx.Err() != nil {
-		return FileDiff{}, false, ctx.Err()
 	}
-	current := filepath.Join(r.Path, filepath.FromSlash(rel))
-	if info, err := os.Lstat(current); err == nil {
+	f, info, fkind, err := openWorkingFileNoFollow(r.Path, rel)
+	if err != nil {
+		return FileDiff{}, false, err
+	}
+	switch fkind {
+	case workingFileRegular:
 		out.After = true
-		switch {
-		case info.Mode().IsRegular() && info.Size() > MaxImageBytes:
+		if info.Size() > MaxImageBytes {
+			_ = f.Close()
 			out.TooLarge = true
-		case info.Mode().IsRegular():
-			f, err := os.Open(current)
-			if err != nil {
-				return FileDiff{}, false, err
-			}
-			head := make([]byte, min(info.Size(), 1<<20))
-			_, rerr := io.ReadFull(f, head)
-			if cerr := f.Close(); rerr == nil {
-				rerr = cerr
-			}
-			if rerr != nil && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		} else {
+			head, rerr := io.ReadAll(io.LimitReader(f, 1<<20))
+			if rerr != nil {
+				_ = f.Close()
 				return FileDiff{}, false, rerr
 			}
-			afterMime, _ = imageMime(head)
+			kind, herr := imageinfo.Header(head)
+			if herr == nil && kind == "image/svg+xml" {
+				rest, rerr := io.ReadAll(io.LimitReader(f, MaxImageBytes+1-int64(len(head))))
+				if cerr := f.Close(); rerr == nil {
+					rerr = cerr
+				}
+				if rerr != nil {
+					return FileDiff{}, false, rerr
+				}
+				if int64(len(head))+int64(len(rest)) > MaxImageBytes {
+					out.TooLarge = true
+				} else if imageinfo.ValidateSVG(append(head, rest...)) == nil {
+					afterMime = kind
+				}
+			} else {
+				if cerr := f.Close(); cerr != nil {
+					return FileDiff{}, false, cerr
+				}
+				if herr == nil {
+					afterMime = kind
+				}
+			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return FileDiff{}, false, err
+	case workingFileOther:
+		out.After = true
+	case workingFileDir, workingFileAbsent:
+		// Directory or absent keeps out.After = false.
 	}
 	mime := firstMime(beforeMime, afterMime)
 	if mime == "" {
@@ -1506,45 +1895,45 @@ func (s *Service) ImageFileBytesContext(ctx context.Context, wsID, cpID, repo, p
 	if rel == "" {
 		return nil, fmt.Errorf("%w：请指定一个文件", ErrInvalid)
 	}
-	dir := r.Path
-	for _, part := range strings.Split(rel, "/")[:strings.Count(rel, "/")] {
-		dir = filepath.Join(dir, part)
-		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
-		}
-	}
 	var data []byte
 	switch side {
 	case "before":
-		size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		dir := r.Path
+		for _, part := range strings.Split(rel, "/")[:strings.Count(rel, "/")] {
+			dir = filepath.Join(dir, part)
+			if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w：路径经过符号链接：%s", ErrInvalid, rel)
 			}
+		}
+		size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			return nil, fmt.Errorf("%w：检查点里没有这个文件", ErrNotFound)
 		}
-		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxImageBytes {
+		if size > MaxImageBytes {
 			return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
 		}
 		if data, err = s.git(ctx, r.Path, nil, nil, "cat-file", "blob", r.Commit+":"+rel); err != nil {
 			return nil, err
 		}
 	default:
-		current := filepath.Join(r.Path, filepath.FromSlash(rel))
-		info, err := os.Lstat(current)
+		f, info, fkind, err := openWorkingFileNoFollow(r.Path, rel)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("%w：当前工作区没有这个文件", ErrNotFound)
-			}
 			return nil, err
 		}
-		if !info.Mode().IsRegular() {
+		switch fkind {
+		case workingFileAbsent:
+			return nil, fmt.Errorf("%w：当前工作区没有这个文件", ErrNotFound)
+		case workingFileDir, workingFileOther:
 			return nil, fmt.Errorf("%w：不是普通文件", ErrInvalid)
 		}
-		if info.Size() > MaxImageBytes {
-			return nil, &imageinfo.Error{Status: 413, Message: "图片超过 20 MiB"}
+		data, err = readLimitedImage(f, info.Size(), MaxImageBytes)
+		if cerr := f.Close(); err == nil {
+			err = cerr
 		}
-		if data, err = os.ReadFile(current); err != nil {
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -1625,9 +2014,13 @@ func (s *Service) DiffFileContext(ctx context.Context, wsID, cpID, repo, path st
 	}
 	tmpDir = filepath.Join(tmpDir, "tmp")
 	before := os.DevNull
-	if size, err := s.gitText(ctx, r.Path, "cat-file", "-s", r.Commit+":"+rel); err == nil {
+	size, ok, err := s.checkpointBlobSize(ctx, r.Path, r.Commit, rel)
+	if err != nil {
+		return FileDiff{}, err
+	}
+	if ok {
 		out.Before = true
-		if n, _ := strconv.ParseInt(size, 10, 64); n > MaxDiffSide {
+		if size > MaxDiffSide {
 			out.TooLarge = true
 		} else {
 			blob, err := s.git(ctx, r.Path, nil, nil, "cat-file", "blob", r.Commit+":"+rel)
@@ -1648,22 +2041,24 @@ func (s *Service) DiffFileContext(ctx context.Context, wsID, cpID, repo, path st
 			}
 			before = f.Name()
 		}
-	} else if ctx.Err() != nil {
-		return FileDiff{}, ctx.Err()
 	}
 	after := os.DevNull
 	current := filepath.Join(r.Path, filepath.FromSlash(rel))
 	if info, err := os.Lstat(current); err == nil {
-		out.After = true
 		switch {
+		case info.IsDir() && out.Before:
+			// File-to-directory replacement: checkpoint had a blob at rel,
+			// working tree now has a directory, so treat the file as absent.
 		case info.Mode().IsRegular() && info.Size() > MaxDiffSide:
+			out.After = true
 			out.TooLarge = true
 		case info.Mode().IsRegular(), info.Mode()&os.ModeSymlink != 0:
+			out.After = true
 			after = current
 		default:
 			return FileDiff{}, fmt.Errorf("%w：不是普通文件：%s", ErrInvalid, rel)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return FileDiff{}, err
 	}
 	if out.TooLarge || !out.Before && !out.After {

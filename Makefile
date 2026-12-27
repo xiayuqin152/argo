@@ -1,4 +1,4 @@
-.PHONY: build check check-privacy check-js check-js-browser check-scripts check-all install remote
+.PHONY: build check check-privacy check-js check-js-browser check-scripts check-all install linux-release
 
 BROWSER_JS_TESTS := \
 	web/dev/test/browser-agent-actions.test.mjs \
@@ -24,11 +24,6 @@ COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 # mac/build.sh passes the Mac app's monotonic CFBundleVersion.
 BUILD ?= $(if $(LOOM_BUILD),$(LOOM_BUILD),0)
 LDFLAGS := -X loom/internal/server.Version=$(VERSION) -X loom/internal/server.Commit=$(COMMIT) -X loom/internal/server.buildText=$(BUILD)
-REMOTE_ARCHES := amd64 arm64
-
-# HOST reaches recipes only through the environment, never as recipe text,
-# so an ssh host name cannot inject shell code.
-export HOST
 
 build:
 	mkdir -p bin
@@ -44,15 +39,15 @@ check-privacy:
 	python3 -m unittest scripts/privacy_check_test.py
 
 check-js:
-	node --test vscode-ext/loom-bridge/test/*.test.js
 	node --experimental-vm-modules --test $(UNIT_JS_TESTS)
 
 check-js-browser:
 	node --experimental-vm-modules --test $(BROWSER_JS_TESTS)
 
 check-scripts:
-	python3 -m unittest scripts/verify_mac_bundle_test.py
+	python3 -m unittest scripts/verify_mac_bundle_test.py scripts/build_linux_release_test.py
 	bash -n mac/build.sh
+	sh scripts/test-argo-install.sh
 
 check-all: check check-privacy check-js check-scripts
 
@@ -62,18 +57,6 @@ check-all: check check-privacy check-js check-scripts
 install: build
 	bin/argo install --link $(INSTALL_DIR)/argo
 
-# Static linux binaries for the Mac app to upload, and their manifest:
-# {"version","commit","ptyd","files":{"linux-amd64/argo":"<sha256>",…}}.
-remote: build
-	set -e; for arch in $(REMOTE_ARCHES); do \
-		mkdir -p bin/linux-$$arch; \
-		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch GO=$(GO) scripts/build-argo.sh $(CURDIR)/bin/linux-$$arch/argo -trimpath -ldflags '$(LDFLAGS)'; \
-	done; \
-	info=$$(bin/argo version --json); \
-	files=""; for arch in $(REMOTE_ARCHES); do \
-		sum=$$(sha256sum bin/linux-$$arch/argo | cut -d' ' -f1); \
-		files="$$files$${files:+,}\"linux-$$arch/argo\":\"$$sum\""; \
-	done; \
-	printf '%s,"files":{%s}}\n' "$${info%\}}" "$$files" > bin/remote-manifest.json.tmp; \
-	mv -f bin/remote-manifest.json.tmp bin/remote-manifest.json; \
-	cat bin/remote-manifest.json
+# Independent Linux releases carry the same version and build as the Mac app.
+linux-release:
+	GO=$(GO) scripts/build-linux-release.sh "dist/linux-$(VERSION)-$(BUILD)" "v$(patsubst v%,%,$(VERSION))" "$(BUILD)" "$$(git rev-parse HEAD)"

@@ -71,7 +71,7 @@ async function run(engine) {
     };
     const pane = () => page.locator('.file-view-pane').filter({ has: page.locator('.file-source-input, .rich-markdown-editor, .file-markdown') }).last();
     const state = () => page.evaluate((file) => {
-      const p = __loom.term.allPanes().find((p) => p.file?.path === file);
+      const p = __loom.term.allPanes().map((g) => g.files?.get?.(file)?.doc || (g.file?.path === file ? g : null)).find(Boolean);
       return p && { text: p.edit?.draft, dirty: p.edit?.dirty, remote: p.edit?.remote?.text, saving: !!p.edit?.saving };
     }, file);
     const save = async () => { await pane().getByRole('button', { name: '保存', exact: true }).click(); await until(async () => !(await state()).dirty && !(await state()).saving, 'save receipt'); };
@@ -85,7 +85,8 @@ async function run(engine) {
       // selectionchange events cannot leave the cursor at an earlier heading.
       await pane().locator('.rmd-document > p').last().evaluate(async (el) => {
         const { TextSelection } = await import('/vendor/rich-markdown/rich-markdown.mjs');
-        const p = __loom.term.allPanes().find((p) => p.richEditor?.view.dom.contains(el));
+        const docs = __loom.term.allPanes().flatMap((g) => g.files ? [...g.files.values()].map((f) => f.doc).filter(Boolean) : [g]);
+        const p = docs.find((d) => d.richEditor?.view.dom.contains(el));
         const view = p.richEditor.view, pos = view.posAtDOM(el, el.childNodes.length);
         view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos))); view.focus();
       });
@@ -111,7 +112,13 @@ async function run(engine) {
     await paragraphEnd();
     await page.keyboard.press('End'); await page.keyboard.press('Enter');
     await page.keyboard.type('/table');
-    await page.waitForSelector('.rmd-menu[data-native-overlay]');
+    await page.waitForSelector('#overlays .rmd-menu[data-native-overlay]');
+    await page.keyboard.press('Control+w');
+    await until(async () => await page.locator('.rmd-menu').count() === 0, 'Mod+W closes .rmd-menu without closing the file tab');
+    ok(await pane().locator('.rmd-document').count() === 1, 'file tab remains open after Mod+W on .rmd-menu');
+    for (let i = 0; i < 6; i++) await page.keyboard.press('Backspace');
+    await page.keyboard.type('/table');
+    await page.waitForSelector('#overlays .rmd-menu[data-native-overlay]');
     await page.screenshot({ path: path.join(shots, engine + '-slash-menu.png') });
     if (process.env.LOOM_E2E_APPEARANCE !== 'dark') {
       const originalLook = await page.evaluate(() => __loom.app.settings.uiAppearance);
@@ -229,11 +236,11 @@ async function run(engine) {
     ok(await page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; }), 'a detached dirty file still protects page exit');
     await page.evaluate((id) => __loom.switchWorkspace(id), ws.id); await open();
     ok((await state()).text === parked && (await state()).dirty, 'workspace navigation restores the exact dirty draft');
-    await page.evaluate((file) => { const p = __loom.term.allPanes().find((p) => p.file?.path === file); void __loom.term.closePane(p.key); }, file);
+    await page.evaluate((file) => { const p = __loom.term.allPanes().find((g) => g.files?.has?.(file) || g.file?.path === file); void __loom.term.closePane(p.key); }, file);
     await page.waitForSelector('.dialog');
     await page.locator('.dialog footer').getByRole('button', { name: '继续编辑', exact: true }).click();
     ok((await state()).text === parked, 'canceling close keeps the draft');
-    await page.evaluate((file) => { const p = __loom.term.allPanes().find((p) => p.file?.path === file); void __loom.term.closePane(p.key); }, file);
+    await page.evaluate((file) => { const p = __loom.term.allPanes().find((g) => g.files?.has?.(file) || g.file?.path === file); void __loom.term.closePane(p.key); }, file);
     await page.locator('.dialog footer').getByRole('button', { name: '保存', exact: true }).click();
     await until(async () => !(await state()), 'save before close');
     ok(fs.readFileSync(file, 'utf8') === parked, 'save-before-close writes the exact draft');
@@ -260,7 +267,7 @@ async function run(engine) {
     ok(errors.length === 0, 'no page errors: ' + JSON.stringify(errors));
     console.log(`[${engine}] ALL RICH MARKDOWN CHECKS PASSED`);
   } catch (e) {
-    if (page) fs.writeFileSync(path.join(shots, engine + '-state.json'), JSON.stringify(await page.evaluate(() => __loom.term.allPanes().filter((p) => p.edit).map((p) => ({ draft: p.edit.draft, doc: p.richEditor?.view.state.doc.toJSON(), selection: p.richEditor?.view.state.selection.toJSON() }))).catch(() => []), null, 2));
+    if (page) fs.writeFileSync(path.join(shots, engine + '-state.json'), JSON.stringify(await page.evaluate(() => __loom.term.allPanes().flatMap((g) => g.files ? [...g.files.values()].map((f) => f.doc).filter(Boolean) : [g]).filter((p) => p.edit).map((p) => ({ draft: p.edit.draft, doc: p.richEditor?.view.state.doc.toJSON(), selection: p.richEditor?.view.state.selection.toJSON() }))).catch(() => []), null, 2));
     if (page) { await page.screenshot({ path: path.join(shots, engine + '-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(shots, engine + '-failure.txt'), await page.locator('body').innerText().catch(() => 'unavailable')); }
     throw e;
   } finally {

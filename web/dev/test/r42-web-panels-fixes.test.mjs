@@ -3,7 +3,6 @@
 //   B26: file-view.js FilePane.save() clean guard + 409 conflict reload DOM sync
 //   B27: browser.js demo recording host switch, cross-host stop routing, liveSteps cleanup
 //   B28: review.js async bridge handlers & compareDialog onLate/fetchRefs host/workspace guards
-//   B29: team-timeline-model.js real Go active/done Lead payloads & waiting worker open spans
 //   B30: browser.js HostScopedSet preservation on sleeping event
 //   B31: browser.js host+workspace-scoped hiddenDownloads
 //   B32: review.js pane-head commit notice without false repo-not-in-context toast
@@ -15,13 +14,13 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { parseRichMarkdown, richSchema } from '../../js/rich-markdown-model.js';
 import { EditorState, Fragment, setBlockType } from '../../vendor/rich-markdown/rich-markdown.mjs';
-import { buildTeamTimeline } from '../../js/team-timeline-model.js';
 import { HostScopedMap, HostScopedSet, setHostDirectory, setActiveHost, activeHostID } from '../../js/host-client.js';
 import * as browserModel from '../../js/browser-model.js';
 import * as reviewFormat from '../../js/review-format.js';
+import { dispatchNotes } from '../../js/review-send.js';
 import * as contexts from '../../js/contexts.js';
 import { fixture as fileFixture, flush as fileFlush } from './support/file-browser-fixture.mjs';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 
 const JS_DIR = fileURLToPath(new URL('../../js', import.meta.url));
 const readJs = (name) => fs.readFileSync(path.join(JS_DIR, name), 'utf8');
@@ -89,7 +88,7 @@ test('B26: FilePane.save skips clean non-overwrite saves and re-renders DOM when
   const f = await fileFixture({ realPanes: true });
   const pane = f.view.openFileView({ ws: 'ws-a', path: '/fixture/repo-a/doc.md', ctx: 'root:/fixture/repo-a' });
   t.after(() => pane.dispose({ closed: true }));
-  pane.edit = new MarkdownEditModel({ text: 'v1', revision: 'r1' });
+  pane.edit = new TextEditModel({ text: 'v1', revision: 'r1' });
   pane.applySourceInput = applySourceInput;
   pane.rich = false;
   pane.source = true;
@@ -212,6 +211,7 @@ function makeBrowserHarness() {
       hidden: false,
       activeElement: null,
       body: makeEl('body'),
+      getElementById: () => null,
       addEventListener: (t, fn) => addL(docListeners, t, fn),
       removeEventListener: (t, fn) => remL(docListeners, t, fn),
     },
@@ -500,7 +500,8 @@ test('B31: hiddenDownloads is scoped per host and workspace so clearing d1/seq:1
 // ---------------- B28 & B32: review.js ----------------
 
 function makeReviewHarness() {
-  const original = readJs('review.js');
+  const original = readJs('review.js').replace("import('./change-view.js')", "Promise.resolve(changeView)");
+  const changes = [];
   const code = original.replace(/^import .*$/gm, '').replace(/^export /gm, '');
   let currentHost = 'host-a';
   const workspaces = {
@@ -516,13 +517,14 @@ function makeReviewHarness() {
     profiles: [{ name: 'claude', engine: 'claude', available: true }],
   };
   const listeners = new Map();
-  const bridgeHandlers = new Map();
-  const sentBridge = [];
-  const sentCode = [];
+  const confirmed = [], prepared = [];
   const toasts = [];
   const storeData = new Map();
   const fetchCalls = [];
   const defaultBaseCalls = [];
+  const looseCalls = [];
+  const looseDeletes = [];
+  const looseNodes = [];
   const focusedTerms = [];
   const openInWsEvents = [];
   const modals = [];
@@ -539,6 +541,7 @@ function makeReviewHarness() {
       addEventListener() {},
       toggleAttribute() {},
       focus() {},
+      replaceChildren(...items) { this.children = items.flat(Infinity).filter(Boolean); },
       querySelector: () => ({ disabled: false }),
       append(...items) { this.children.push(...items.flat(Infinity).filter(Boolean)); },
     };
@@ -565,8 +568,10 @@ function makeReviewHarness() {
   const stillFocused = (ref) => !!ref && ref.hostID === currentHost && ref.wsID === app.wsId;
 
   const sandbox = {
+    changeView: { openGitChanges: (source, repos) => changes.push({source, repos}) },
+    dispatchNotes, newAttemptID: () => 'request-1',
     console, setTimeout, clearTimeout,
-    document: { querySelector: () => null, querySelectorAll: () => [], head: { append: noop } },
+    document: { querySelector: () => null, querySelectorAll: (sel) => (sel === '.rv-loose' ? looseNodes : []), head: { append: noop } },
     h: makeEl,
     icon: () => makeEl('svg'),
     bus,
@@ -583,8 +588,17 @@ function makeReviewHarness() {
       reviewFetch: async () => { throw new Error('must not call live api.reviewFetch'); },
     },
     apiFor: (hostID) => ({
+      sendReviewNotes: async data => { prepared.push({hostID, data}); return { text: 'check this' }; },
+      confirmReviewSend: async data => { confirmed.push({hostID, data}); },
       reviewDefaultBase: async (wsId, repo) => { defaultBaseCalls.push({ hostID, wsId, repo }); return { base: 'origin/main' }; },
       reviewFetch: async (wsId, body) => { fetchCalls.push({ hostID, wsId, body }); return reviewFetchImpl(hostID, wsId, body); },
+      reviewLoose: async (wsId, run) => {
+        looseCalls.push({ hostID, wsId, run });
+        return { dir: '/repo/a', files: [{ name: 'scratch.txt', size: 12, mtime: '2026-12-18T00:00:00Z' }] };
+      },
+      reviewLooseDelete: async (wsId, run, name) => {
+        looseDeletes.push({ hostID, wsId, run, name });
+      },
     }),
     app,
     loadProfiles: async () => app.profiles,
@@ -619,13 +633,6 @@ function makeReviewHarness() {
     toastError: (prefix, e, opts = {}) => toasts.push({ msg: prefix + (e?.message || e), kind: opts.kind || 'err' }),
     confirmDialog: async () => true,
     showError: (el, e) => { el.textContent = String(e?.message || e); },
-    sendToCode: (msg) => { sentCode.push(msg); return true; },
-    onBridge: (type, fn) => bridgeHandlers.set(type, fn),
-    sendBridge: (msg) => { sentBridge.push(msg); return true; },
-    editorTab: () => null,
-    prepareReview: async (ctx) => ({ context: ctx }),
-    hasCap: () => true,
-    CAP: { editor: 'editor' },
     extendSidebar: noop,
     drawerExtras: [], drawerSections: [], endedExtras: [],
     effectiveCwd: (a) => a.cwd,
@@ -645,14 +652,14 @@ function makeReviewHarness() {
   };
 
   vm.runInNewContext(
-    `${code}\nglobalThis.__review = { compareDialog, openReview };`,
+    `${code}\nglobalThis.__review = { compareDialog, openReview, pickAgentDialog, handoffDialog, sendReviewNotes, looseSection, removeLoose };`,
     sandbox,
     { filename: 'web/js/review.js' },
   );
 
   return {
     api: sandbox.__review,
-    app, bus, bridgeHandlers, sentBridge, sentCode, toasts, storeData, fetchCalls, defaultBaseCalls, focusedTerms, openInWsEvents, modals,
+    app, bus, confirmed, prepared, changes, toasts, storeData, fetchCalls, defaultBaseCalls, looseCalls, looseDeletes, looseNodes, focusedTerms, openInWsEvents, modals,
     setDeliver: (fn) => { deliverImpl = fn; },
     setReviewFetch: (fn) => { reviewFetchImpl = fn; },
     switchHost: (hostID, wsId, ctx) => {
@@ -669,58 +676,44 @@ function makeReviewHarness() {
   };
 }
 
-test('B28: pickAgent, handoff, sendNote and compareDialog onLate/fetchRefs stay bound to origin across host and workspace switches', async () => {
-  // 1. pickAgent open on Host A -> host switch closes dialog; queued microtask does NOT send pickedAgent onto Host B.
+test('B28: the native review picker, handoff, note send and late compare stay on their original host', async () => {
   {
     const h = makeReviewHarness();
-    const pending = h.bridgeHandlers.get('pickAgent')(
-      { requestId: 'req-1', context: 'root:/repo/a', window: 'wA', folders: ['/repo/a'], purpose: 'compare' },
-      { hostID: 'host-a', wsId: 'ws-a' },
-    );
-    await Promise.resolve();
+    const pending = h.api.pickAgentDialog('root:/repo/a', { purpose: 'compare' });
     assert.equal(h.modals.length, 1);
     h.switchHost('host-b', 'ws-b', 'root:/repo/b');
-    await pending;
+    assert.equal(await pending, null);
     assert.equal(h.modals[0].closed, true);
-    assert.deepEqual(h.sentBridge, [], 'host switch must not leak pickedAgent onto new host bridge');
   }
-
-  // 2. handoff open on Workspace A -> same-host workspace switch closes dialog and sends no pickedAgent.
   {
     const h = makeReviewHarness();
-    const pending = h.bridgeHandlers.get('pickAgent')(
-      { requestId: 'req-2', purpose: 'handoff', context: 'root:/repo/a', repo: '/repo/a', window: 'wA' },
-      { hostID: 'host-a', wsId: 'ws-a' },
-    );
-    await Promise.resolve();
+    const pending = h.api.handoffDialog('/repo/a', {});
     assert.equal(h.modals.length, 1);
     h.switchWorkspace('ws-other', 'root:/repo/other');
-    await pending;
+    assert.equal(await pending, null);
     assert.equal(h.modals[0].closed, true);
-    assert.deepEqual(h.sentBridge, [], 'workspace switch must close handoff picker without leaking reply');
   }
-
-  // 3. sendNote awaits deliver -> host switch mid-flight suppresses focusTerminal and sendBridge.
-  {
+  for (const switchHost of [false, true]) {
     const h = makeReviewHarness();
     const waitDeliver = deferred();
-    const deliverCalls = [];
-    h.setDeliver((opts) => { deliverCalls.push(opts); return waitDeliver.promise; });
-    const pending = h.bridgeHandlers.get('sendNote')(
-      { id: 'n1', target: { run: 'run-a' }, text: 'check this' },
-      { hostID: 'host-a', wsId: 'ws-a' },
-    );
-    await Promise.resolve();
-    assert.equal(deliverCalls[0].hostID, 'host-a');
-    assert.equal(deliverCalls[0].valid(), true);
-    h.switchHost('host-b', 'ws-b', 'root:/repo/b');
-    assert.equal(deliverCalls[0].valid(), false);
+    const requests = [];
+    h.setDeliver(opts => { requests.push(opts); return waitDeliver.promise; });
+    const pending = h.api.sendReviewNotes({ ctx: h.app.ui.ctx, repo: '/repo/a', mode: 'fix', notes: [{ id: 'n1' }], current: () => true });
+    h.modals[0].resolve({ run: 'run-a' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].hostID, 'host-a');
+    assert.equal(requests[0].valid(), true);
+    assert.equal(requests[0].submit, true);
+    assert.equal(h.prepared[0].data.to.terminal, 't1');
+    if (switchHost) h.switchHost('host-b', 'ws-b', 'root:/repo/b');
+    else h.app.terms.get('t1').agent.run = 'replaced';
+    assert.equal(requests[0].valid(), false);
     waitDeliver.resolve({ ok: true });
-    await pending;
-    assert.deepEqual(h.focusedTerms, [], 'must not focus terminal after host switch');
-    assert.deepEqual(h.sentBridge, [], 'must not send sendNoteResult onto switched host');
+    await assert.rejects(pending, /会话已切换/);
+    assert.deepEqual(h.focusedTerms, []);
+    assert.deepEqual(h.confirmed, []);
   }
-
   // 4. compareDialog fetchRefs + background onLate after host switch uses origin hostApi/wsId/storageSlot and toasts open-in-workspace instead of hijacking Host B.
   {
     const h = makeReviewHarness();
@@ -751,7 +744,7 @@ test('B28: pickAgent, handoff, sendNote and compareDialog onLate/fetchRefs stay 
     m.opts.onLate(fields, { background: true });
     assert.ok(h.storeData.has('loom.review.last.host-a'), 'writes last compare settings to origin host slot');
     assert.equal(h.storeData.has('loom.review.last.host-b'), false, 'must not overwrite Host B slot');
-    assert.deepEqual(h.sentCode, [], 'must not call openReview on Host B');
+    assert.deepEqual(h.changes, [], 'must not call openReview on Host B');
     const actionToast = h.toasts.find((t) => t.opts?.action?.label === '打开对比');
     assert.ok(actionToast, 'background completion shows toast with 打开对比 action');
     actionToast.opts.action.run();
@@ -759,6 +752,48 @@ test('B28: pickAgent, handoff, sendNote and compareDialog onLate/fetchRefs stay 
     assert.equal(h.openInWsEvents[0].hostID, 'host-a');
     assert.equal(h.openInWsEvents[0].ws, 'ws-a');
     assert.equal(h.openInWsEvents[0].ctx, 'root:/repo/a');
+  }
+  // 5. removeLoose closes on host or workspace switch without calling reviewLooseDelete,
+  //    and on normal confirm calls apiFor('host-a').reviewLooseDelete('ws-a', ...) and reloads only matching _rvKey.
+  for (const kind of ['host', 'workspace', 'confirm']) {
+    const h = makeReviewHarness();
+    const box = h.api.looseSection({ run: 'run-a' });
+    const otherBox = { _rvKey: 'host-b\0ws-b\0run-a', reloaded: 0, _reload() { this.reloaded++; } };
+    let ownReloaded = 0;
+    const origReload = box._reload;
+    box._reload = () => { ownReloaded++; return origReload(); };
+    h.looseNodes.push(box, otherBox);
+    await new Promise((r) => setImmediate(r));
+    const findButtons = (node, out = []) => {
+      if (!node || typeof node !== 'object') return out;
+      if (node.tag === 'button.btn.sm') out.push(node);
+      for (const c of node.children || []) findButtons(c, out);
+      return out;
+    };
+    const delBtn = findButtons(box).find((b) => String(b.title || '').startsWith('删除 '));
+    assert.ok(delBtn, 'looseSection rendered delete button');
+    const delPromise = delBtn.onclick();
+    assert.equal(h.modals.length, 1);
+    if (kind === 'host') {
+      h.switchHost('host-b', 'ws-b', 'root:/repo/b');
+      await delPromise;
+      assert.equal(h.modals[0].closed, true);
+      assert.equal(h.looseDeletes.length, 0);
+    } else if (kind === 'workspace') {
+      h.switchWorkspace('ws-other', 'root:/repo/other');
+      await delPromise;
+      assert.equal(h.modals[0].closed, true);
+      assert.equal(h.looseDeletes.length, 0);
+    } else {
+      h.modals[0].resolve(true);
+      await delPromise;
+      assert.equal(h.looseDeletes.length, 1);
+      assert.deepEqual(JSON.parse(JSON.stringify(h.looseDeletes)), [
+        { hostID: 'host-a', wsId: 'ws-a', run: 'run-a', name: 'scratch.txt' },
+      ]);
+      assert.equal(ownReloaded, 1, 'reloaded matching _rvKey node');
+      assert.equal(otherBox.reloaded, 0, 'did not reload foreign host _rvKey node');
+    }
   }
 });
 
@@ -770,16 +805,17 @@ test('B32: pane-head commit notice click opens commit review without spurious re
   h.bus.emit('commit-review', { repo: '/repo/a', commit: '1234abc' });
   await settle();
   assert.deepEqual(h.toasts, [], 'pane-head commit notice must not trigger false warning toast');
-  assert.equal(h.sentCode.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(h.sentCode[0])), {
-    type: 'review', context: 'root:/repo/a', mode: 'refs', repo: '/repo/a', base: '1234abc^', head: '1234abc',
+  assert.equal(h.changes.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.changes[0].source)), {
+    hostID:'host-a', ws:'ws-a', ctx:'root:/repo/a', commit:'1234abc',
   });
+  assert.equal(h.changes[0].repos[0].repo, '/repo/a');
 
   // Commit link object payload still resolves repo and warns when repo is outside context.
   h.bus.emit('commit-review', { ctx: 'root:/repo/a', dir: '/repo/a/sub', commit: { base: 'deadbee^', sha: 'deadbee' } });
   await settle();
-  assert.equal(h.sentCode.length, 2);
-  assert.equal(h.sentCode[1].head, 'deadbee');
+  assert.equal(h.changes.length, 2);
+  assert.equal(h.changes[1].source.review.head, 'deadbee');
   assert.equal(h.toasts.length, 0);
 
   h.bus.emit('commit-review', { ctx: 'root:/repo/a', dir: '/outside/other', commit: { base: 'deadbee^', sha: 'deadbee' } });
@@ -790,36 +826,6 @@ test('B32: pane-head commit notice click opens commit review without spurious re
   // Drawer payload { ctx, repo, base, head } opens cleanly once.
   h.bus.emit('commit-review', { ctx: 'root:/repo/a', repo: '/repo/a', base: 'abc1234^', head: 'abc1234' });
   await settle();
-  assert.equal(h.sentCode.length, 3);
-  assert.equal(h.sentCode[2].head, 'abc1234');
-});
-
-// ---------------- B29: team-timeline-model.js (cross-check in unified suite) ----------------
-
-test('B29: real Go active/done Lead and waiting worker bars project accurate spans without freezing or 3% collapse', () => {
-  const base = Date.UTC(2026, 11, 10, 10, 0, 0);
-  const iso = (sec) => new Date(base + sec * 1000).toISOString();
-  const now = base + 200_000;
-
-  const tl = buildTeamTimeline({
-    run: 'lead-1',
-    name: 'Lead',
-    detail: { status: 'done', started: iso(0), ended: iso(20) },
-    rows: [
-      { id: 'w-run', name: 'runner', status: 'active', started: iso(20), ended: '0001-01-01T00:00:00Z' },
-      { id: 'w-wait', name: 'waiter', status: 'active', started: iso(40), ended: '0001-01-01T00:00:00Z', ask: true },
-    ],
-    lifeById: new Map([['w-run', 'running'], ['w-wait', 'waiting']]),
-    stateOf: (m) => (m.id === 'w-run' ? { text: '运行中', tone: 'running' } : { text: '待回复', tone: 'waiting' }),
-    now,
-  });
-
-  assert.equal(tl.leadBar.live, true);
-  assert.equal(tl.leadBar.stateText, '编排中');
-  assert.equal(tl.leadBar.widthPct, 100);
-  const waiter = tl.groups[0].items.find((it) => it.id === 'w-wait');
-  assert.equal(waiter.barState, 'waiting');
-  assert.equal(waiter.openSpan, true);
-  assert.equal(waiter.widthPct, 80);
-  assert.equal(waiter.durationText, '2m 40s');
+  assert.equal(h.changes.length, 3);
+  assert.equal(h.changes[2].source.review.head, 'abc1234');
 });

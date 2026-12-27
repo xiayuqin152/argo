@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,8 +26,14 @@ import (
 )
 
 type Service struct {
-	Store   *workspace.Store
-	PTY     func() *ptyd.Client
+	Store *workspace.Store
+	PTY   func() *ptyd.Client
+	// ResolveTerminal resolves adopted external terminals' workspace (matching
+	// preferredWS on equal-depth root ties). Nil leaves info unchanged.
+	ResolveTerminal func(info ptyd.Info, preferredWS string) ptyd.Info
+	// TerminalWorkspaces returns all candidate workspace IDs for an adopted
+	// external terminal (or []string{info.WS} for bound terminals).
+	TerminalWorkspaces func(info ptyd.Info) []string
 	// Target resolves a caller without a terminal (uibus.Bus.Target): the
 	// run's workspace, else the workspaces containing the path.
 	Target  func(req control.Request, path string) (ws string, candidates []string, err error)
@@ -49,20 +60,6 @@ func (s *Service) Register(m *http.ServeMux) {
 
 func (s *Service) RegisterControl(c *control.Server) { c.Handle("ui.preview", s.preview) }
 
-// CheckImage lets VS Code open the same scoped temporary images as the
-// viewer; it returns the canonical path that passed the checks.
-func (s *Service) CheckImage(ws, terminal, path string) (string, error) {
-	scope, err := s.scope(ws, terminal)
-	if err != nil {
-		return "", err
-	}
-	f, err := Read(path, scope, true)
-	if err != nil {
-		return "", err
-	}
-	return f.Path, nil
-}
-
 func (s *Service) scope(ws, terminal string) (Scope, error) {
 	w, err := s.Store.Get(ws)
 	if err != nil {
@@ -71,13 +68,27 @@ func (s *Service) scope(ws, terminal string) (Scope, error) {
 	if terminal == "" {
 		return NewScope(w, nil, nil)
 	}
-	t, err := s.PTY().Get(terminal)
+	if s.PTY == nil {
+		return Scope{}, ErrForbidden
+	}
+	pty := s.PTY()
+	if pty == nil {
+		return Scope{}, ErrForbidden
+	}
+	t, err := pty.Get(terminal)
 	if err != nil {
 		return Scope{}, err
 	}
+	if s.ResolveTerminal != nil {
+		t = s.ResolveTerminal(t, ws)
+	} else if t.External && t.WS == "" && s.TerminalWorkspaces != nil {
+		if slices.Contains(s.TerminalWorkspaces(t), ws) {
+			t.WS = ws
+		}
+	}
 	// Use the same output grant as /api/download and browser upload: the
 	// resolved path must literally appear in the terminal's recent output.
-	return NewScope(w, &t, func(path string) (bool, error) { return s.PTY().FileInRecentOutput(terminal, path) })
+	return NewScope(w, &t, func(path string) (bool, error) { return pty.FileInRecentOutput(terminal, path) })
 }
 
 // NewScope is the one definition of what a request for workspace w (and,
@@ -157,7 +168,34 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request, imageOnly bool) 
 	}
 	// Every conditional request is authorized and validated above; caches
 	// cannot extend a temporary file's ten-minute permission.
-	http.ServeContent(w, r, f.Name, time.Time{}, bytes.NewReader(f.Data))
+	ServeContent(w, r, f.Name, bytes.NewReader(f.Data), int64(len(f.Data)))
+}
+
+var zeroSuffix = regexp.MustCompile(`^[ \t]*-[ \t]*\+?0+[ \t]*$`)
+
+// ServeContent serves a fixed-size preview or download. Go 1.24 can emit
+// an inverted Content-Range when a suffix selects no bytes.
+func ServeContent(w http.ResponseWriter, r *http.Request, name string, src io.ReaderAt, size int64) {
+	if h := r.Header.Get("Range"); h != "" && size == 0 {
+		r = r.Clone(r.Context())
+		r.Header.Del("Range")
+	} else if list, ok := strings.CutPrefix(h, "bytes="); ok {
+		// Treat -0 as starting at EOF so ServeContent skips it in a list
+		// or returns 416 if nothing overlaps, after checking preconditions.
+		parts := strings.Split(list, ",")
+		changed := false
+		for i, part := range parts {
+			if zeroSuffix.MatchString(part) {
+				parts[i] = strconv.FormatInt(size, 10) + "-"
+				changed = true
+			}
+		}
+		if changed {
+			r = r.Clone(r.Context())
+			r.Header.Set("Range", "bytes="+strings.Join(parts, ","))
+		}
+	}
+	http.ServeContent(w, r, name, time.Time{}, io.NewSectionReader(src, 0, size))
 }
 
 func (s *Service) list(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +228,14 @@ func (s *Service) preview(ctx context.Context, req control.Request) (any, error)
 	var ws string
 	var cands []string
 	if req.Terminal != "" {
-		t, err := s.PTY().Get(req.Terminal)
+		if s.PTY == nil {
+			return nil, ErrForbidden
+		}
+		pty := s.PTY()
+		if pty == nil {
+			return nil, ErrForbidden
+		}
+		t, err := pty.Get(req.Terminal)
 		if err != nil {
 			return nil, err
 		}
@@ -204,7 +249,10 @@ func (s *Service) preview(ctx context.Context, req control.Request) (any, error)
 			}
 		}
 		if ws = t.WS; ws == "" {
-			return nil, ErrForbidden
+			ws, cands, err = s.resolveExternalPreviewWorkspaces(t, p.Path)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		var err error
@@ -222,8 +270,20 @@ func (s *Service) preview(ctx context.Context, req control.Request) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		if f, err = Read(p.Path, scope, false); err != nil {
+		if f == nil {
+			if f, err = Read(p.Path, scope, false); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// Share the validated file only when every workspace authorizes
+		// the same target. A link may move between checks.
+		real, err := scope.Check(p.Path)
+		if err != nil {
 			return nil, err
+		}
+		if real != f.Path {
+			return nil, ErrForbidden
 		}
 	}
 	at := time.Now().UTC()
@@ -241,4 +301,51 @@ func (s *Service) preview(ctx context.Context, req control.Request) (any, error)
 	}
 	s.mu.Unlock()
 	return s.Preview(ctx, req, ws, cands, f.Path)
+}
+
+func (s *Service) resolveExternalPreviewWorkspaces(t ptyd.Info, path string) (string, []string, error) {
+	if !t.External {
+		return "", nil, ErrForbidden
+	}
+	var raw []string
+	if s.TerminalWorkspaces != nil {
+		raw = s.TerminalWorkspaces(t)
+	} else if s.ResolveTerminal != nil {
+		if resolved := s.ResolveTerminal(t, ""); resolved.WS != "" {
+			raw = []string{resolved.WS}
+		}
+	}
+	var termWS []string
+	for _, id := range raw {
+		if id != "" && !slices.Contains(termWS, id) {
+			termWS = append(termWS, id)
+		}
+	}
+	switch len(termWS) {
+	case 0:
+		return "", nil, ErrForbidden
+	case 1:
+		return termWS[0], nil, nil
+	}
+	var matched []string
+	for _, id := range termWS {
+		w, err := s.Store.Get(id)
+		if err != nil {
+			continue
+		}
+		base, err := NewScope(w, nil, nil)
+		if err != nil {
+			continue
+		}
+		if _, err := base.Check(path); err == nil {
+			matched = append(matched, id)
+		}
+	}
+	if len(matched) == 1 {
+		return matched[0], nil, nil
+	}
+	if len(matched) > 1 {
+		return "", matched, nil
+	}
+	return "", termWS, nil
 }

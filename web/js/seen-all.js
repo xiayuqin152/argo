@@ -8,6 +8,7 @@ import { apiFor } from './api.js';
 import { activeHostID, HostScopedMap, sameHostID } from './host-client.js';
 import { bus } from './util.js';
 import { toast } from './ui.js';
+import { waitingSeenReceipt } from './waiting-seen-reads.js';
 import { unseenOf, markAllSeen, keepUnread as keep } from './seen-all-model.js';
 
 const live = (run, a, hostID = activeHostID()) => {
@@ -32,10 +33,34 @@ export const markSeen = (list, opts) => {
   const hostID = activeHostID();
   return markAllSeen(list, {
     live: (run, a) => live(run, a, hostID),
-    seen: (run, a) => apiFor(a?.hostID || hostID).agentSeen(run),
+    seen: async (run, a) => {
+      const cur = live(run, a, hostID) || a;
+      const targetHost = cur?.hostID || hostID;
+      const settle = waitingSeenReceipt(targetHost, [], cur);
+      try {
+        await apiFor(targetHost).agentSeen(run, [], { stateStartedAt: cur?.stateStartedAt });
+        settle(true);
+      } catch (e) {
+        settle(false);
+        throw e;
+      }
+    },
     emit: () => bus.emit('agents'),
     say: toast,
     kept: { set: (run, at, a) => kept.bound(a?.hostID || hostID).set(run, at) },
+    onMarked: (items) => {
+      const stamped = items.map((x) => ({ ...x, hostID: x.hostID || hostID }));
+      for (const x of stamped) kept.bound(x.hostID).delete(x.run);
+      bus.emit('seen-marked', { items: stamped });
+    },
+    onUndo: (restored) => {
+      const items = restored.map((a) => {
+        const targetHost = a?.hostID || hostID;
+        return { run: a?.run, hostID: targetHost, at: kept.bound(targetHost).get(a?.run) ?? a?.stateStartedAt };
+      });
+      const hostIDs = [...new Set(items.map((x) => x.hostID))];
+      bus.emit('seen-undone', { hostIDs, items });
+    },
     match: opts?.match,
   });
 };

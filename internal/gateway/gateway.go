@@ -8,8 +8,7 @@
 //
 // answered by one JSON line {"ok":true,…} or {"ok":false,"error","code"}.
 // For http, connect, attach and control, the connection then carries the
-// op's bytes. Upgrade sends its entire body before the single result line;
-// a rejected header can receive an immediate error without sending a body.
+// op's bytes.
 //
 // The loomd HTTP API stays on 127.0.0.1; the http op is a byte pipe to it.
 // The Mac's local listener is 127.0.0.1:<local port>, so the requests that
@@ -38,7 +37,6 @@ import (
 	"time"
 
 	"loom/internal/control"
-	"loom/internal/preflight"
 )
 
 // Protocol is the header version this gateway speaks.
@@ -48,6 +46,10 @@ const (
 	headerTimeout = 10 * time.Second
 	maxHeader     = 64 << 10
 	dialTimeout   = 10 * time.Second
+	// tcpKeepAlive matches the Mac tunnel's 30s probe so a half-open
+	// connection is noticed quickly instead of after the OS default (often
+	// two hours).
+	tcpKeepAlive = 30 * time.Second
 )
 
 var osHostname = os.Hostname
@@ -66,22 +68,9 @@ type Options struct {
 	Build            int      // monotonic build number, 0 for development builds
 	PTYD             int      // ptyd protocol version
 	Capabilities     []string // extra capabilities announced on control
-	// Upgrade installs into InstallRoot/<version>-<sha8>/loomd and points
-	// Link at it; Restart then runs with the new binary's path.
-	InstallRoot string
-	Link        string
-	Restart     func(exe, confirm string)
-	// Preflight (D68) admits the uploaded binary before it is installed:
-	// a *preflight.Error refuses it (state it cannot read, or live
-	// terminals it would strand without their confirmation code).
-	Preflight func(t preflight.Target, confirm string) error
-	// RolledBack lists the binaries the supervisor rolled back (IN-06); the
-	// hello names them and an upgrade with one of these sha256 is refused
-	// before its upload is read. nil means none.
-	RolledBack func() []RolledBack
-	Logf       func(format string, args ...any)
-	Now        func() time.Time
-	Heartbeat  time.Duration // control ping interval; 15s when zero
+	Logf             func(format string, args ...any)
+	Now              func() time.Time
+	Heartbeat        time.Duration // control ping interval; 15s when zero
 	// WarmIdle is how long an unused warm http stream may wait for its first
 	// byte before it is closed; DefaultWarmIdle when zero.
 	WarmIdle time.Duration
@@ -105,11 +94,10 @@ type Gateway struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	mu        sync.Mutex
-	streams   map[*stream]struct{}
-	controls  []*session
-	pending   map[string]*pendingStream
-	upgrading bool
+	mu       sync.Mutex
+	streams  map[*stream]struct{}
+	controls []*session
+	pending  map[string]*pendingStream
 }
 
 // New loads (or creates) the certificate in o.Dir. It does not listen yet.
@@ -167,7 +155,8 @@ func (g *Gateway) Devices() *Devices { return g.devices }
 
 // Listen binds the listen address; a port in use is an error.
 func (g *Gateway) Listen() error {
-	ln, err := net.Listen("tcp", g.o.Listen)
+	lc := net.ListenConfig{KeepAlive: tcpKeepAlive}
+	ln, err := lc.Listen(context.Background(), "tcp", g.o.Listen)
 	if err != nil {
 		if errors.Is(err, syscall.EADDRINUSE) {
 			return fmt.Errorf("网关端口 %s 已被占用；在 ~/.config/loom/config.json 的 gateway.listen 换一个", g.o.Listen)
@@ -176,6 +165,15 @@ func (g *Gateway) Listen() error {
 	}
 	g.ln = ln
 	return nil
+}
+
+// setTCPKeepAlive turns on OS-level TCP keepalive probes for an accepted
+// connection so a half-open tunnel is reaped quickly.
+func setTCPKeepAlive(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(tcpKeepAlive)
+	}
 }
 
 // Addr is the bound address (after Listen).
@@ -239,6 +237,7 @@ func (g *Gateway) serve() {
 			continue
 		}
 		ip := remoteIP(raw)
+		setTCPKeepAlive(raw)
 		key := ipKey(ip)
 		now := g.o.Now()
 		known := g.known.hasKey(key, now)
@@ -308,25 +307,6 @@ type header struct {
 	Port int    `json:"port,omitempty"`
 	// attach
 	Stream string `json:"stream,omitempty"`
-	// upgrade
-	SHA256 string `json:"sha256,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	// Force is what Macs before D68 send after asking about a ptyd change;
-	// it is no confirmation any more (see ConfirmTerminals).
-	Force bool `json:"force,omitempty"`
-	// ConfirmTerminals is the code a ptyd_mismatch refusal returned: the
-	// user confirmed stranding exactly the terminals it listed.
-	ConfirmTerminals string `json:"confirmTerminals,omitempty"`
-	// AllowDowngrade accepts a loomd whose build is lower than the running
-	// one. Only a newer Mac app sets it, after the user confirms a rollback.
-	AllowDowngrade bool `json:"allowDowngrade,omitempty"`
-	// ReplaceCommit accepts a loomd with the same build number but another
-	// commit than the running one (IN-05) when it names the running commit:
-	// the user confirmed replacing exactly that build. A confirmation for a
-	// commit another Mac has replaced since does not count. Without it two
-	// Macs with such builds would replace each other's loomd on every
-	// connection.
-	ReplaceCommit string `json:"replaceCommit,omitempty"`
 	// http: the stream is opened ahead of the request that will use it (see
 	// pipeWarm). A gateway that does not know the field serves it as a plain
 	// http stream.
@@ -345,8 +325,6 @@ const (
 	CodeUnknown     = "unknown_stream"
 	CodeBusy        = "busy"
 	CodeFailed      = "failed"
-	CodePTYD        = "ptyd_mismatch"
-	CodeState       = "state_incompatible"
 )
 
 var headerReaderPool = sync.Pool{
@@ -692,7 +670,8 @@ func (g *Gateway) handle(raw net.Conn, ip, ipkey string, banned bool, release fu
 	case "attach":
 		g.handleAttach(s, h.Stream)
 	case "upgrade":
-		g.handleUpgrade(s, h)
+		s.fail(CodeUnavailable, "网关不接收安装包，请在远程执行 argo update")
+		s.Close()
 	default:
 		s.fail(CodeBadRequest, fmt.Sprintf("未知操作 %q（Argo 版本可能不匹配）", h.Op))
 		s.Close()
@@ -751,7 +730,7 @@ func (g *Gateway) dialUpstream(addr, op string) (net.Conn, error) {
 	if op == "connect" {
 		return dialBrowserTarget(g.ctx, addr)
 	}
-	d := net.Dialer{Timeout: dialTimeout}
+	d := net.Dialer{Timeout: dialTimeout, KeepAlive: tcpKeepAlive}
 	ctx, cancel := context.WithTimeout(g.ctx, dialTimeout)
 	defer cancel()
 	return d.DialContext(ctx, "tcp", addr)
@@ -767,15 +746,53 @@ var pipeBufPool = sync.Pool{
 // writerOnly / readerOnly hide net.TCPConn's ReadFrom/WriteTo so io.CopyBuffer
 // actually reuses pipeBufPool instead of falling back to genericReadFrom/WriteTo
 // (which allocate a fresh 32 KiB buffer per direction when the peer is TLS).
-type writerOnly struct{ io.Writer }
-type readerOnly struct{ io.Reader }
+// Both record any successful byte movement so a half-closed pipe can use an
+// idle timeout instead of a fixed deadline while the peer still streams.
+type writerOnly struct {
+	io.Writer
+	activity *atomic.Int64
+}
+
+func (w writerOnly) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n > 0 && w.activity != nil {
+		w.activity.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+type readerOnly struct {
+	io.Reader
+	activity *atomic.Int64
+}
+
+func (r readerOnly) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.activity != nil {
+		r.activity.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// pipeHalfCloseTimeout bounds how long a half-closed pipe may stay silent
+// after one direction has ended normally. Activity in either direction renews
+// the idle window, so long streaming responses are not cut off. Without it a
+// peer that never sends its FIN (or a Mac that already closed its side) would
+// keep a goroutine and its copy buffer blocked on Read forever. Package
+// variable so tests can shorten it; it is only armed once one direction has
+// finished.
+var pipeHalfCloseTimeout = 30 * time.Second
 
 // Pipe copies a→b and b→a; when one side ends its direction is half-closed
 // on the other side, and both are closed once both directions are done.
-// A copy error ends the whole connection: a closed or failed stream cannot
-// consume the other direction, which may otherwise wait on an idle upstream.
-// Cancelling ctx closes both directions and waits for the copies to exit.
+// A copy error or an unavailable/failed half-close ends the whole connection:
+// a closed or failed stream cannot consume the other direction, which may
+// otherwise wait on an idle upstream. A normal one-way EOF starts a bounded
+// half-close idle timer that closes both connections only after no data moves
+// in either direction for the full timeout. Cancelling ctx closes both
+// directions and waits for the copies to exit.
 func Pipe(ctx context.Context, a, b net.Conn) {
+	idleTimeout := pipeHalfCloseTimeout
 	cancelled := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		a.Close()
@@ -787,23 +804,78 @@ func Pipe(ctx context.Context, a, b net.Conn) {
 			<-cancelled
 		}
 	}()
+	closeBoth := func() {
+		a.Close()
+		b.Close()
+	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	var (
+		stateMu  sync.Mutex
+		finished int
+		timer    *time.Timer
+	)
+	var checkIdle func()
+	checkIdle = func() {
+		stateMu.Lock()
+		if finished >= 2 {
+			stateMu.Unlock()
+			return
+		}
+		elapsed := time.Since(time.Unix(0, lastActivity.Load()))
+		if elapsed < idleTimeout {
+			remaining := idleTimeout - elapsed
+			if timer != nil {
+				timer.Reset(remaining)
+			}
+			stateMu.Unlock()
+			return
+		}
+		stateMu.Unlock()
+		closeBoth()
+	}
+	armHalfClose := func() {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		if finished >= 2 || timer != nil {
+			return
+		}
+		lastActivity.Store(time.Now().UnixNano())
+		timer = time.AfterFunc(idleTimeout, checkIdle)
+	}
+	finish := func() {
+		stateMu.Lock()
+		finished++
+		if finished >= 2 && timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		stateMu.Unlock()
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	half := func(dst, src net.Conn) {
 		defer wg.Done()
 		bp := pipeBufPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(writerOnly{dst}, readerOnly{src}, *bp)
+		_, err := io.CopyBuffer(writerOnly{Writer: dst, activity: &lastActivity}, readerOnly{Reader: src, activity: &lastActivity}, *bp)
 		pipeBufPool.Put(bp)
 		if err != nil {
-			a.Close()
-			b.Close()
+			finish()
+			closeBoth()
 			return
 		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		} else {
-			dst.Close()
+			if err := cw.CloseWrite(); err != nil {
+				finish()
+				closeBoth()
+				return
+			}
+			armHalfClose()
+			finish()
+			return
 		}
+		finish()
+		closeBoth()
 	}
 	go half(a, b)
 	go half(b, a)

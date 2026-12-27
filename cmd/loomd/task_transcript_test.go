@@ -1,15 +1,86 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"loom/internal/agent/providers"
 )
+
+func TestTaskReadFollowDrainsFinalGeneration(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	inboxEnvironment(t)
+	meta := providers.TaskMeta{ID: "follow", ProtocolVersion: 1, Engine: "codex", Status: providers.TaskRunning, PID: os.Getpid(), Created: time.Now()}
+	writeTeamTask(t, meta)
+	path, err := providers.TaskFile(meta.ID, "events.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("ready\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A retry can finish between two polls. Its first record alone fills
+	// the read budget, and the last record has no terminating newline.
+	events := `{"type":"thread.started","thread_id":"new","padding":"` + strings.Repeat("x", 1<<20) + "\"}\n" + `{"type":"turn.completed"}`
+	if err := os.WriteFile(path+".next", []byte(events), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := sharedLoomd(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	cmd := exec.CommandContext(ctx, bin, "task", "read", meta.ID, "-f")
+	defer cancel()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if t.Failed() {
+			cancel()
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	}()
+	reader := bufio.NewReader(stdout)
+	if line, err := reader.ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("initial read: %q %v", line, err)
+	}
+	// Publish the new log and its generation under the runner's lock.
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(path), "lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".next", path); err != nil {
+		t.Fatal(err)
+	}
+	meta.Status, meta.Attempts = providers.TaskDone, 1
+	writeTeamTask(t, meta)
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(reader)
+	if err != nil || !strings.HasPrefix(string(out), "\n[retry generation 1]\n▶ 会话 new\n■ 本轮结束\n") || strings.Count(string(out), "■ 本轮结束") != 1 {
+		t.Fatalf("follow lost final generation: %q %v", out, err)
+	}
+}
 
 func TestTaskReadLargeClaudeRecord(t *testing.T) {
 	if isolate(t) {

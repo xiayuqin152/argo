@@ -205,12 +205,18 @@ func TestSendTaskHomeDiagnostic(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		recorded     string
+		same         bool
 		code, reason string
 		summary      string
 	}{
 		{name: "changed", recorded: "directory", code: "native_home_changed", reason: "native_home changed", summary: "当前有效 home 与任务记录不同"},
 		{name: "missing", recorded: "missing", code: "native_home_unavailable", reason: "native_home unavailable", summary: "任务记录的会话目录不可用"},
 		{name: "not a directory", recorded: "file", code: "native_home_unavailable", reason: "recorded path is not a directory", summary: "任务记录的会话目录不可用"},
+		{name: "same path disappeared", recorded: "missing", same: true, code: "native_home_unavailable", reason: "native_home unavailable", summary: "任务记录的会话目录不可用"},
+		{name: "same path is a file", recorded: "file", same: true, code: "native_home_unavailable", reason: "recorded path is not a directory", summary: "任务记录的会话目录不可用"},
+		{name: "same broken link", recorded: "link", same: true, code: "native_home_unavailable", reason: "native_home unavailable", summary: "任务记录的会话目录不可用"},
+		{name: "link loop", recorded: "loop", same: true, code: "native_home_unavailable", reason: "native_home unavailable", summary: "任务记录的会话目录不可用"},
+		{name: "parent became file", recorded: "parent", same: true, code: "native_home_unavailable", reason: "native_home unavailable", summary: "任务记录的会话目录不可用"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := taskTestEnvironment(t)
@@ -221,12 +227,27 @@ func TestSendTaskHomeDiagnostic(t *testing.T) {
 				if err := os.MkdirAll(recorded, 0o700); err != nil {
 					t.Fatal(err)
 				}
-			case "file":
+			case "file", "parent":
 				if err := os.WriteFile(recorded, []byte("not a home"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				if tc.recorded == "parent" {
+					recorded = filepath.Join(recorded, "nested")
+				}
+			case "link", "loop":
+				target := filepath.Join(dir, "gone")
+				if tc.recorded == "loop" {
+					target = recorded
+				}
+				if err := os.Symlink(target, recorded); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := os.MkdirAll(current, 0o700); err != nil {
+			currentSource := "native-default"
+			if tc.same {
+				current, currentSource = recorded, "environment.CODEX_HOME"
+				t.Setenv("CODEX_HOME", recorded)
+			} else if err := os.MkdirAll(current, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			taskTestScript(t, filepath.Join(dir, "codex-cpa"), "exit 9")
@@ -250,7 +271,7 @@ func TestSendTaskHomeDiagnostic(t *testing.T) {
 			if body.Code != tc.code || !strings.Contains(body.Error, tc.summary) {
 				t.Fatalf("structured error = %+v, want code %q and summary %q", body, tc.code, tc.summary)
 			}
-			for _, want := range []string{tc.reason, recorded, current, "environment.CODEX_HOME", "native-default"} {
+			for _, want := range []string{tc.reason, recorded, current, "environment.CODEX_HOME", currentSource} {
 				if !strings.Contains(body.Detail, want) {
 					t.Errorf("detail %q does not contain %q", body.Detail, want)
 				}
@@ -263,5 +284,60 @@ func TestSendTaskHomeDiagnostic(t *testing.T) {
 				t.Fatalf("refusal created a task: %+v, %v", tasks, listErr)
 			}
 		})
+	}
+}
+
+// The kernel walks through the link before processing "..". Cleaning first
+// selects a different, also valid, account in the parent of the link.
+func TestTaskHomeThroughParentOfLink(t *testing.T) {
+	dir := t.TempDir()
+	real, link := filepath.Join(dir, "real"), filepath.Join(dir, "alias")
+	home := filepath.Join(real, ".codex")
+	for _, d := range []string{home, filepath.Join(real, "child"), filepath.Join(dir, ".codex")} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(real, "child"), link); err != nil {
+		t.Fatal(err)
+	}
+	p := model.Profile{Command: "wrapper", Engine: "codex"}
+	raw := link + "/../.codex"
+	m := model.Manifest{Profile: model.Profile{Engine: "codex", Command: "codex"}, NativeHome: raw}
+	env := AgentHomeEnvironment([]string{"CODEX_HOME=" + filepath.Join(dir, ".codex")}, m)
+	if current, _ := EffectiveHome(m.Profile, env); current != home {
+		t.Errorf("agent used %q instead of the recorded %q", current, home)
+	}
+	for _, current := range []string{home, filepath.Join(dir, ".codex")} {
+		want := current == home
+		if got := continuationIdentity(TaskMeta{NativeHome: raw}, TaskMeta{NativeHome: current}); got != want {
+			t.Errorf("continuation home %s matched %s: %v", raw, current, got)
+		}
+		if got := mayShareHome(raw, current); got != want {
+			t.Errorf("task occupancy for %s matched %s: %v", raw, current, got)
+		}
+		if got := CheckNativeHome(raw, p, []string{"CODEX_HOME=" + current}) == nil; got != want {
+			t.Errorf("native resume for %s matched %s: %v", raw, current, got)
+		}
+	}
+	for _, env := range [][]string{
+		{"CODEX_HOME=" + link + "/../.codex"},
+		{"CODEX_HOME=", "HOME=" + link + "/.."},
+	} {
+		got, _, err := taskLaunchHome(p, true, home, "native-default", env)
+		if err != nil || got != home {
+			t.Errorf("resolved %q to %q, want %q: %v", env, got, home, err)
+		}
+	}
+	// A missing component cannot be traversed on a resume, even if a
+	// lexical clean would map the path back to the recorded directory.
+	broken := []string{"CODEX_HOME=" + real + "/gone/../.codex"}
+	if _, _, err := taskLaunchHome(p, true, home, "native-default", broken); err == nil {
+		t.Error("accepted a path through a missing directory")
+	}
+	// A fresh declaration can initialise a new leaf in the real parent.
+	p.NativeHome = link + "/../fresh"
+	if got, _, err := taskHome(p); err != nil || got != filepath.Join(real, "fresh") {
+		t.Errorf("wrong target for a fresh home: %q, %v", got, err)
 	}
 }

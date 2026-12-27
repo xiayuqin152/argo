@@ -32,9 +32,7 @@ type planStep struct {
 
 // claudePlan is the plan state of one Claude transcript.
 type claudePlan struct {
-	steps   []planStep
-	creates map[string]object // TaskCreate calls waiting for the id in their result
-	updates map[string]object // TaskUpdate calls waiting for their result
+	steps []planStep
 }
 
 func claudePlanStatus(s string) (string, bool) {
@@ -62,8 +60,8 @@ func claudePlanOwner(agent *model.Agent, o object) bool {
 }
 
 // call records a plan tool call of the record at at.
-func (p *claudePlan) call(agent *model.Agent, name, callID string, in object, at time.Time) {
-	switch name {
+func (p *claudePlan) call(agent *model.Agent, call *claudeInvocation, in object, at time.Time) {
+	switch call.tool.Name {
 	case "TodoWrite":
 		todos, ok := in["todos"].([]any)
 		if !ok {
@@ -80,39 +78,22 @@ func (p *claudePlan) call(agent *model.Agent, name, callID string, in object, at
 		}
 		p.steps = steps
 		p.publish(agent, at)
-	case "TaskCreate":
-		if p.creates == nil {
-			p.creates = map[string]object{}
-		}
-		p.creates[callID] = in
-	case "TaskUpdate":
-		if p.updates == nil {
-			p.updates = map[string]object{}
-		}
-		p.updates[callID] = in
+	case "TaskCreate", "TaskUpdate":
+		call.task = in
 	}
 }
 
-// result applies the plan tool call callID once its result is in.
-func (p *claudePlan) result(agent *model.Agent, callID string, failed bool, result object, at time.Time) {
-	success, _ := result["success"].(bool)
-	p.resultFields(agent, callID, failed, str(nested(result, "task", "id")), success, at)
-}
-
-func (p *claudePlan) resultFields(agent *model.Agent, callID string, failed bool, taskID string, success bool, at time.Time) {
-	if in, ok := p.creates[callID]; ok {
-		delete(p.creates, callID)
-		if taskID != "" && !failed {
+// result applies the input of this specific successful invocation.
+func (p *claudePlan) result(agent *model.Agent, call *claudeInvocation, result object, at time.Time) {
+	in := call.task
+	if call.tool.Name == "TaskCreate" {
+		if taskID := str(nested(result, "task", "id")); taskID != "" {
 			p.steps = append(p.steps, planStep{id: taskID, PlanItem: model.PlanItem{Text: str(in["subject"]), Status: model.PlanPending}})
 			p.publish(agent, at)
 		}
-	}
-	in, ok := p.updates[callID]
-	if !ok {
 		return
 	}
-	delete(p.updates, callID)
-	if failed || !success {
+	if call.tool.Name != "TaskUpdate" || result["success"] != true {
 		return
 	}
 	id := str(in["taskId"])

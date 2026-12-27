@@ -96,6 +96,7 @@ type loginPath struct {
 	own       string // PATH before any merge, after hostenv.EnsureToolPath
 	every     time.Duration
 	cachePath string
+	ready     chan struct{} // nil when the disk cache seeded PATH synchronously
 
 	mu          sync.Mutex
 	cur         string
@@ -130,6 +131,9 @@ func startLoginPathEvery(snap *loginenv.Snapshot, every time.Duration) *loginPat
 			l.applyPath(cached.Path)
 		}
 	}
+	if l.cachedPath == "" {
+		l.ready = make(chan struct{})
+	}
 	// A capture someone else needed anyway (an Agent launch through
 	// s.LoginEnv, a stale fetch.ShellEnv) updates the process PATH too, so
 	// the watcher never starts a shell just to keep PATH fresh.
@@ -147,7 +151,11 @@ func startLoginPathEvery(snap *loginenv.Snapshot, every time.Duration) *loginPat
 // default) and caches a failure, so the watcher itself never holds up the
 // daemon.
 func (l *loginPath) watch() {
-	timer := time.NewTimer(0)
+	l.check()
+	if l.ready != nil {
+		close(l.ready) // keep the original PATH on capture failure
+	}
+	timer := time.NewTimer(l.every)
 	defer timer.Stop()
 	for {
 		select {

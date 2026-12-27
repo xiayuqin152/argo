@@ -5,7 +5,6 @@
 import { h, bus, basename, dirname, isMac } from './util.js';
 import { app } from './state.js';
 import { contextMenu, toast, confirmDialog, toastError } from './ui.js';
-import { hasCap, CAP } from './caps.js';
 import { inNativeShell, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import { fileURL } from './images-model.js';
 import { openLocalPath } from './file-links.js';
@@ -73,21 +72,22 @@ const extras = (file) => pathMenuExtras.map((fn) => fn(file)).filter(Boolean);
 
 // route is pathRoute's answer for the link: preview | code | dir.
 export function openPathMenu(file, ev, route, focusTerminal) {
+  leavePath(true);
   const rel = relativePath(file.path, roots());
   // FT131-02: a terminal or an Agent in the directory (a file: a terminal in
   // its directory). A path is a link only once loomd stat'ed it, which it
   // does only inside the workspace, so the directory always has a context.
   const dir = route === 'dir' ? file.path : dirname(file.path);
-  const here = (label, icon, agent) => ({ label, icon, title: dir, onClick: () => bus.emit('open-here', { dir, agent }) });
+  const here = (label, icon, agent) => ({ label, icon, title: dir, onClick: () => bus.emit('open-here', { hostID: file.hostID || activeHostID(), ws: file.ws || app.wsId, ctx: file.ctx || null, dir, agent }) });
   // The Mac apps this Mac has (VS Code/Cursor/Zed/Finder/custom), with a
   // remote host reached through the user's own ssh config alias.
   const external = openInAppItems({ hostID: file.hostID || activeHostID(), paths: [file.path], isDir: route === 'dir', line: file.line });
   const items = [
     { header: tilde(where(file)), title: where(file) },
-    { label: route === 'dir' ? '浏览文件夹' : '在 Argo 标签页打开', icon: route === 'dir' ? 'folder' : 'file', onClick: () => openLocalPath(file) },
+    { label: route === 'dir' ? '浏览文件夹' : '打开文件', icon: route === 'dir' ? 'folder' : 'file',
+      key: `${isMac ? '⌘' : 'Ctrl'}+点击`, onClick: () => openLocalPath(file) },
+    route !== 'dir' ? { label: '打开并保留', onClick: () => openLocalPath(file, { pin: true }) } : null,
     route !== 'dir' ? { label: '在文件树中定位', icon: 'files', onClick: () => bus.emit('files-reveal', file) } : null,
-    route === 'preview' ? { label: '预览', icon: 'eye', key: `${isMac ? '⌘' : 'Ctrl'}+点击`, onClick: () => openLocalPath(file) } : null,
-    hasCap(CAP.editor) ? { label: '在 VS Code 中打开', icon: 'code', key: route === 'preview' ? undefined : `${isMac ? '⌘' : 'Ctrl'}+点击`, onClick: () => bus.emit('open-path', file) } : null,
     route === 'dir'
       ? { label: inNativeShell() ? '打包下载到 Mac' : '打包下载', icon: 'file', title: '打成 zip 下载；指向目录外的软链接不打包', onClick: () => downloadDir(file) }
       : { label: inNativeShell() ? '下载到 Mac' : '下载', icon: 'file', title: inNativeShell() ? '存进 Mac 的「下载」并在 Finder 里选中' : '用浏览器下载这个文件', onClick: () => downloadFile(file) },
@@ -111,27 +111,62 @@ export function openPathMenu(file, ev, route, focusTerminal) {
 
 // ---------- code peek (FT31-02) ----------
 
-let timer = 0, hideTimer = 0, peek = null, seq = 0;
+let timer = 0, hideTimer = 0, peek = null, seq = 0, peekBound = false;
+
+function onPeekPointerDown(e) {
+  if (!peek || peek.contains?.(e?.target)) return;
+  leavePath(true);
+}
+function onPeekKeyDown(e) {
+  if (!peek || e?.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+  if (peek.contains?.(typeof document !== 'undefined' ? document.activeElement : null)) {
+    e.preventDefault?.();
+    e.stopPropagation?.();
+  }
+  leavePath(true);
+}
+function bindPeekDismiss() {
+  if (peekBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  peekBound = true;
+  document.addEventListener('pointerdown', onPeekPointerDown, true);
+  document.addEventListener('keydown', onPeekKeyDown, true);
+}
+function unbindPeekDismiss() {
+  if (!peekBound) return;
+  peekBound = false;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener?.('pointerdown', onPeekPointerDown, true);
+    document.removeEventListener?.('keydown', onPeekKeyDown, true);
+  }
+}
 
 export function hoverPath(ev, file, route) {
   leavePath(true);
   if (!file.line || route === 'dir' || !route) return;
   const x = ev.clientX, y = ev.clientY, mine = ++seq;
-  timer = setTimeout(() => showPeek(file, x, y, mine), PEEK_DELAY);
+  const startHost = typeof activeHostID === 'function' ? activeHostID() : '';
+  const startWs = app?.wsId;
+  timer = setTimeout(() => showPeek(file, x, y, mine, startHost, startWs), PEEK_DELAY);
 }
 
 // leavePath hides the peek; the pointer may still move into it.
 export function leavePath(now = false) {
-  clearTimeout(timer);
-  clearTimeout(hideTimer);
+  if (typeof clearTimeout === 'function') {
+    clearTimeout(timer);
+    clearTimeout(hideTimer);
+  }
+  timer = 0;
+  hideTimer = 0;
   seq++;
-  if (!peek) return;
-  if (now) { peek.remove(); peek = null; return; }
+  if (!peek) { unbindPeekDismiss(); return; }
+  if (now) { peek.remove(); peek = null; unbindPeekDismiss(); return; }
   const el = peek;
-  hideTimer = setTimeout(() => { if (peek === el && !el.matches(':hover')) { el.remove(); peek = null; } }, 250);
+  hideTimer = setTimeout(() => {
+    if (peek === el && !el.matches(':hover')) { el.remove(); peek = null; unbindPeekDismiss(); }
+  }, 250);
 }
 
-async function showPeek(file, x, y, mine) {
+async function showPeek(file, x, y, mine, startHost, startWs) {
   let body;
   try {
     const r = await readRange(file, PEEK_BYTES);
@@ -146,6 +181,7 @@ async function showPeek(file, x, y, mine) {
     body = h('div.peek-note', errorView(e));
   }
   if (mine !== seq) return; // the pointer left while the file was read
+  if ((typeof activeHostID === 'function' && activeHostID() !== startHost) || app?.wsId !== startWs) return;
   const acts = [{ label: '打开', onClick: () => openLocalPath(file) }, ...extras(file)];
   peek = h('div.code-peek', { 'data-native-overlay': true, role: 'group', 'aria-label': '代码速览', style: { left: Math.max(4, Math.min(x, innerWidth - 560)) + 'px', top: Math.max(4, Math.min(y + 16, innerHeight - 260)) + 'px' } },
     h('div.peek-head', h('span.peek-path', { title: where(file) }, basename(file.path) + ':' + file.line),
@@ -153,8 +189,12 @@ async function showPeek(file, x, y, mine) {
     body);
   peek.addEventListener('mouseleave', () => leavePath());
   document.body.append(peek);
+  bindPeekDismiss();
 }
 
-bus.on('workspace', () => leavePath(true));
+for (const ev of ['workspace', 'host', 'hosts-removed', 'context', 'terminal-focus', 'settings-visibility', 'overview-visibility', 'floating-terminal', 'pane-zoom', 'overlay-open']) {
+  bus.on(ev, () => leavePath(true));
+}
+bus.on('overlay', (on) => { if (on) leavePath(true); });
 window.addEventListener('blur', () => leavePath(true));
 document.addEventListener('scroll', () => leavePath(true), true);

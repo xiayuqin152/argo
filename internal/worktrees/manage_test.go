@@ -739,11 +739,88 @@ func TestListOrphanUnbornHeadsAndRepoBase(t *testing.T) {
 		t.Fatalf("orphan committed worktree: want unmerged, ahead>0, LastCommit set, got %+v", eOrphan)
 	}
 	eUnborn := entryOf(t, res, unborn)
-	if eUnborn.Merged || !eUnborn.LastCommit.IsZero() {
-		t.Fatalf("unborn worktree: want unmerged and zero LastCommit, got %+v", eUnborn)
+	if eUnborn.Head != "" || eUnborn.Merged || !eUnborn.LastCommit.IsZero() {
+		t.Fatalf("unborn worktree: want empty Head, unmerged, and zero LastCommit, got %+v", eUnborn)
 	}
 	// batchCommitTimes with empty/zero/missing inputs returns empty non-nil map or handles cleanly.
 	if m := batchCommitTimes(context.Background(), f.repo, []string{"", "0000000000000000000000000000000000000000"}); m == nil || len(m) != 0 {
 		t.Fatalf("batchCommitTimes(zero/empty) = %v, want empty non-nil map", m)
+	}
+}
+
+func TestUnbornWorktreePrecheckListPrunableAndPrune(t *testing.T) {
+	f := newFixture(t)
+	unborn := filepath.Join(f.wts, "unborn-wt")
+	git(t, f.repo, "worktree", "add", "-q", "--detach", unborn)
+	git(t, unborn, "checkout", "-q", "--orphan", "orphan-unborn")
+
+	svc := f.service()
+	ctx := context.Background()
+
+	// While on disk, Precheck treats the unborn worktree as having no HEAD and
+	// does not invoke git merge-tree or git diff on an all-zero OID.
+	pre, err := svc.Precheck(ctx, f.project.ID, "")
+	if err != nil {
+		t.Fatalf("Precheck failed: %v", err)
+	}
+	var unbornCheck *MergeCheck
+	for i := range pre.Merges {
+		if paths.Canonical(pre.Merges[i].Path) == paths.Canonical(unborn) {
+			unbornCheck = &pre.Merges[i]
+			break
+		}
+	}
+	if unbornCheck == nil {
+		t.Fatalf("Precheck missing unborn worktree %s: %+v", unborn, pre.Merges)
+	}
+	if unbornCheck.Head != "" || unbornCheck.Error != "工作树没有 HEAD" || unbornCheck.Clean {
+		t.Fatalf("unborn Precheck MergeCheck = %+v, want Head=\"\" Error=%q Clean=false", *unbornCheck, "工作树没有 HEAD")
+	}
+	for _, w := range pre.Warnings {
+		if strings.Contains(w, unborn) || strings.Contains(w, "git diff") {
+			t.Fatalf("unexpected Precheck warning for unborn worktree: %v", pre.Warnings)
+		}
+	}
+
+	// Remove the unborn worktree directory so Git marks its registration prunable.
+	if err := os.RemoveAll(unborn); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := svc.List(ctx, f.project.ID)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	eList := entryOf(t, listed, unborn)
+	if !eList.Prunable || !eList.Missing || eList.Head != "" || eList.Unreferenced {
+		t.Fatalf("List unborn prunable entry = %+v, want Prunable=true Missing=true Head=\"\" Unreferenced=false", eList)
+	}
+
+	prunable, err := svc.ListPrunable(ctx, f.project.ID)
+	if err != nil {
+		t.Fatalf("ListPrunable failed: %v", err)
+	}
+	if len(prunable) != 1 || paths.Canonical(prunable[0].Path) != paths.Canonical(unborn) {
+		t.Fatalf("ListPrunable = %+v, want only %s", prunable, unborn)
+	}
+	if !prunable[0].Prunable || !prunable[0].Missing || prunable[0].Head != "" || prunable[0].Unreferenced {
+		t.Fatalf("ListPrunable unborn entry = %+v, want Prunable=true Missing=true Head=\"\" Unreferenced=false", prunable[0])
+	}
+
+	// Prune must remove the stale unborn worktree registration without Rescue.
+	pruned, err := svc.Prune(ctx, PruneRequest{Project: f.project.ID, Paths: []string{unborn}})
+	if err != nil {
+		t.Fatalf("Prune failed: %v", err)
+	}
+	if len(pruned.Failed) != 0 || pruned.RemovedCount != 1 || len(pruned.Rescued) != 0 {
+		t.Fatalf("Prune result = %+v, want RemovedCount=1 Failed=0 Rescued=0", pruned)
+	}
+
+	afterPrunable, err := svc.ListPrunable(ctx, f.project.ID)
+	if err != nil {
+		t.Fatalf("ListPrunable after Prune failed: %v", err)
+	}
+	if len(afterPrunable) != 0 {
+		t.Fatalf("ListPrunable after Prune = %+v, want empty", afterPrunable)
 	}
 }

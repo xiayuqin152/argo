@@ -4,46 +4,44 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
-
-	"loom/internal/vscode"
 )
 
 func TestHealthDependencyStatusChangesWithoutRestart(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	t.Setenv("XDG_DATA_HOME", filepath.Join(e.home, "data"))
+	e := newHandlerEnv(t, New)
+	t.Setenv("PATH", e.home)
+	e.s.RG = FindRG
+	if runtime.GOOS != "linux" {
+		e.s.StartDependencies()
+		if w := e.do(http.MethodPost, "/api/dependencies/rg/retry", nil, bearer); w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unmanaged rg retry: %d %s", w.Code, w.Body)
+		}
+	}
 	var h struct {
 		RG            bool                              `json:"rg"`
-		VSCode        bool                              `json:"vscode"`
 		Installations map[string]DependencyInstallation `json:"installations"`
 		Capabilities  []string                          `json:"capabilities"`
 	}
 	e.api(http.MethodGet, "/api/health", nil, &h)
-	if h.RG || h.VSCode || slices.Contains(h.Capabilities, "gateway.install") {
+	if h.RG || slices.Contains(h.Capabilities, "gateway.install") {
 		t.Fatalf("before install: %+v", h)
 	}
-	if h.Installations["vscode"].State != "idle" {
-		t.Fatalf("missing editor must report installation state: %+v", h)
+	if _, ok := h.Installations["vscode"]; ok {
+		t.Fatal("health still reports a vscode installation")
 	}
-	l, err := vscode.DefaultLayout()
-	if err != nil {
+	if rg := h.Installations["rg"]; rg.State != "idle" || rg.Managed != (runtime.GOOS == "linux") {
+		t.Fatalf("unexpected installations: %+v", h.Installations)
+	}
+	if err := os.WriteFile(filepath.Join(e.home, "rg"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{l.Binary(), filepath.Join(l.Install, "node"), filepath.Join(l.Install, "out", "server-main.js")} {
-		if err := os.MkdirAll(filepath.Dir(f), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(f, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	e.s.RG = func() string { return "/fake/rg" }
 	e.api(http.MethodGet, "/api/health", nil, &h)
-	if !h.RG || !h.VSCode {
+	if !h.RG || h.Installations["rg"].State != "ready" {
 		t.Fatalf("after install: %+v", h)
 	}
 }

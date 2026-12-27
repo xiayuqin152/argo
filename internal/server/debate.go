@@ -392,6 +392,14 @@ func (h *debateHub) finish(d debate.Debate, reason, detail string, now time.Time
 			dropErr = h.dropQueued(side.Run, d.Marker(o.Seq))
 		}
 	}
+	if reason != debate.StopConclusion && reason != debate.StopQuiet && d.Author.Run != "" {
+		for i := len(d.Outs) - 1; i >= 0; i-- {
+			if o := d.Outs[i]; o.Kind == debate.OutClosing && o.Sent {
+				dropErr = errors.Join(dropErr, h.dropQueued(d.Author.Run, d.Marker(o.Seq)))
+				break
+			}
+		}
+	}
 	_, err := h.store.Update(d.ID, func(x *debate.Debate) error {
 		if x.Status == debate.StatusStopped {
 			return nil

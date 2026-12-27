@@ -67,6 +67,27 @@ test('latest disconnected resize wins; hidden replay waits for reveal without cl
   assert.equal(h.wire.filter(x => x.kind === 'resize').slice(1).every(x => x.cols === 140 && x.rows === 50), true);
 });
 
+for (const duringFit of [false, true]) {
+  test(`a visible split that shrinks past its last row accepts broadcast input ${duringFit ? 'during' : 'after'} a fit`, async t => {
+    const h = harness(), p = h.pane(); t.after(() => h.close()); h.ready(p);
+    p.host.offsetHeight = 10;
+    p.applyMeasuredGrid();
+    // The tab still includes this pane, but the split is now header-only.
+    if (!duringFit) {
+      p.host.offsetHeight = 0;
+      h.parse();
+    }
+    const input = p.sendNow(bytes('two lines\r\n'));
+    p.host.offsetHeight = 0;
+    h.parse(); await tick();
+    assert.deepEqual(h.inputs().map(x => [x.text, x.grid]), [['two lines\r\n', [80, 24]]]);
+    assert.equal(await input, true);
+    measure(h, p, 60, 15);
+    assert.equal(await p.sendNow(bytes('K')), true);
+    assert.deepEqual(h.inputs().map(x => x.grid), [[80, 24], [60, 15]]);
+  });
+}
+
 test('old parser ready, socket resize and close cannot release the next generation or another host', async t => {
   const h = harness(), a = h.pane('same', 'host-A'), b = h.pane('same', 'host-B'); t.after(() => h.close());
   const old = h.ready(a); h.ready(b);

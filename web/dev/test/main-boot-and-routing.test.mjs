@@ -1,14 +1,13 @@
 // Focused regression tests for cross-1 (provisional warm-boot snapshot
-// reconciliation & editor defaults), cross-6 (multi-host routing isolation in
-// indexPoller, WsPrefetch, and launches.js), and WTC-02 (edge-triggered
-// code-visibility).
+// reconciliation), cross-6 (multi-host routing isolation in
+// indexPoller, WsPrefetch, and launches.js).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { contextExists, contextOf, editorOpensByDefault, editorDefaultRoot, editorRoots, editorUsesAllRoots } from '../../js/contexts.js';
+import { contextExists, contextOf } from '../../js/contexts.js';
 import { WsPrefetch, visibleTerminals } from '../../js/wsprefetch-model.js';
 import { createVisiblePoller } from '../../js/polling.js';
 import { HostScopedMap } from '../../js/host-client.js';
@@ -17,7 +16,6 @@ import { logLines, launchPhase, waitStart, clockText, planLaunches } from '../..
 const jsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../js');
 const mainSource = fs.readFileSync(path.join(jsDir, 'main.js'), 'utf8');
 const termSource = fs.readFileSync(path.join(jsDir, 'terminals.js'), 'utf8');
-const stateSource = fs.readFileSync(path.join(jsDir, 'state.js'), 'utf8');
 const launchesSource = fs.readFileSync(path.join(jsDir, 'launches.js'), 'utf8');
 
 function slice(src, start, end) {
@@ -27,9 +25,8 @@ function slice(src, start, end) {
   return src.slice(a, b);
 }
 
-test('cross-1: provisional reconcile({ prune: false }) preserves newly added task splits until live workspaces arrive and editor defaults wait for root.git', () => {
+test('cross-1: provisional reconcile({ prune: false }) preserves newly added task splits until live workspaces arrive', () => {
   const reconcileSrc = slice(termSource, 'function reconcile(list) {', '// Replace the placeholder leaf');
-  const ensureEditorSrc = slice(stateSource, 'export function ensureEditorTabs(', 'export const layoutBlockStatus').replace(/^export /, '');
 
   // Stale bootSnap workspace misses task:feat-new AND omits root.git.
   const staleWs = { id: 'w1', path: '/repo', roots: [{ path: '/repo', name: 'repo', repo: 'repo', kind: 'repo' }], tasks: [] };
@@ -46,8 +43,6 @@ test('cross-1: provisional reconcile({ prune: false }) preserves newly added tas
     hostId: 'self', wsId: 'w1', ws: staleWs,
     ui: {
       ctx: 'root:/repo',
-      codeHidden: false,
-      editorTabs: null,
       contexts: {
         'root:/repo': { tabs: [{ id: 'tab-main', tree: { k: 'terminal', id: 't-main' }, focus: 'terminal:t-main' }], active: 'tab-main' },
         'task:feat-new': { tabs: [{ id: 'tab-split', tree: structuredClone(savedSplit), focus: 'terminal:t-new-1' }], active: 'tab-split' },
@@ -69,10 +64,8 @@ test('cross-1: provisional reconcile({ prune: false }) preserves newly added tas
     replaceLeaf: (t) => t,
     pruneMissingBroadcasts() {},
     bus: { emit(ev) { if (ev === 'terminal-layout-prune') prunes++; } },
-    editorOpensByDefault, editorDefaultRoot, editorRoots, editorUsesAllRoots,
-    newEditorTabID: () => 'ed-1',
   });
-  const { reconcile, ensureEditorTabs } = vm.runInNewContext(`${reconcileSrc}\n${ensureEditorSrc}\n({ reconcile, ensureEditorTabs })`, ctx);
+  const reconcile = vm.runInNewContext(`${reconcileSrc}\nreconcile`, ctx);
 
   // 1. Live /api/terminals resolves BEFORE /api/workspaces while workspace metadata is still stale.
   const liveTerms = [
@@ -86,15 +79,11 @@ test('cross-1: provisional reconcile({ prune: false }) preserves newly added tas
   assert.deepEqual(app.ui.contexts['task:feat-new'].tabs[0].tree, savedSplit, 'saved split in new task survives');
   assert.equal(app.ui.contexts['root:/repo'].tabs.length, 1, 'new-task terminals must not leak into fallback root context');
 
-  // 2. Authoritative live /api/workspaces lands -> authoritative reconcile + ensureEditorTabs.
+  // 2. Authoritative live /api/workspaces lands -> authoritative reconcile.
   app.ws = liveWs;
   reconcile(liveTerms, { prune: true });
   assert.deepEqual(app.ui.contexts['task:feat-new'].tabs[0].tree, savedSplit, 'authoritative reconcile keeps task:feat-new split intact');
 
-  // Editor defaults evaluated on liveWs (with root.git) keep codeHidden: false and create default editor tab.
-  ensureEditorTabs(liveWs, 'root:/repo');
-  assert.equal(app.ui.codeHidden, false, 'Git repo keeps editor open by default');
-  assert.equal(app.ui.editorTabs.tabs.length, 1);
 });
 
 test('cross-6: indexPoller and WsPrefetch isolate host routing and cancel synchronously on host switch', async () => {
@@ -220,23 +209,4 @@ test('cross-6: launches.js scopes records per host, binds apiFor(hostID), and ig
   resolveA([{ id: 'l-a1', ws: 'w1', state: 'waiting', profile: 'Claude', cwd: '/r' }]);
   await pending;
   assert.equal(addedPanes.length, 0, 'Host A launch reply arriving after switch to Host B must not place a pane on Host B');
-});
-
-test('WTC-02: emitCodeVisibility in main.js fires code-visibility only on boolean transitions', () => {
-  const src = slice(mainSource, 'let lastCodeVisible = null;', 'function applyLayout() {');
-  const emitted = [];
-  const emitCodeVisibility = vm.runInNewContext(`${src}\nemitCodeVisibility`, {
-    bus: { emit: (ev, val) => emitted.push([ev, val]) },
-  });
-  emitCodeVisibility(true);
-  emitCodeVisibility(true);
-  emitCodeVisibility(true);
-  emitCodeVisibility(false);
-  emitCodeVisibility(false);
-  emitCodeVisibility(true);
-  assert.deepEqual(emitted, [
-    ['code-visibility', true],
-    ['code-visibility', false],
-    ['code-visibility', true],
-  ]);
 });

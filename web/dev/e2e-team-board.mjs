@@ -200,6 +200,7 @@ try {
       try { last = await ev(js); if (last) return last; } catch (e) { last = e.message; }
       await sleep(100);
     }
+    await shot(page, "timeout");
     throw new Error(`等待超时：${msg}（最后结果：${JSON.stringify(last)}）`);
   }
   const setWidth = async (w, h) => {
@@ -215,7 +216,6 @@ try {
     await sleep(80);
   }
   const cards = `document.querySelectorAll('.agent-session-body .agent-list .task-card')`;
-  const paneExpr = `__loom.term.allPanes().find((p) => p.kind === 'agent-session' && p.run === ${JSON.stringify(runID)})`;
   const button = (label) => `[...document.querySelectorAll('.agent-session-body button')].find((b) => b.textContent === ${JSON.stringify(label)})`;
 
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });
@@ -224,8 +224,8 @@ try {
   await sleep(600);
   await ev(`__loom.agents.refreshWs(${JSON.stringify(ws.id)})`);
   await sleep(300);
-  await ev(`window.__opens = []; __loom.bus.on('review-open', (o) => window.__opens.push(o))`);
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(runID)})`);
+  const opened = `performance.getEntriesByType('resource').map(e => new URL(e.name)).filter(url => url.pathname.endsWith('/api/review/files') && url.searchParams.get('mode') === 'direct')`;
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)})`);
   await until(`${cards}.length === 2`, '团队成员：两个任务族各一行');
   await setWidth(1280, 900);
   const list = await ev(`(() => {
@@ -234,12 +234,12 @@ try {
   })()`);
   // The rows' text is printed on failure: this check has failed rarely and
   // never reproduced on a rerun (team_board r15).
-  const familiesOk = list.count === '3' && list.texts[0].includes('第 3 轮') && list.labels[0].includes(a3) && !/第 \d+ 轮/.test(list.texts[1]);
-  ok(familiesOk, '任务族一行显示最新一轮与「第 3 轮」，计数按族（主 Agent + 2）' + (familiesOk ? '' : '：' + JSON.stringify({ list, a3 })));
+  const familiesOk = list.count === '2' && list.texts[0].includes('第 3 轮') && list.labels[0].includes(a3) && !/第 \d+ 轮/.test(list.texts[1]);
+  ok(familiesOk, '任务族一行显示最新一轮与「第 3 轮」，计数为两个任务族' + (familiesOk ? '' : '：' + JSON.stringify({ list, a3 })));
   ok(list.heights.every((x) => x === list.heights[0] && x <= 28) && list.texts.every((t) => t.includes('worker 汇报：已完成这一轮')), '成员默认是固定高度的一行：状态、轮次、汇报（UT-13）');
   await ev(`[...${cards}][1].click()`);
-  await until(`[...document.querySelectorAll('.agent-session-body button')].some((b) => b.textContent.includes('查看改动'))`, '点开一行看到详情：接管工作树的任务有「查看改动」');
-  await ev(`${paneExpr}.back()`);
+  await until(`[...document.querySelectorAll('.agent-session-body button')].some((b) => b.textContent.includes('查看登记工作树改动'))`, '点开一行看到详情：接管工作树的任务有「查看改动」');
+  await ev(`document.querySelector('.session-info [data-key="member-back"]').click()`);
   await until(`${cards}.length === 2`, '返回列表');
   await shot(page, '1280-team-families');
   await ev(`${button('历史 2 轮')}.click()`);
@@ -260,7 +260,7 @@ try {
     const fits = await ev(`(() => { const d = document.querySelector('.board-dialog'); const r = d.getBoundingClientRect(); return r.right <= innerWidth && r.left >= 0; })()`);
     ok(fits, `${width}px 审阅台在窗口内`);
     await shot(page, `${width}-board`);
-    if (width === 1280) await ev('document.querySelector(".dialog header button")?.click()');
+    if (width === 1280) await ev('document.querySelector(".board-dialog .dlg-close").click()');
     await sleep(250);
   }
   const pfb = `[...document.querySelectorAll('.board-dialog button')].find((b) => b.textContent === '合并预检')`;
@@ -270,37 +270,42 @@ try {
   ok(merge.length === 2 && merge.every((t) => t === '与 1 个任务冲突'), '合并列：两行都显示与 1 个任务冲突');
   ok(await ev(`document.querySelector('.board-dialog .board-pairs')?.textContent.includes('r0.txt')`), '冲突对列出 r0.txt');
   await shot(page, '900-board-preflight');
-  await ev('document.querySelector(".dialog header button")?.click()');
+  await ev('document.querySelector(".board-dialog .dlg-close").click()');
   await until(`[...document.querySelectorAll('.agent-session-body .task-card.compact .tc-line')].filter((e) => e.textContent.includes('合并预检：与「')).length === 2`, '成员那一行显示预检结果');
   await ev(`[...document.querySelectorAll('.ledger-pill')].find((b) => b.textContent === '审阅台').click()`);
   await until(`document.querySelectorAll('.board-dialog tr[data-family]').length === 2`, '审阅台重新打开');
-  const reviewCells = () => ev(`[...document.querySelectorAll('.board-dialog tr[data-family]')].map((r) => r.cells[10].textContent)`);
-  ok((await reviewCells()).join() === '—,打回', '审查列：B 显示 task review 记的「打回」');
+  const reviewCells = () => ev(`[...document.querySelectorAll('.board-dialog tr[data-family]')].map((r) => r.querySelector('.board-review .tc-badge').textContent)`);
+  ok((await reviewCells()).join() === '待审（无记录）,打回', '审查列：B 显示 task review 记的「打回」');
   await ev(`document.querySelector('.board-dialog tr[data-family=${JSON.stringify(a1)}] button[aria-label^="合并"]').click()`);
   await until(`document.querySelector('#board-merge-into')`, '合并对话框');
   await ev(`(() => { const i = document.querySelector('#board-merge-into'); i.value = ${JSON.stringify(integ)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await ev(`[...document.querySelectorAll('.race-pick-dialog footer button')].find((b) => b.textContent === '合并').click()`);
   await until(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('已把 feat/a 合并到 next'))`, '合并成功提示');
-  await until(`[...document.querySelectorAll('.board-dialog tr[data-family]')].map((r) => r.cells[10].textContent).join() === '已合入,打回'`, '审查列：A 变成「已合入」');
+  await until(`[...document.querySelectorAll('.board-dialog tr[data-family]')].map((r) => r.querySelector('.board-review .tc-badge').textContent).join() === '已合入,打回'`, '审查列：A 变成「已合入」');
   ok(git(integ, 'log', '-1', '--format=%P').split(' ').length === 2 && fs.existsSync(path.join(integ, 'r2.txt')) && git(repo, 'rev-parse', 'main') === mainBefore, '集成工作树里是 --no-ff 合并提交，主检出没动');
   await shot(page, '900-board-merged');
   const qb = `[...document.querySelectorAll('.board-dialog button')].find((b) => b.textContent.includes('依次打开改动'))`;
   ok(await ev(`${qb}.textContent.includes('（2）') && !${qb}.disabled`), '「依次打开改动（2）」默认选中两个');
-  await ev(`${qb}.click()`);
-  await until(`window.__opens.length === 1 && !document.querySelector('.board-dialog')`, '打开第一个改动并关闭审阅台');
+  await ev(`performance.clearResourceTimings(); ${qb}.click()`);
+  await until(`(!!document.querySelector('.change-dialog .change-code') && !document.querySelector('.board-dialog'))`, '打开第一个改动并关闭审阅台');
+  ok(await ev(`${opened}.length === 1`), '首个分支对比只读取一次');
   await until(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('改动 1/2'))`, '提示 1/2 与下一步');
+  await ev(`document.querySelector('.change-dialog .dlg-close').click(); __loom.agents.closeDrawer()`);
+  await until(`!document.querySelector('.change-dialog, .session-info')`, '返回会话');
   await key('P', { ctrl: true, shift: true });
   await until(`document.querySelector('.palette')`, '命令面板打开');
   await page.send('Input.insertText', { text: '审阅台' });
   await until(`[...document.querySelectorAll('.palette li')].find((e) => e.textContent.includes('审阅台：打开下一个改动'))`, '面板里有「审阅台：打开下一个改动」');
   await key('Enter');
-  await until(`window.__opens.length === 2`, '面板打开第二个改动');
-  const opens = await ev(`window.__opens.map((o) => o.repo)`);
+  await until(`${opened}.length === 2 && document.querySelector('.change-dialog .change-code')`, '面板打开第二个改动');
+  const opens = await ev(`${opened}.map(url => url.searchParams.get('repo'))`);
   ok(opens.length === 2 && opens.every((r) => r === repo), '两次都是这个仓库的分支对比');
   await until(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('改动 2/2'))`, '提示 2/2（最后一个）');
 
+  await ev(`document.querySelector('.change-dialog .dlg-close').click()`);
+
   // UT-11 from the member card.
-  await ev(`${paneExpr}.openMember(${JSON.stringify('task:' + b1)})`);
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)}, { member: ${JSON.stringify('task:' + b1)} })`);
   await until(`[...document.querySelectorAll('.agent-session-body button')].some((b) => b.textContent === '换 CLI 接手')`, '成员详情有「换 CLI 接手」');
   await ev(`[...document.querySelectorAll('.agent-session-body button')].find((b) => b.textContent === '换 CLI 接手').click()`);
   await until(`document.querySelector('#handoff-cli')`, '接手对话框');
@@ -319,7 +324,7 @@ try {
   // The team snapshot picks a new task up on its next load; opening the
   // member before that is a 404 (and a console error), not the card.
   for (let i = 0; i < 100 && !((await api('GET', `/api/agents/${runID}`)).members || []).some((m) => m.id === 'task:' + c1); i++) await sleep(150);
-  await ev(`${paneExpr}.openMember(${JSON.stringify('task:' + c1)})`);
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)}, { member: ${JSON.stringify('task:' + c1)} })`);
   await until(`[...document.querySelectorAll('.agent-session-body .task-card.detail .tc-check-fail pre')].some((p) => p.textContent.endsWith('--- FAIL: TestX\\nFAIL loom/x'))`, '详情卡片直接显示复核失败的最后几行');
   await ev(`[...document.querySelectorAll('.agent-session-body button')].find((b) => b.textContent.endsWith('让它按复核结果接着修')).click()`);
   await until(`document.querySelector('#check-fix-text')?.value.startsWith('Argo 在你的目录里跑了')`, '接着修对话框带着固定正文');
@@ -333,7 +338,7 @@ try {
   must(run('task', 'wait', c2.id, '--timeout', '30'), 'wait C2');
   const fixPrompt = fs.readFileSync(path.join(base, 'state', 'loom', 'tasks', c2.id, 'prompt.md'), 'utf8');
   ok(c2.id !== c1 && c2.prev === c1 && fixPrompt.includes('--- FAIL: TestX') && fixPrompt.includes('先看 TestX。'), '新一轮续同一会话（prev），提示词是改过的正文');
-  await ev(`${paneExpr}.back()`);
+  await ev(`document.querySelector('.session-info [data-key="member-back"]').click()`);
 
   // FT150-02: the Leader's manifest records the lead prompt it started with;
   // after lead.md changes, its team header says the session keeps the old
@@ -351,9 +356,9 @@ try {
 
   // Task limits remain their own clickable status-bar item and team-header item.
   await until(`document.querySelector('#statusbar .sb-cap')?.textContent === 'fakeclaude 0/3' && !document.querySelector('#statusbar [data-key="agents"]')`, '状态栏保留独立名额徽标 fakeclaude 0/3，移除全项目统计入口');
-  await ev(`${paneExpr}.back()`);
-  await until(`document.querySelector('.agent-session-body .asp-title-row .kf-cap')?.textContent === 'fakeclaude 0/3'`, '团队头部显示 fakeclaude 0/3');
+  await until(`document.querySelector('.agent-session-body .kf-cap')?.textContent === 'fakeclaude 0/3'`, '团队头部显示 fakeclaude 0/3');
   await setWidth(900, 820);
+  await ev(`__loom.agents.closeDrawer()`);
   const sb = await ev(`(() => { const b = document.querySelector('#statusbar .sb-cap'), r = b.getBoundingClientRect(); return { right: r.right, inner: innerWidth, title: b.title, text: b.textContent }; })()`);
   ok(sb.right <= sb.inner && sb.text === 'fakeclaude 0/3' && sb.title.includes('后台任务名额（全机）：fakeclaude 0/3'), '900px 状态栏独立名额徽标在窗口内，名额全文在提示里：' + JSON.stringify(sb));
   await ev(`document.querySelector('#statusbar .sb-cap').click()`);
@@ -367,7 +372,9 @@ try {
   // the toast sends the note to the lead.
   const cfgPath = path.join(base, 'config', 'loom', 'config.json');
   const cfgBefore = fs.readFileSync(cfgPath, 'utf8');
-  await ev(`document.querySelector('.agent-session-body .asp-title-row button.kf-cap').click()`);
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)})`);
+  await until(`document.querySelector('.agent-session-body button.kf-cap')`, '重开会话信息可调整名额');
+  await ev(`document.querySelector('.agent-session-body button.kf-cap').click()`);
   await until(`document.querySelector('.limits-dialog [aria-label="fakeclaude 的上限"]')?.value === '3'`, '名额表单列出 fakeclaude 上限 3');
   await ev(`(() => { const set = (l, v) => { const i = document.querySelector('.limits-dialog [aria-label="' + l + '"]'); i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); };
     set('fakeclaude 的上限', '5'); set('负载门槛（百分比）', '75'); })()`);
@@ -382,7 +389,7 @@ try {
   const savedOk = cfgAfter.tasks.limits.fakeclaude === 5 && cfgAfter.tasks.maxLoad === 0.75 && cfgAfter.tasks.keepFull[0] === 'fakeclaude' && snaps.length === 1 && beside.length === 0 &&
     fs.readFileSync(path.join(snapRoot, snaps[0], 'config', 'config.json'), 'utf8') === cfgBefore;
   ok(savedOk, 'config.json 的 tasks 只改了上限和门槛，旧文件在 pre-limits 滚动备份里' + (savedOk ? '' : '：' + JSON.stringify({ snaps, beside })));
-  await until(`document.querySelector('.agent-session-body .asp-title-row .kf-cap')?.textContent === 'fakeclaude 0/5'`, '团队头部换成 fakeclaude 0/5');
+  await until(`document.querySelector('.agent-session-body .kf-cap')?.textContent === 'fakeclaude 0/5'`, '团队头部换成 fakeclaude 0/5');
   await ev(`[...document.querySelectorAll('.toast button')].find((b) => b.textContent === '告诉 LD').click()`);
   await until(`[...document.querySelectorAll('.toast')].some((t) => /^(已告诉 LD|LD 正忙，已排队)$/.test(t.textContent))`, '「告诉 LD」已发出');
   ok(errors.length === 0, '页面无异常/console error/log error' + (errors.length ? '：' + errors.join(' | ') : ''));

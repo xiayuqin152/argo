@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"log"
@@ -43,8 +44,22 @@ type terminalWake struct {
 	Reason     string                `json:"reason,omitempty"`
 	Retry      terminalRetry         `json:"retry,omitzero"`
 	Condition  wakeCondition         `json:"condition,omitzero"`
-	// Server-observed hosted identity shares the current v3 document.
+	// Server-observed source for local wakes and hosted deliveries.
 	Destination deliveryDestination `json:"destination,omitzero"`
+}
+
+type wakeTarget struct{ terminal, source string }
+
+func (d deliveryDestination) retrySource() string {
+	return cmp.Or(d.SessionSource, d.Native)
+}
+
+// Cooldown follows the PTY or hosted file, including older tmux receipts.
+func (it terminalWake) target() wakeTarget {
+	if it.Destination.Kind == "" {
+		return wakeTarget{terminal: it.Terminal}
+	}
+	return wakeTarget{it.Terminal, it.Destination.Native}
 }
 
 type terminalWakesFile struct {
@@ -215,8 +230,11 @@ func (h *terminalWakes) reloadLocked() {
 	}
 	if err == nil && d.Data != nil {
 		var f terminalWakesFile
-		err = json.Unmarshal(d.Data, &f)
-		if err == nil {
+		if uerr := json.Unmarshal(d.Data, &f); uerr != nil {
+			if _, qerr := terminalWakesState.Reject(h.path, d, uerr); qerr != nil {
+				err = qerr
+			}
+		} else {
 			items = f.Items
 		}
 	}
@@ -242,13 +260,19 @@ func (it terminalWake) historyAt() time.Time {
 func retainTerminalWakes(items []terminalWake, now time.Time) []terminalWake {
 	keep := make([]bool, len(items))
 	var finished []int
-	lastSent := map[string]int{}
-	lastRetry := map[string]int{}
+	lastSent := map[wakeTarget]int{}
+	lastRetry := map[wakeTarget]int{}
 	unfinished := 0
 	cutoff := now.Add(-terminalWakeHistoryTTL)
 	for i, it := range items {
 		if it.Source == terminalContinueSource {
-			lastRetry[it.Terminal] = i
+			// Retry budgets belong to the source, even on a shared PTY or
+			// hard-linked copies. A scoped retry supersedes a legacy one.
+			d := it.Destination
+			if d.SessionSource != "" {
+				delete(lastRetry, it.target())
+			}
+			lastRetry[wakeTarget{it.Terminal, d.retrySource()}] = i
 		}
 		switch it.Status {
 		case "delivered", "discarded", "cancelled":
@@ -262,8 +286,8 @@ func retainTerminalWakes(items []terminalWake, now time.Time) []terminalWake {
 		}
 		finished = append(finished, i)
 		if it.Status == "delivered" && !it.FinishedAt.IsZero() && now.Sub(it.FinishedAt) < queueSettle {
-			if prev, ok := lastSent[it.Terminal]; !ok || it.FinishedAt.After(items[prev].FinishedAt) {
-				lastSent[it.Terminal] = i
+			if prev, ok := lastSent[it.target()]; !ok || it.FinishedAt.After(items[prev].FinishedAt) {
+				lastSent[it.target()] = i
 			}
 		}
 	}
@@ -333,6 +357,15 @@ func (h *terminalWakes) saveRetained(items []terminalWake, now time.Time) error 
 	return nil
 }
 
+func (h *terminalWakes) hasHistory(id string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.byTerminal[id]) != 0
+}
+
 func (h *terminalWakes) list(id string) []terminalWake {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -345,6 +378,10 @@ func (h *terminalWakes) list(id string) []terminalWake {
 		out = append(out, h.items[i])
 	}
 	return out
+}
+
+func (h *terminalWakes) listAt(id string, d deliveryDestination) []terminalWake {
+	return slices.DeleteFunc(h.list(id), func(it terminalWake) bool { return !it.Destination.sameReceiptScope(d) })
 }
 
 func (h *terminalWakes) summary(id string) *wakeSummary {
@@ -400,7 +437,7 @@ func (h *terminalWakes) addDestination(id string, origin terminalAgentIdentity, 
 	if source == "wake" {
 		n := 0
 		for _, it := range items {
-			if it.Terminal == id && conditionPending(it) && (it.Source == "wake" || it.Source == conditionSource) {
+			if it.Terminal == id && it.Destination.sameSource(destination) && conditionPending(it) && (it.Source == "wake" || it.Source == conditionSource) {
 				n++
 			}
 		}
@@ -434,18 +471,30 @@ func (h *terminalWakes) changed(id string) {
 		return
 	}
 	if info, err := h.s.PTY.Get(id); err == nil {
-		h.s.agents.publish(agentEvent{WS: info.WS, Terminal: id, Wakes: true})
+		if workspaces := h.s.terminalWorkspaces(info); len(workspaces) > 0 {
+			for _, ws := range workspaces {
+				h.s.agents.publish(agentEvent{WS: ws, Terminal: id, Wakes: true})
+			}
+		} else {
+			h.s.agents.publish(agentEvent{External: true})
+		}
 	}
 }
 
 func (h *terminalWakes) cancel(id, wake string) error {
+	return h.cancelAt(id, wake, deliveryDestination{})
+}
+
+func (h *terminalWakes) cancelAt(id, wake string, destination deliveryDestination) error {
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 	items, err := h.snapshot()
 	if err != nil {
 		return err
 	}
-	i := slices.IndexFunc(items, func(it terminalWake) bool { return it.Terminal == id && it.ID == wake })
+	i := slices.IndexFunc(items, func(it terminalWake) bool {
+		return it.Terminal == id && it.ID == wake && it.Destination.sameReceiptScope(destination)
+	})
 	if i < 0 {
 		return errNoItem
 	}
@@ -490,12 +539,12 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 	// As with the managed queue, allow the CLI to acknowledge a submitted
 	// message before another one enters its still-idle-looking input box.
 	// Receipts supply the cooldown across a daemon restart as well.
-	lastSent := map[string]time.Time{}
+	lastSent := map[wakeTarget]time.Time{}
 	var lastAuto time.Time
 	var due []int
 	for i, it := range items {
-		if it.Status == "delivered" && it.FinishedAt.After(lastSent[it.Terminal]) {
-			lastSent[it.Terminal] = it.FinishedAt
+		if it.Status == "delivered" && it.FinishedAt.After(lastSent[it.target()]) {
+			lastSent[it.target()] = it.FinishedAt
 		}
 		if it.Source == terminalContinueSource && it.Status == "delivered" {
 			lastAuto = maxTime(lastAuto, it.FinishedAt)
@@ -513,15 +562,16 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 		}
 		before := *it
 		var waitAfter time.Time
-		if sent := lastSent[it.Terminal]; !sent.IsZero() && now.Sub(sent) < queueSettle {
+		if sent := lastSent[it.target()]; !sent.IsZero() && now.Sub(sent) < queueSettle {
 			waitAfter = sent
 		}
 		var err error
+		dispatched := false
 		if it.Source == conditionSource {
 			if !now.Before(it.Condition.ResolvedAt.Add(terminalWakeHistoryTTL)) {
 				err = errors.New("条件结果已等待 7 天，已停止投递")
 			} else {
-				err = h.s.conditionSource(*it, true)
+				err = h.s.conditionSource(it)
 			}
 			if err == nil {
 				it.Status = "dispatching"
@@ -530,7 +580,8 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					it.Status = "pending"
 					continue
 				}
-				err = h.writeWakeInput(*it, waitAfter)
+				dispatched = true
+				err = h.writeWakeInput(it, waitAfter)
 			}
 		} else {
 			if it.Destination.Kind != "" {
@@ -540,7 +591,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					continue
 				}
 			}
-			err = h.writeWakeInput(*it, waitAfter)
+			err = h.writeWakeInput(it, waitAfter)
 			if it.Destination.Kind != "" {
 				*it = before
 			}
@@ -551,7 +602,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 		}
 		if err == nil {
 			it.Status, it.FinishedAt, it.Reason = "delivered", now.UTC(), ""
-			lastSent[it.Terminal] = it.FinishedAt
+			lastSent[it.target()] = it.FinishedAt
 			if it.Source == terminalContinueSource {
 				lastAuto = it.FinishedAt
 			}
@@ -570,15 +621,12 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 					it.Status, it.FinishedAt = "discarded", now.UTC()
 				}
 			}
-			// A refusal before Enter after a successful paste is already in the
-			// input box: keep a receipt, never paste it a second time.
-			var refused refusal
-			if wakeRefusedAfterPaste(err) || it.Destination.Kind != "" && errors.As(err, &refused) {
+			if wakeMayHaveWritten(err) {
 				it.Status, it.FinishedAt = "discarded", now.UTC()
 			}
 			it.Reason = err.Error()
 		}
-		if *it != before || it.Destination.Kind != "" {
+		if *it != before || dispatched || it.Destination.Kind != "" {
 			changed = true
 			if err := h.save(items, now); err != nil {
 				// A terminal side effect cannot be rolled back: retain the
@@ -613,9 +661,7 @@ func (h *terminalWakes) deliverDueTo(now time.Time, terminal string) {
 	}
 }
 
-// deliverOrigin is the one deferred delivery primitive for self-wakes and
-// approval feedback. Identities have already come from the authenticated
-// socket or the stored approval, never from a caller-supplied destination.
+// Approval feedback uses the identity stored when the request was made.
 func (s *Server) deliverOrigin(run, terminal string, origin terminalAgentIdentity, text, source string, at time.Time, ref *QueueOrigin) (any, error) {
 	if run != "" {
 		// Automatic input always enters the queue, whose delivery loop checks
@@ -626,7 +672,7 @@ func (s *Server) deliverOrigin(run, terminal string, origin terminalAgentIdentit
 }
 
 func (s *Server) getTerminalWakes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"items": s.wakes.list(r.PathValue("id"))})
+	writeJSON(w, http.StatusOK, map[string]any{"items": s.wakes.listAt(r.PathValue("id"), deliveryDestination{})})
 }
 
 func (s *Server) postTerminalWake(w http.ResponseWriter, r *http.Request) {
@@ -652,7 +698,7 @@ func (s *Server) postTerminalWake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	origin, err := s.captureTerminalOrigin(id, cliCallerFrom(r.Context()).Peer)
+	u, destination, err := s.captureTerminalUnmanaged(id, cliCallerFrom(r.Context()).Peer)
 	if err != nil {
 		fail(w, err)
 		return
@@ -662,7 +708,7 @@ func (s *Server) postTerminalWake(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	it, err := s.deliverOrigin("", id, origin, "[Argo 定时] "+text, "wake", body.NotBefore, nil)
+	it, err := s.wakes.addDestination(id, u.identity, "[Argo 定时] "+text, "wake", body.NotBefore, destination)
 	if err != nil {
 		fail(w, err)
 		return

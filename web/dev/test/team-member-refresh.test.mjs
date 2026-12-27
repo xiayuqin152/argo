@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { teamFixture, sampleMembers, memberDetail, deferred, settle } from '../team-workspace-fixture.mjs';
 
 const count = (f, type) => f.calls.filter(c => c[0] === type).length;
-const selection = p => p.body.querySelector('.team-selection');
 
 // The audit's deterministic clock: each timer turn also settles the fixture's
 // HTTP promises, matching separate browser tasks without wall-clock sleeps.
@@ -55,8 +54,8 @@ async function holdLead(t, f) {
 test('selected member continues event refreshes for 12 seconds while Lead GET is held', async t => {
   const f = await ready(t), { p } = f, releaseLead = await holdLead(t, f);
   const before = count(f, 'member'), leads = count(f, 'agent'), signal = p.detailAbort.signal;
-  const id = p.selected, pane = selection(p), outline = p.body.querySelector('.team-outline');
-  pane.scrollTop = 120; outline.scrollTop = 31; p.body.scrollTop = 81;
+  const id = p.selected;
+  p.body.scrollTop = 81;
   for (let i = 1; i <= 12; i++) {
     f.version(i); p.onAgents(new Set(['lead'])); await f.advance(1000);
   }
@@ -65,8 +64,8 @@ test('selected member continues event refreshes for 12 seconds while Lead GET is
   assert.equal(p.loading, true); assert.equal(p.needsRefresh, true);
   assert.equal(count(f, 'agent'), leads, 'member events do not replace the held Lead request');
   assert.equal(signal.aborted, false);
-  assert.equal(p.selected, id); assert.equal(selection(p), pane);
-  assert.equal(pane.scrollTop, 120); assert.equal(outline.scrollTop, 31); assert.equal(p.body.scrollTop, 81);
+  assert.equal(p.selected, id);
+  assert.equal(p.body.scrollTop, 81);
 
   await releaseLead();
   assert.equal(count(f, 'agent'), leads + 1, 'Lead consumes its pending events with one catch-up');
@@ -110,13 +109,13 @@ for (const hidden of ['pane', 'document']) test(`${hidden} visibility pauses hel
   p.onAgents(new Set(['unrelated-run'])); await f.advance(1000);
   assert.equal(count(f, 'member'), before, 'unrelated runs do not read the selected member');
   p.onAgents(new Set(['lead'])); // Hide after scheduling, before the callback.
-  if (hidden === 'pane') p.el.offsetParent = null;
+  if (hidden === 'pane') p.body.isConnected = false;
   else f.context.document.hidden = true;
   f.version(1); await f.advance(1000);
   for (let i = 0; i < 12; i++) p.onAgents(new Set(['lead']));
   await f.advance(12000);
   assert.equal(count(f, 'member'), before); assert.equal(p.needsRefresh, true);
-  if (hidden === 'pane') p.el.offsetParent = {};
+  if (hidden === 'pane') p.body.isConnected = true;
   else f.context.document.hidden = false;
   f.state.agent = async () => f.detail(); p.ensureOpen(); await settle(); await settle();
   assert.equal(count(f, 'member'), before + 1); assert.equal(p.member.data.activity, 'MEMBER_1');
@@ -164,7 +163,7 @@ test('held-Lead conditional member refresh reuses the 304 object and mounted con
   f.api.member = async (...args) => ({ ...await original(...args), etag: '"member-v1"' });
   const releaseLead = await holdLead(t, f);
   const data = p.member.data, content = p.body.querySelector('[data-key="member-content"]');
-  const pane = selection(p), requests = [];
+  const pane = p.body, requests = [];
   pane.scrollTop = 97;
   let returns304 = 0;
   f.api.member = async (run, id, options) => {
@@ -184,7 +183,7 @@ test('held-Lead conditional member refresh reuses the 304 object and mounted con
     assert.equal(p.member.error, ''); assert.equal(p.member.etag, '"member-v1"');
     assert.equal(p.member.data, data);
     assert.equal(p.body.querySelector('[data-key="member-content"]'), content);
-    assert.equal(selection(p), pane); assert.equal(pane.scrollTop, 97);
+    assert.equal(p.body, pane); assert.equal(pane.scrollTop, 97);
   };
   p.onAgents(new Set(['lead'])); await f.advance(500);
   check304(1);

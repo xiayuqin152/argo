@@ -208,6 +208,9 @@ const SLOW_GETS = {
   browse: () => api.browse('/tmp'),
   stat: () => api.stat('w1', 'a.txt'),
   roles: () => api.roles(),
+  modelTiers: () => api.modelTiers(),
+  storage: () => api.storage(),
+  deviceTools: () => api.deviceTools(),
   artifacts: () => api.artifacts('w1', 'r1'),
   restoreList: () => api.restoreList('w1'),
   hostResources: () => api.hostResources(),
@@ -223,7 +226,8 @@ const FAST_GETS = {
   race: () => api.race('r1'),
   checkpoints: () => api.checkpoints('w1'),
   taskChanges: () => api.taskChanges('w1', 'n'),
-  vscodeUrl: () => api.vscodeUrl('w1', '', [], ''),
+  indexSymbols: () => api.indexSymbols('w1', ['/repo'], 'Name'),
+  sourceContent: () => api.sourceContent('w1', '/repo/main.go'),
   workspacePorts: () => api.workspacePorts('w1'),
 };
 

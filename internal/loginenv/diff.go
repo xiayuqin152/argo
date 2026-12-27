@@ -14,8 +14,8 @@ import (
 
 // FT64-04: where an Agent's environment (or ptyd's, for loomd doctor) differs
 // from what a fresh login shell of the user exports now. Values never leave
-// as they are: a Digest keeps a hash per key, and only the variables a user
-// compares by eye (PATH, the proxies) are kept for display, redacted.
+// as they are: a Digest hashes the values used in comparisons, and only the
+// variables a user compares by eye (PATH, the proxies) are shown, redacted.
 
 // Digest is what is recorded of an environment.
 type Digest struct {
@@ -42,7 +42,8 @@ func argoKey(key string) bool {
 		strings.HasPrefix(key, "LOOM_") || strings.HasPrefix(key, "ARGO_") || strings.HasPrefix(key, "__argo_") || strings.HasPrefix(key, "OTEL_")
 }
 
-// DigestOf records env.
+// DigestOf records only the keys used for comparison. An ignored variable
+// can still identify an inherited launcher, so keep that diagnostic by name.
 func DigestOf(env []string) Digest {
 	d := Digest{Hash: map[string]string{}, Shown: map[string]string{}}
 	for _, e := range env {
@@ -50,13 +51,16 @@ func DigestOf(env []string) Digest {
 		if !ok || key == "" {
 			continue
 		}
+		if hostenv.Inherited(key, value) {
+			d.Inherited = append(d.Inherited, key)
+		}
+		if argoKey(key) {
+			continue
+		}
 		sum := sha256.Sum256([]byte(value))
 		d.Hash[key] = hex.EncodeToString(sum[:8])
 		if shown(key) {
 			d.Shown[key] = display(key, value)
-		}
-		if hostenv.Inherited(key, value) {
-			d.Inherited = append(d.Inherited, key)
 		}
 	}
 	slices.Sort(d.Inherited)
@@ -115,9 +119,6 @@ func (d Diff) Empty() bool { return len(d.Missing)+len(d.Changed)+len(d.Inherite
 func Compare(have, login Digest) Diff {
 	var d Diff
 	for key, h := range login.Hash {
-		if argoKey(key) {
-			continue
-		}
 		mine, ok := have.Hash[key]
 		switch {
 		case !ok:

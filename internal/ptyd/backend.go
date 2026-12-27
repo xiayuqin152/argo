@@ -28,6 +28,7 @@ type sessionStartSpec struct {
 	Env           []string
 	Cols          int
 	Rows          int
+	Display       *Display
 	Agent         json.RawMessage
 	LoginShell    bool
 	HoldStartGate bool

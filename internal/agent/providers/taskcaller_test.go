@@ -296,3 +296,125 @@ func TestCallerStoreFailureAndUnknownProcessRefused(t *testing.T) {
 		t.Fatal("unknown peer became manual")
 	}
 }
+
+func TestAgentWrapperRunArgv(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		argv []string
+		want string
+		ok   bool
+	}{
+		{"plain", []string{"/bin/argo", "_agent", "run-1", "--"}, "run-1", true},
+		{"plain-with-cli", []string{"/bin/argo", "_agent", "run-1", "--", "claude"}, "run-1", true},
+		{"await-viewer", []string{"/bin/argo", "_agent", "run-1", "--await-viewer", "--"}, "run-1", true},
+		{"await-viewer-with-cli", []string{"/bin/argo", "_agent", "run-1", "--await-viewer", "--", "codex"}, "run-1", true},
+		{"empty-run-plain", []string{"/bin/argo", "_agent", "", "--"}, "", false},
+		{"empty-run-await-viewer", []string{"/bin/argo", "_agent", "", "--await-viewer", "--"}, "", false},
+		{"await-viewer-missing-sep", []string{"/bin/argo", "_agent", "run-1", "--await-viewer"}, "", false},
+		{"await-viewer-bad-sep", []string{"/bin/argo", "_agent", "run-1", "--await-viewer", "codex"}, "", false},
+		{"unknown-flag", []string{"/bin/argo", "_agent", "run-1", "--other", "--"}, "", false},
+		{"not-agent", []string{"/bin/argo", "task", "run-1", "--"}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := agentWrapperRun(tc.argv)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("agentWrapperRun(%q) = (%q, %v), want (%q, %v)", tc.argv, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestCallerAwaitViewerWrapperRefused(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("valid", func(t *testing.T) {
+		taskTestEnvironment(t)
+		rt := callerFixtureProcess(t, "_agent", "caller", "--await-viewer", "--")
+		callerFixtureRun(t, "caller", rt)
+		for _, fn := range []func() (string, error){
+			func() (string, error) { return AgentRunFromPeer(rt.PID) },
+			func() (string, error) { return AgentRunFromPeerReadOnly(rt.PID) },
+			func() (string, error) { return TaskRunIdentity(rt.PID, "", "") },
+		} {
+			if run, err := fn(); err != nil || run != "caller" {
+				t.Fatalf("valid --await-viewer wrapper = (%q, %v), want (\"caller\", nil)", run, err)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name          string
+		corruptFile   string
+		removeRuntime bool
+	}{
+		{"corrupt-runtime", "runtime.json", false},
+		{"corrupt-manifest", "manifest.json", false},
+		{"corrupt-manifest-missing-runtime", "manifest.json", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			taskTestEnvironment(t)
+			rt := callerFixtureProcess(t, "_agent", "caller", "--await-viewer", "--")
+			callerFixtureRun(t, "caller", rt)
+			dir, _ := store.Dir("caller")
+			path := filepath.Join(dir, tc.corruptFile)
+			corruptCallerFile(t, path)
+			if tc.removeRuntime {
+				if err := os.Remove(filepath.Join(dir, "runtime.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, identity := range []func() (string, error){
+				func() (string, error) { return AgentRunFromPeer(rt.PID) },
+				func() (string, error) { return AgentRunFromPeerReadOnly(rt.PID) },
+				func() (string, error) { return TaskRunIdentity(rt.PID, "manual-team", "") },
+			} {
+				_, err := identity()
+				var corrupt *store.CorruptError
+				if !errors.As(err, &corrupt) || corrupt.Path != path {
+					t.Fatalf("corrupt --await-viewer wrapper error lost diagnostic or became manual: %v", err)
+				}
+			}
+		})
+	}
+	for _, state := range []string{"missing-manifest", "missing-runtime", "stale-start", "wrong-pid", "exited"} {
+		t.Run(state, func(t *testing.T) {
+			taskTestEnvironment(t)
+			rt := callerFixtureProcess(t, "_agent", "caller", "--await-viewer", "--")
+			if state != "missing-manifest" {
+				callerFixtureRun(t, "caller", rt)
+			}
+			switch state {
+			case "missing-runtime":
+				dir, _ := store.Dir("caller")
+				if err := os.Remove(filepath.Join(dir, "runtime.json")); err != nil {
+					t.Fatal(err)
+				}
+			case "stale-start", "wrong-pid", "exited":
+				changed := rt
+				switch state {
+				case "stale-start":
+					changed.ProcessStart = "stale"
+				case "wrong-pid":
+					changed.PID, changed.ProcessStart = os.Getpid(), ProcessStart(os.Getpid())
+				case "exited":
+					now := time.Now()
+					changed.Exited = &now
+				}
+				if err := store.Write("caller", "runtime.json", changed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, identity := range []func() (string, error){
+				func() (string, error) { return AgentRunFromPeer(rt.PID) },
+				func() (string, error) { return AgentRunFromPeerReadOnly(rt.PID) },
+				func() (string, error) { return TaskRunIdentity(rt.PID, "manual-team", "") },
+			} {
+				if run, err := identity(); err == nil {
+					t.Fatalf("unverified --await-viewer wrapper (%s) became manual: %q", state, run)
+				}
+			}
+		})
+	}
+}

@@ -1,4 +1,4 @@
-// 「切换默认 CLI」 (the status bar's account switch): the CLI profile new
+// 「切换默认 CLI」 (the ＋ menu's account switch): the CLI profile new
 // Agents start on, changed by hand, and the running Agents still on another
 // profile of the same engine, restarted in place on it when the user ticks
 // them. Decisions without the DOM; profile-switch.js renders them.
@@ -7,7 +7,7 @@
 // group in the ＋ menu (clis.js groupProfiles — the most recently started
 // one, else the server's order), which is also what 「再开一个」 and the task
 // dialog start. Switching puts the chosen CLI first in that recent list
-// (rememberCLI), so the ＋ menu, the status bar and the dialogs agree.
+// (rememberCLI), so the ＋ menu and the dialogs agree.
 // Nothing here switches on its own: no quota, no timer.
 import { groupProfiles, profileTitle } from './clis.js';
 import { restartBlock } from './restart-model.js';
@@ -17,6 +17,8 @@ export const SWITCH_ENGINES = ['claude', 'codex'];
 
 const usable = (p) => !p.hidden && p.available !== false;
 
+export const canSwitchGroup = (g) => SWITCH_ENGINES.includes(g.engine) && g.items.filter(usable).length >= 2;
+
 // switchGroups: for each such engine with two or more CLIs to choose from,
 // {engine, header, options, current}: options as the ＋ menu lists them
 // (recent first, an installed-but-missing configured one included, greyed),
@@ -24,9 +26,8 @@ const usable = (p) => !p.hidden && p.available !== false;
 // switch and are left out; so is a catalog that has not been read yet.
 export function switchGroups(profiles, recent = []) {
   return groupProfiles(Array.isArray(profiles) ? profiles : [], recent)
-    .filter((g) => SWITCH_ENGINES.includes(g.engine))
-    .map((g) => ({ engine: g.engine, header: g.header, options: g.items, current: g.items.find(usable) || null }))
-    .filter((g) => g.current && g.options.filter(usable).length >= 2);
+    .filter(canSwitchGroup)
+    .map((g) => ({ engine: g.engine, header: g.header, options: g.items, current: g.items.find(usable) }));
 }
 
 // running: how many live Agents each profile name has (cards of every
@@ -35,18 +36,6 @@ export function runningCounts(cards) {
   const out = new Map();
   for (const a of cards || []) if (a?.terminal && a.profile) out.set(a.profile, (out.get(a.profile) || 0) + 1);
   return out;
-}
-
-// barState is the status-bar item: null while there is nothing to switch.
-// Each switchable engine shows its default CLI; the hover lists them all.
-export function barState(groups, label = (name) => name) {
-  if (!groups.length) return null;
-  const items = groups.map((g) => ({ engine: g.engine, name: g.current.name, text: label(g.current.name) }));
-  return {
-    items,
-    text: items.map((i) => i.text).join(' · '),
-    title: ['新建 Agent 默认用的 CLI（点击切换）', ...groups.map((g, i) => `${g.header}：${items[i].text}`)].join('\n'),
-  };
 }
 
 // pickRows are the menu rows of one engine group: a radio per CLI, the

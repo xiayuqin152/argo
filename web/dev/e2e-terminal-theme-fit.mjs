@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// Real loomd/ptyd + xterm: OSC 4/10/11 replies follow the selected scheme,
-// and a TUI's last row stays wholly inside the visible pane. The fake CLI is
-// started both without a page (no daemon-invented reply) and from a real shell
-// (the manually-started Codex case). No model calls or real user state.
+// Real loomd/ptyd + xterm: probe default colors, cursor and indexed colors
+// before attach and while a TUI is running. Check that the last row fits.
+// No model calls or real user state.
 //
 //   node web/dev/e2e-terminal-theme-fit.mjs --engine chromium|webkit|both
 //        [--dpr 1|2] [--geometry-only] [--measure-only] [--loomd PATH] [--shots DIR] [--keep]
@@ -132,13 +131,29 @@ try {
   const ws = await createProjectFixture(api, 'terminal theme fit', [root]);
   const contextKey = 'root:' + root;
 
-  // No renderer is attached here. Neither daemon may invent a global theme:
-  // different pages can select different schemes, so the query must time out.
+  // HC answers color probes inside the PTY and filters those queries out of
+  // its viewer stream. A direct PTY needs an attached renderer to reply.
   const detachedDir = path.join(base, 'detached');
   const detached = await api('/api/terminals', { ws: ws.id, cwd: root, context: contextKey, command: [fixture, detachedDir], cols: 100, rows: 30 });
   await until(() => queries(detachedDir).length === 1, '无页面时假 CLI 的首次查询结束');
   const detachedQuery = queries(detachedDir)[0];
-  check(detachedQuery.timed_out && Object.keys(detachedQuery.replies).length === 0, '页面未连接时 loomd/ptyd 不代答 OSC 颜色查询');
+  const hc = (await api('/api/runtime/herdr-core')).running;
+  const indexed = ['#1d1f21', '#cc6666'];
+  if (hc) {
+    check(!detachedQuery.timed_out, '无页面时内核会立即回应终端颜色查询');
+    for (const [slot, hex] of [['10', '#ffffff'], ['11', '#282c34'], ['4;0', indexed[0]], ['4;1', indexed[1]]]) {
+      check(detachedQuery.replies[slot]?.hex === hex, `无主题时内核使用默认颜色 ${slot} ${hex}`);
+    }
+    const firstDir = path.join(base, 'preset');
+    const display = { fg: '#153760', bg: '#fff6eb', cursor: '#4b764a', cell: [9, 17] };
+    const first = await api('/api/terminals', { ws: ws.id, cwd: root, context: contextKey, command: [fixture, firstDir], display });
+    await until(() => queries(firstDir).length === 1, '启动前传入的配色');
+    const q = queries(firstDir)[0];
+    check(!q.timed_out && q.replies['10'].hex === display.fg && q.replies['11'].hex === display.bg && q.replies['12'].hex === display.cursor, '首个页面连接前已使用创建时指定的前景、背景和光标');
+    await api('/api/terminals/' + first.id, undefined, 'DELETE');
+  } else {
+    check(detachedQuery.timed_out && Object.keys(detachedQuery.replies).length === 0, '没有渲染器和 HC 时不会代答 OSC 查询');
+  }
   await api('/api/terminals/' + detached.id, undefined, 'DELETE');
 
   const pw = await loadPlaywright();
@@ -147,6 +162,7 @@ try {
   await context.addInitScript(() => {
     window.__oscWire = [];
     window.__resizeWire = [];
+    window.__displayWire = [];
     const WS = window.WebSocket;
     const text = (data) => {
       try { return new TextDecoder().decode(data instanceof Uint8Array ? data : new Uint8Array(data)); } catch { return ''; }
@@ -166,6 +182,7 @@ try {
         if (typeof data === 'string') {
           try {
             const frame = JSON.parse(data);
+            if (frame.type === 'display') window.__displayWire.push(frame.display);
             if (frame.type === 'resize') window.__resizeWire.push({ cols: frame.cols, rows: frame.rows, at: performance.now() });
           } catch {}
         }
@@ -198,6 +215,9 @@ try {
 
   const shell = await page.evaluate('__loom.term.newTerminal()');
   await paneReady(shell.id);
+  if (hc) {
+    await until(() => page.evaluate('window.__displayWire.some(d => d.cell?.every(px => px > 0))'), '首次连接同步实际单元格尺寸');
+  }
   await until(() => page.evaluate(`(()=>{const b=${paneRef(shell.id)}.term.buffer.active,lines=[];for(let i=0;i<b.length;i++){const s=b.getLine(i)?.translateToString(true).trim();if(s)lines.push(s)}return /[$#]$/.test(lines.at(-1)||'')})()`), '真实 shell 提示符已绘制');
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const shellDir = path.join(base, 'shell');
@@ -219,17 +239,26 @@ try {
     await api(`/api/terminals/${shell.id}/input`, { data: 'q' });
     await until(() => queries(shellDir).length === before + 1, `${theme.id} 的 OSC 应答`);
     const q = queries(shellDir).at(-1);
-    check(!q.timed_out, `${theme.id}：OSC 4/10/11 四个应答齐全`);
-    for (const [key, color] of [['10', theme.foreground], ['11', theme.background], ['4;0', theme.ansi[0]], ['4;1', theme.ansi[1]]]) {
+    check(!q.timed_out, `${theme.id}：OSC 4/10/11/12 五个应答齐全`);
+    const palette = hc ? indexed : theme.ansi;
+    for (const [key, color] of [['10', theme.foreground], ['11', theme.background], ['12', theme.cursor], ['4;0', palette[0]], ['4;1', palette[1]]]) {
       check(q.replies[key]?.value === oscColor(color), `${theme.id}：${key} 回答 ${color}`);
     }
+    const ansi = await page.evaluate(`(() => { const t = ${paneRef(shell.id)}.term.options.theme; return [t.black, t.red]; })()`);
+    check(ansi[0] === theme.ansi[0] && ansi[1] === theme.ansi[1], `${theme.id}：页面渲染使用所选 ANSI 调色板`);
     check(q.composer_bg === expectedComposer(theme.background), `${theme.id}：Codex 12%/4% 叠加值与真实终端算法一致`);
     if (['argo-dark', 'catppuccin-mocha', 'argo-light', 'solarized-light'].includes(theme.id)) await shot(theme.id);
   }
   async function settle(id, dir) {
     await page.evaluate('__loom.term.refitAll()');
     await until(async () => {
-      const state = await page.evaluate(`(()=>{const p=${paneRef(id)};return {cols:p.term.cols,rows:p.term.rows,proposed:p.fit.proposeDimensions()}})()`);
+      // ResizeObserver can still hold the old rectangle just after a layout
+      // change. Compare with a fresh DOM measurement, independent of that cache.
+      const state = await page.evaluate(`(async () => {
+        const { proposeOverlayDimensions } = await import('/js/term-fit.js');
+        const p = ${paneRef(id)};
+        return { cols: p.term.cols, rows: p.term.rows, proposed: proposeOverlayDimensions(p.term) };
+      })()`);
       const remote = await pty(id);
       return state.proposed && state.cols === state.proposed.cols && state.rows === state.proposed.rows && remote.cols === state.cols && remote.rows === state.rows;
     }, 'xterm 与 PTY 尺寸一致');
@@ -244,6 +273,7 @@ try {
       const p=${paneRef(id)},t=p.term,h=p.host,s=h.querySelector('.xterm-screen'),x=t.element;
       const hr=h.getBoundingClientRect(),sr=s.getBoundingClientRect(),fr=document.querySelector('#statusbar').getBoundingClientRect();
       const cell=t._core._renderService.dimensions.css.cell,cs=getComputedStyle(x),scs=getComputedStyle(s);
+      const canvas = t._core._renderService._renderer.value._canvas;
       const top=sr.top+(t.rows-1)*cell.height,bottom=top+cell.height;
       const pad=parseFloat(cs.paddingBottom)||0;
       const hit=document.elementFromPoint(sr.left+Math.min(30,sr.width/2),bottom-0.5);
@@ -254,7 +284,7 @@ try {
       const vp=h.querySelector('.xterm-viewport'),se=h.querySelector('.xterm-scrollable-element'),row=s.querySelectorAll('.xterm-rows > div')[4],lastGlyph=row?.lastElementChild;
       const measure=h.querySelector('.xterm-char-measure-element'),glyphStyle=lastGlyph?getComputedStyle(lastGlyph):null,measureStyle=measure?getComputedStyle(measure):null;
       const rect=(el)=>el?el.getBoundingClientRect().toJSON():null;
-      return {rows:t.rows,cols:t.cols,cellW:cell.width,cellH:cell.height,webgl:!!p.webgl,renderer:p.webgl?'webgl':'dom',
+      return {frame:canvas && [canvas.width,canvas.height],rows:t.rows,cols:t.cols,cellW:cell.width,cellH:cell.height,webgl:!!p.webgl,renderer:p.webgl?'webgl':'dom',
         hostLeft:hr.left,hostRight:hr.right,hostTop:hr.top,hostBottom:hr.bottom,screenLeft:sr.left,screenRight:sr.right,screenTop:sr.top,screenBottom:sr.bottom,screenWidth:sr.width,
         leftGap:sr.left-hr.left,rightGap:hr.right-sr.right,screenMarginLeft:parseFloat(scs.marginLeft)||0,
         paddingLeft:parseFloat(cs.paddingLeft)||0,paddingRight:parseFloat(cs.paddingRight)||0,paddingBottom:pad,
@@ -269,9 +299,14 @@ try {
     check(m.line.includes('LAST ROW 完整可见'), `${label}：缓冲区最后一行是假 CLI 的标记行`);
     check(m.rowBottom <= m.hostBottom - m.paddingBottom + 0.01, `${label}：最后一行完整落在底部内边距之前（${m.rowBottom.toFixed(2)} <= ${(m.hostBottom - m.paddingBottom).toFixed(2)}）`);
     check(m.hostBottom <= m.statusbarTop + 0.01 && m.hitInside, `${label}：状态栏没有遮住最后一行`);
+    edgeCheck(Math.abs(m.screenTop - m.hostTop - 6) <= 0.05, `${label}：首行距顶部 6px`);
     edgeCheck(Math.abs(m.leftGap - 4) <= 0.05 && m.screenMarginLeft === 0, `${label}：首列距左边框 4px（实测 ${m.leftGap.toFixed(2)}）`);
     edgeCheck(m.rightGap >= 3.95 && m.rightGap < 4 + m.cellW + 0.05, `${label}：右侧只有 4px 加不足一列的取整余量（实测 ${m.rightGap.toFixed(2)} / 列宽 ${m.cellW.toFixed(2)}）`);
-    edgeCheck(Math.abs(m.screenWidth - m.cols * m.cellW) <= 0.05, `${label}：满宽横线对应的 ${m.cols} 列都落在屏幕层内`);
+    // xterm WebGL rounds the entire canvas to CSS pixels, while individual
+    // cells can span a half CSS pixel on a high-DPI screen.
+    const gridWidth = m.cols * m.cellW;
+    edgeCheck(Math.abs(m.screenWidth - (m.webgl ? Math.round(gridWidth) : gridWidth)) <= 0.05, `${label}：满宽横线对应的 ${m.cols} 列都落在屏幕层内`);
+    if (m.webgl) edgeCheck(m.frame[0] === gridWidth * m.dpr && m.frame[1] === m.rows * m.cellH * m.dpr, `${label}：WebGL 画布覆盖完整物理像素网格`);
     edgeCheck(m.rulerFull, `${label}：假 TUI 横线画到第 ${m.cols} 列（实测 ${m.rulerCols}）`);
     edgeCheck(m.scrollbar && m.scrollbar.left < m.screenRight - 1 && m.scrollbar.right <= m.hostRight + 0.01, `${label}：滚动条覆盖在内容上，不占终端列宽`);
     if (capture) {
@@ -355,12 +390,19 @@ try {
   const dom = await assertLastRow(shell.id, 'shell-dom-renderer', true);
   edgeCheck(!dom.webgl, 'DOM 渲染器已实测');
   await assertImeGeometry(shell.id, 'shell-ime');
-  const beforeSplit = await page.evaluate(`${paneRef(shell.id)}.term.cols`);
+  const beforeSplit = await page.evaluate(`(() => {
+    const pane = ${paneRef(shell.id)};
+    window.__hostScrolls = [];
+    pane.host.addEventListener('scroll', () => window.__hostScrolls.push([pane.host.scrollLeft, pane.host.scrollTop]));
+    return pane.term.cols;
+  })()`);
   const split = await page.evaluate(`(()=>{const p=${paneRef(shell.id)};return !!__loom.term.addPane({k:'browser',id:'theme-fit-browser'},{ctx:p.ctx,nextTo:p.key,dir:'h',focus:false})})()`);
   check(split, '浏览器分屏创建成功');
   await settle(shell.id, shellDir);
   check(await page.evaluate(`${paneRef(shell.id)}.term.cols`) < beforeSplit, '分屏后终端列数随可视宽度缩小');
   await assertLastRow(shell.id, 'shell-split', true);
+  const hostScrolls = await page.evaluate('window.__hostScrolls');
+  check(!hostScrolls.length, `分屏期间终端外层不跟随输入光标滚动（${JSON.stringify(hostScrolls)}）`);
   await page.evaluate(`__loom.term.closePane('browser:theme-fit-browser')`);
   await settle(shell.id, shellDir);
   await assertLastRow(shell.id, 'shell-split-closed');
@@ -396,6 +438,14 @@ try {
   await page.evaluate(`${paneRef(agent.id)}.el.querySelector('.dq-close').click()`);
   await settle(agent.id, agentDir);
   await assertLastRow(agent.id, 'agent-composer-closed', true);
+  if (hc) {
+    const theme = await page.evaluate(`${paneRef(agent.id)}.term.options.theme`);
+    const first = queries(agentDir)[0];
+    check(first.replies['10']?.value === oscColor(theme.foreground) && first.replies['11']?.value === oscColor(theme.background), '新 Agent 启动时已有页面配色');
+    check(await page.evaluate('window.__oscWire.length === 0'), '内核已回答的颜色查询没有重发给页面，页面没有追加应答');
+    const replies = fs.readFileSync(path.join(shellDir, 'replies.jsonl'), 'utf8').trim().split('\n');
+    check(replies.length === 5 * queries(shellDir).length, '每条 OSC 查询只收到一个答复');
+  }
 
   if (CODEX) {
     await page.evaluate(async () => {

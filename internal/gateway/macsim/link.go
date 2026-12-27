@@ -56,11 +56,15 @@ func NewLink(listen, target string, rtt, jitter time.Duration, seed int64) (*Lin
 	if err != nil {
 		return nil, err
 	}
+	return newLink(ln, target, rtt, jitter, seed), nil
+}
+
+func newLink(ln net.Listener, target string, rtt, jitter time.Duration, seed int64) *Link {
 	l := &Link{ln: ln, target: target, pipes: map[*pipe]struct{}{}, rng: rand.New(rand.NewSource(seed))}
 	l.rtt.Store(int64(rtt))
 	l.jitter.Store(int64(jitter))
 	go l.serve()
-	return l, nil
+	return l
 }
 
 // Addr is where the Mac side dials.
@@ -428,7 +432,7 @@ func (p *pipe) write(from int, dst func() (net.Conn, error)) {
 			}
 		}
 		if c.eof {
-			if tc, ok := out.(*net.TCPConn); ok {
+			if tc, ok := out.(interface{ CloseWrite() error }); ok {
 				tc.CloseWrite()
 			} else {
 				out.Close()

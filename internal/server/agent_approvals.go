@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 	"loom/internal/argocli"
 	"loom/internal/auth"
 	"loom/internal/events"
@@ -34,6 +35,9 @@ const (
 	approvalRejected = "rejected"
 	approvalExecuted = "executed"
 	approvalFailed   = "failed"
+	approvalExpired  = "expired"
+
+	approvalTTL = 30 * time.Minute
 )
 
 type approvalDetailsCache struct {
@@ -62,12 +66,14 @@ type agentApproval struct {
 	Body          json.RawMessage       `json:"body,omitempty"`
 	IfMatch       string                `json:"ifMatch,omitempty"`
 	CreatedAt     time.Time             `json:"createdAt"`
-	DecidedAt     time.Time             `json:"decidedAt,omitzero"`
-	FinishedAt    time.Time             `json:"finishedAt,omitzero"`
-	HTTPStatus    int                   `json:"httpStatus,omitempty"`
-	Result        json.RawMessage       `json:"result,omitempty"`
-	Error         string                `json:"error,omitempty"`
-	detailsCache  *approvalDetailsCache
+	// statefile:discard-safe agent-approvals: 旧版丢弃 expiresAt 后，新版读取时按 createdAt+approvalTTL 自动补算过期时间，不影响已有审批审计或安全边界。
+	ExpiresAt    time.Time       `json:"expiresAt,omitzero"`
+	DecidedAt    time.Time       `json:"decidedAt,omitzero"`
+	FinishedAt   time.Time       `json:"finishedAt,omitzero"`
+	HTTPStatus   int             `json:"httpStatus,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	detailsCache *approvalDetailsCache
 }
 
 func (a agentApproval) cachedDetails() string {
@@ -96,6 +102,7 @@ type agentApprovalView struct {
 	Details       string             `json:"details"`
 	Status        string             `json:"status"`
 	CreatedAt     time.Time          `json:"createdAt"`
+	ExpiresAt     time.Time          `json:"expiresAt,omitzero"`
 	DecidedAt     time.Time          `json:"decidedAt,omitzero"`
 	FinishedAt    time.Time          `json:"finishedAt,omitzero"`
 	HTTPStatus    int                `json:"httpStatus,omitempty"`
@@ -104,8 +111,18 @@ type agentApprovalView struct {
 	FeedbackError string             `json:"feedbackError,omitempty"`
 }
 
+func (a agentApproval) effectiveExpiresAt() time.Time {
+	if !a.ExpiresAt.IsZero() {
+		return a.ExpiresAt
+	}
+	if !a.CreatedAt.IsZero() {
+		return a.CreatedAt.Add(approvalTTL)
+	}
+	return time.Time{}
+}
+
 func approvalView(a agentApproval) agentApprovalView {
-	return agentApprovalView{ID: a.ID, Run: a.Run, Terminal: a.Terminal, Workspace: a.Workspace, Method: a.Method, Path: a.Path, Pattern: a.Pattern, Capability: a.Capability, Summary: a.Summary, Details: a.cachedDetails(), Status: a.Status, CreatedAt: a.CreatedAt, DecidedAt: a.DecidedAt, FinishedAt: a.FinishedAt, HTTPStatus: a.HTTPStatus, Result: a.Result, Error: a.Error, FeedbackError: a.FeedbackError}
+	return agentApprovalView{ID: a.ID, Run: a.Run, Terminal: a.Terminal, Workspace: a.Workspace, Method: a.Method, Path: a.Path, Pattern: a.Pattern, Capability: a.Capability, Summary: a.Summary, Details: a.cachedDetails(), Status: a.Status, CreatedAt: a.CreatedAt, ExpiresAt: a.effectiveExpiresAt(), DecidedAt: a.DecidedAt, FinishedAt: a.FinishedAt, HTTPStatus: a.HTTPStatus, Result: a.Result, Error: a.Error, FeedbackError: a.FeedbackError}
 }
 
 const approvalDetailsLimit = 1200
@@ -249,14 +266,34 @@ func openAgentApprovals(server *Server) (*agentApprovals, error) {
 	if err != nil && !errors.As(err, &ro) {
 		return nil, err
 	}
+	if err == nil {
+		a.reapExpired(a.reapContext())
+	}
 	a.untext = statefile.OnTextRewritten(a.reload)
 	return a, nil
 }
 
+func (a *agentApprovals) currentTime() time.Time {
+	if a != nil && a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+func (a *agentApprovals) reapContext() context.Context {
+	if a != nil && a.server != nil {
+		return a.server.launchContext()
+	}
+	return context.Background()
+}
+
 func (a *agentApprovals) reload() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	_ = a.reloadLocked()
+	err := a.reloadLocked()
+	a.mu.Unlock()
+	if err == nil {
+		a.reapExpired(a.reapContext())
+	}
 }
 
 func (a *agentApprovals) rebuildIndexesLocked() {
@@ -301,21 +338,22 @@ func (a *agentApprovals) removePendingLocked(target *agentApproval) {
 
 func (a *agentApprovals) reloadLocked() error {
 	doc, err := approvalState.Load(a.path)
+	var items []*agentApproval
 	if err == nil && doc.ReadOnly {
 		err = &statefile.ReadOnlyError{Kind: approvalState, Path: a.path, Version: doc.From}
 	}
 	if err == nil && doc.Data != nil {
 		var f approvalFile
-		if err = json.Unmarshal(doc.Data, &f); err == nil {
-			a.items = f.Items
+		if uerr := json.Unmarshal(doc.Data, &f); uerr != nil {
+			if _, qerr := approvalState.Reject(a.path, doc, uerr); qerr != nil {
+				err = qerr
+			}
+		} else {
+			items = f.Items
 		}
-	} else if err == nil {
-		a.items = nil
 	}
 	a.loadErr = err
-	if err != nil {
-		a.items = nil
-	}
+	a.items = items
 	a.rebuildIndexesLocked()
 	return err
 }
@@ -341,7 +379,7 @@ func (a *agentApprovals) saveLocked() error {
 	return approvalState.Write(a.path, approvalFile{Version: approvalState.Current, Items: a.items})
 }
 
-func (a *agentApprovals) create(p argocli.Request, route argocli.Route, caller cliCaller) (agentApproval, error) {
+func (a *agentApprovals) create(ctx context.Context, p argocli.Request, route argocli.Route, caller cliCaller) (agentApproval, error) {
 	var origin terminalAgentIdentity
 	feedbackError := ""
 	var bindErr error
@@ -363,7 +401,11 @@ func (a *agentApprovals) create(p argocli.Request, route argocli.Route, caller c
 	details := approvalDetails(agentApproval{Method: p.Method, Path: p.Path, Body: body})
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	item := &agentApproval{ID: id, Run: caller.Run, Terminal: caller.Terminal, Origin: origin, Creator: caller.Creator, FeedbackError: feedbackError, Workspace: caller.Workspace, Method: p.Method, Path: p.Path, Pattern: route.Pattern, Capability: route.Capability, Summary: summary, Status: approvalPending, Body: body, IfMatch: p.IfMatch, CreatedAt: a.now().UTC(), detailsCache: &approvalDetailsCache{ready: true, val: details}}
+	createdAt := a.currentTime().UTC()
+	item := &agentApproval{ID: id, Run: caller.Run, Terminal: caller.Terminal, Origin: origin, Creator: caller.Creator, FeedbackError: feedbackError, Workspace: caller.Workspace, Method: p.Method, Path: p.Path, Pattern: route.Pattern, Capability: route.Capability, Summary: summary, Status: approvalPending, Body: body, IfMatch: p.IfMatch, CreatedAt: createdAt, ExpiresAt: createdAt.Add(approvalTTL), detailsCache: &approvalDetailsCache{ready: true, val: details}}
+	if err := ctx.Err(); err != nil {
+		return agentApproval{}, err
+	}
 	a.items = append(a.items, item)
 	if err := a.saveLocked(); err != nil {
 		a.items = a.items[:len(a.items)-1]
@@ -497,7 +539,161 @@ func (s *Server) approvalSummary(p argocli.Request, route argocli.Route) string 
 	}
 }
 
+func (a *agentApprovals) itemExpired(ctx context.Context, item agentApproval, now time.Time) bool {
+	if exp := item.effectiveExpiresAt(); !exp.IsZero() && !now.Before(exp) {
+		return true
+	}
+	if a.server == nil || !item.Origin.Valid() {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if !a.server.approvalOriginCurrent(ctx, item) {
+		return ctx.Err() == nil
+	}
+	return false
+}
+
+func (a *agentApprovals) markExpiredLocked(targets []*agentApproval, now time.Time, reason string) []agentApproval {
+	if reason == "" {
+		reason = "审批已过期"
+	}
+	var changed []*agentApproval
+	var before []agentApproval
+	for _, item := range targets {
+		if item == nil || item.Status != approvalPending {
+			continue
+		}
+		before = append(before, *item)
+		changed = append(changed, item)
+		item.Status = approvalExpired
+		item.FinishedAt = now
+		if item.Error == "" {
+			item.Error = reason
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	if a.loadErr == nil && a.path != "" {
+		if err := a.saveLocked(); err != nil {
+			for i, item := range changed {
+				*item = before[i]
+			}
+			log.Printf("approvals: save expired: %v", err)
+			return nil
+		}
+	}
+	transitioned := make([]agentApproval, len(changed))
+	for i, item := range changed {
+		a.removePendingLocked(item)
+		transitioned[i] = *item
+		a.publishLocked(transitioned[i])
+	}
+	return transitioned
+}
+
+// reapExpired checks every pending approval against its TTL and originating
+// session/terminal liveness outside a.mu, then transitions expired items under
+// the write lock so stale prompts never reappear across restarts or reopens.
+func (a *agentApprovals) reapExpired(ctx context.Context) int {
+	if a == nil {
+		return 0
+	}
+	a.mu.RLock()
+	if len(a.pendingItems) == 0 {
+		a.mu.RUnlock()
+		return 0
+	}
+	candidates := make([]agentApproval, 0, len(a.pendingItems))
+	for _, item := range a.pendingItems {
+		if item != nil && item.Status == approvalPending {
+			candidates = append(candidates, *item)
+		}
+	}
+	a.mu.RUnlock()
+	if len(candidates) == 0 {
+		return 0
+	}
+	now := a.currentTime().UTC()
+	var expiredIDs []string
+	for _, item := range candidates {
+		if a.itemExpired(ctx, item, now) {
+			expiredIDs = append(expiredIDs, item.ID)
+		}
+	}
+	if len(expiredIDs) == 0 {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	targets := make([]*agentApproval, 0, len(expiredIDs))
+	for _, id := range expiredIDs {
+		if item := a.byID[id]; item != nil && item.Status == approvalPending {
+			targets = append(targets, item)
+		}
+	}
+	return len(a.markExpiredLocked(targets, now, "审批已过期"))
+}
+
+func (a *agentApprovals) reapExpiredID(ctx context.Context, id string) {
+	if a == nil || id == "" {
+		return
+	}
+	a.mu.RLock()
+	item := a.byID[id]
+	if item == nil || item.Status != approvalPending {
+		a.mu.RUnlock()
+		return
+	}
+	cand := *item
+	a.mu.RUnlock()
+	now := a.currentTime().UTC()
+	if !a.itemExpired(ctx, cand, now) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if current := a.byID[id]; current != nil && current.Status == approvalPending {
+		a.markExpiredLocked([]*agentApproval{current}, now, "审批已过期")
+	}
+}
+
+// expireForTerminal immediately expires pending approvals owned by a closed or
+// ended Agent run or terminal and notifies all open subscribers.
+func (a *agentApprovals) expireForTerminal(run, terminalID, reason string) int {
+	if a == nil || (run == "" && terminalID == "") {
+		return 0
+	}
+	if reason == "" {
+		reason = "审批已过期"
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.pendingItems) == 0 {
+		return 0
+	}
+	var targets []*agentApproval
+	for _, item := range a.pendingItems {
+		if item == nil || item.Status != approvalPending {
+			continue
+		}
+		if (run != "" && item.Run == run) || (terminalID != "" && item.Terminal == terminalID) {
+			targets = append(targets, item)
+		}
+	}
+	if len(targets) == 0 {
+		return 0
+	}
+	return len(a.markExpiredLocked(targets, a.currentTime().UTC(), reason))
+}
+
 func (a *agentApprovals) get(id string) (agentApproval, error) {
+	a.reapExpiredID(a.reapContext(), id)
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	item := a.byID[id]
@@ -508,6 +704,7 @@ func (a *agentApprovals) get(id string) (agentApproval, error) {
 }
 
 func (a *agentApprovals) pending() []agentApprovalView {
+	a.reapExpired(a.reapContext())
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	out := make([]agentApprovalView, 0, len(a.pendingItems))
@@ -522,6 +719,7 @@ func (a *agentApprovals) pending() []agentApprovalView {
 // so this is an on-demand read of existing records, not new collection. It
 // powers the cross-Agent activity timeline (feat/activity-timeline).
 func (a *agentApprovals) inWindow(from, to time.Time) []agentApprovalView {
+	a.reapExpired(a.reapContext())
 	a.mu.RLock()
 	var matched []agentApproval
 	for _, item := range a.items {
@@ -548,11 +746,24 @@ func (a *agentApprovals) inWindow(from, to time.Time) []agentApprovalView {
 }
 
 func (a *agentApprovals) decide(id string, approve bool) (agentApproval, error) {
+	a.reapExpiredID(a.reapContext(), id)
 	a.mu.Lock()
 	item := a.byID[id]
 	if item == nil {
 		a.mu.Unlock()
 		return agentApproval{}, os.ErrNotExist
+	}
+	now := a.currentTime().UTC()
+	if item.Status == approvalPending {
+		if exp := item.effectiveExpiresAt(); !exp.IsZero() && !now.Before(exp) {
+			a.markExpiredLocked([]*agentApproval{item}, now, "审批已过期")
+			a.mu.Unlock()
+			return agentApproval{}, invalid("审批 %s 已过期", id)
+		}
+	}
+	if item.Status == approvalExpired {
+		a.mu.Unlock()
+		return agentApproval{}, invalid("审批 %s 已过期", id)
 	}
 	if item.Status != approvalPending {
 		status := item.Status
@@ -560,7 +771,7 @@ func (a *agentApprovals) decide(id string, approve bool) (agentApproval, error) 
 		return agentApproval{}, invalid("审批 %s 已是 %s 状态", id, status)
 	}
 	before := *item
-	item.DecidedAt = a.now().UTC()
+	item.DecidedAt = now
 	if approve {
 		item.Status = approvalApproved
 	} else {
@@ -589,7 +800,7 @@ func (a *agentApprovals) finish(item agentApproval, response argocli.Response, e
 		return agentApproval{}, os.ErrNotExist
 	}
 	before := *stored
-	stored.FinishedAt = a.now().UTC()
+	stored.FinishedAt = a.currentTime().UTC()
 	stored.HTTPStatus = response.Status
 	stored.Result = append(json.RawMessage(nil), response.Body...)
 	stored.Status = approvalExecuted
@@ -625,9 +836,12 @@ func (a *agentApprovals) stopFeedback(id string, reason error) {
 	if it == nil || it.FeedbackError != "" {
 		return
 	}
+	before := *it
 	it.FeedbackError = "结果不自动回传：" + reason.Error()
 	if err := a.saveLocked(); err != nil {
+		*it = before
 		log.Printf("approval %s: save feedback disposition: %v", id, err)
+		return
 	}
 	a.publishLocked(*it)
 }
@@ -639,7 +853,7 @@ func (s *Server) approvalFeedback(item agentApproval) {
 	if word == "" {
 		return
 	}
-	if !item.Origin.Valid() || item.FeedbackError != "" {
+	if !item.Origin.Valid() || item.FeedbackError != "" || !s.approvalOriginCurrent(s.launchContext(), item) {
 		if item.FeedbackError == "" {
 			s.approvals.stopFeedback(item.ID, errWakeOrigin)
 		}
@@ -657,18 +871,104 @@ func (s *Server) listAgentApprovals(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": s.approvals.pending()})
 }
 
+// Polling must follow the same conversation as automatic feedback. Approvals
+// created without a native binding still offer the originating caller a poll.
+func (s *Server) canReadApproval(ctx context.Context, c cliCaller, item agentApproval) bool {
+	if !c.Agent {
+		return c.Run == "" && c.Terminal == "" && c.Task == "" // user audit
+	}
+	if c.Workspace != item.Workspace || c.Run != item.Run {
+		return false
+	}
+	if item.Run == "" && (c.Terminal == "" || c.Terminal != item.Terminal) {
+		return false
+	}
+	if !item.Origin.Valid() {
+		return true
+	}
+	if item.Run == "" && c.Peer != 0 && !processAncestors(c.Peer)[item.Origin.PID] {
+		return false
+	}
+	return s.approvalOriginCurrent(ctx, item)
+}
+
+func (s *Server) approvalOriginCurrent(ctx context.Context, item agentApproval) bool {
+	if item.Run != "" {
+		m, err := store.ManifestReadOnly(item.Run)
+		if err != nil || m.WorkspaceID != item.Workspace {
+			return false
+		}
+		origin, _, err := inputBinding(m)
+		if err != nil || !item.Origin.Matches(origin) {
+			return false
+		}
+		if rt, err := store.ReadLaunchRuntime(m); err == nil && rt.Exited != nil {
+			return false
+		}
+		if s.PTY != nil {
+			if item.Terminal != "" {
+				info, err := s.PTY.GetContext(ctx, item.Terminal)
+				if ptyd.NotFound(err) {
+					return false
+				}
+				if err == nil {
+					meta := agentOf(info)
+					if !info.Alive || meta == nil || !meta.matchesLaunch(item.Workspace, m) {
+						return false
+					}
+				}
+			} else if list, err := s.PTY.ListContext(ctx); err == nil {
+				alive := false
+				for _, info := range list {
+					if info.Alive && agentOf(info).matchesLaunch(item.Workspace, m) {
+						alive = true
+						break
+					}
+				}
+				if !alive {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if s.PTY == nil {
+		return false
+	}
+	info, err := s.PTY.GetContext(ctx, item.Terminal)
+	if ptyd.NotFound(err) {
+		return false
+	}
+	if err != nil {
+		// A transient ptyd probe error is not evidence that the originating
+		// terminal is gone; keep the approval pending for a later probe.
+		return true
+	}
+	if !info.Alive {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	info = s.resolveExternalTerminalReadOnly(info, item.Workspace)
+	if info.WS != item.Workspace {
+		return false
+	}
+	if _, err = s.manualInputSession(ctx, info, item.Origin); err != nil {
+		return ctx.Err() != nil
+	}
+	return true
+}
+
 func (s *Server) readAgentApproval(w http.ResponseWriter, r *http.Request) {
 	item, err := s.approvals.get(r.PathValue("id"))
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	caller := cliCallerFrom(r.Context())
-	if caller.Agent || caller.Run != "" || caller.Terminal != "" {
-		if !caller.Agent || (item.Run != "" && caller.Run != item.Run) || (item.Run == "" && (caller.Run != "" || caller.Terminal == "" || caller.Terminal != item.Terminal)) {
-			writeError(w, http.StatusForbidden, errors.New("只能查询自己提交的审批"))
-			return
-		}
+	if !s.canReadApproval(r.Context(), cliCallerFrom(r.Context()), item) {
+		writeError(w, http.StatusForbidden, errors.New("只能查询自己提交的审批"))
+		return
 	}
 	writeJSON(w, http.StatusOK, approvalView(item))
 }
@@ -735,6 +1035,7 @@ func (s *approvalSubscription) Inbound(json.RawMessage) {}
 type approvalFeed struct{ owner *agentApprovals }
 
 func (f approvalFeed) Open(req events.Request, sink events.Sink) (events.Subscription, error) {
+	f.owner.reapExpired(f.owner.reapContext())
 	sub := &approvalSubscription{owner: f.owner, sink: sink}
 	f.owner.mu.Lock()
 	f.owner.subs[sub] = true

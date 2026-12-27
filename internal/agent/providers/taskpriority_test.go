@@ -156,7 +156,7 @@ func awaitNoWaker(t *testing.T) {
 				return false // it can still start another waker
 			}
 		}
-		f, ok, err := tryDrainLock()
+		f, ok, err := tryQueueFile(".drain.lock")
 		if ok {
 			f.Close()
 		}

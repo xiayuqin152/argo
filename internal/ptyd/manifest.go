@@ -30,8 +30,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -63,13 +65,17 @@ type ManifestEntry struct {
 	Created         time.Time `json:"created"`
 	// statefile:discard-safe ptyd-terminals: 旧版丢弃 creator 仅少显示创建任务，不能改变终端身份、权限或清理。
 	Creator *TerminalCreator `json:"creator,omitempty"`
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃 shellEnv 仅在释放登录 shell 时回退默认环境，不改变终端身份、权限或恢复。
+	ShellEnv []string `json:"shellEnv,omitempty"`
 }
 
 // manifestFile is the content of both files.
 type manifestFile struct {
-	Version   int             `json:"version"`
-	PID       int             `json:"pid,omitempty"`
-	Saved     time.Time       `json:"saved"`
+	Version int       `json:"version"`
+	PID     int       `json:"pid,omitempty"`
+	Saved   time.Time `json:"saved"`
+	// statefile:discard-safe ptyd-terminals: 旧版丢弃 hcSocket 后回退当前环境解析 herdr-core 套接字，不影响终端恢复与身份。
+	HCSocket  string          `json:"hcSocket,omitempty"`
 	Terminals []ManifestEntry `json:"terminals"`
 }
 
@@ -78,13 +84,92 @@ type RestorePaths struct {
 	Manifest string // live list of the running ptyd
 	Restore  string // terminals left open by a ptyd that died
 	Lock     string
+	Handoff  string // short-lived marker written before intentional lossless detach
 }
 
 // PathsFor derives the files from the socket path (ptyd-v1.sock →
 // ptyd-v1-terminals.json, ptyd-v1-restore.json, ptyd-v1-restore.lock).
 func PathsFor(socket string) RestorePaths {
 	base := strings.TrimSuffix(socket, filepath.Ext(socket))
-	return RestorePaths{Manifest: base + "-terminals.json", Restore: base + "-restore.json", Lock: base + "-restore.lock"}
+	return RestorePaths{
+		Manifest: base + "-terminals.json",
+		Restore:  base + "-restore.json",
+		Lock:     base + "-restore.lock",
+		Handoff:  base + "-handoff.json",
+	}
+}
+
+type handoffMarker struct {
+	OldPID int       `json:"oldPid"`
+	At     time.Time `json:"at"`
+	Token  string    `json:"token,omitempty"`
+}
+
+func recordLosslessHandoff(socket string, oldPID int) string {
+	if socket == "" || oldPID <= 0 {
+		return ""
+	}
+	token := newStreamEpoch()
+	if err := writeAtomic(PathsFor(socket).Handoff, handoffMarker{
+		OldPID: oldPID,
+		At:     time.Now().UTC(),
+		Token:  token,
+	}); err != nil {
+		return ""
+	}
+	return token
+}
+
+func clearLosslessHandoff(socket string, oldPID int, token string) {
+	if socket == "" || oldPID <= 0 || token == "" {
+		return
+	}
+	path := PathsFor(socket).Handoff
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var m handoffMarker
+	if err := json.Unmarshal(data, &m); err != nil {
+		return
+	}
+	if m.OldPID == oldPID && m.Token == token {
+		_ = os.Remove(path)
+	}
+}
+
+// RecordLosslessHandoff records an intentional lossless detach-shutdown of
+// oldPID next to socket so supervise.watchPTYD recognizes the planned PID
+// replacement without firing a false crash alert.
+func RecordLosslessHandoff(socket string, oldPID int) {
+	_ = recordLosslessHandoff(socket, oldPID)
+}
+
+// ConsumeLosslessHandoff reports whether oldPID recorded an intentional
+// lossless handoff within maxAge, removing an expired or matched marker.
+func ConsumeLosslessHandoff(socket string, oldPID int, maxAge time.Duration) bool {
+	if socket == "" || oldPID <= 0 {
+		return false
+	}
+	path := PathsFor(socket).Handoff
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var m handoffMarker
+	if err := json.Unmarshal(data, &m); err != nil {
+		_ = os.Remove(path)
+		return false
+	}
+	if !m.At.IsZero() && time.Since(m.At) > maxAge {
+		_ = os.Remove(path)
+		return false
+	}
+	if m.OldPID != oldPID {
+		return false
+	}
+	_ = os.Remove(path)
+	return true
 }
 
 // persister writes the live list in the background.
@@ -95,9 +180,119 @@ type persister struct {
 	stop  chan struct{}
 	done  chan struct{}
 
-	// Single-goroutine fields owned exclusively by persistLoop.
-	lastEntries []byte
-	written     bool
+	// Entries left unresolved at startup must survive subsequent writes by
+	// this daemon, including the final flush at detach.
+	unclaimedMu       sync.Mutex
+	unclaimed         []ManifestEntry
+	unclaimedHCSocket string
+	noSocketSince     time.Time
+	lastRetryAt       time.Time
+	retryingUnclmd    bool
+	hcSocket          string
+
+	// Single-goroutine fields owned exclusively by persistLoop while running,
+	// and by CloseDetach after stopPersist waits for p.done.
+	lastEntries  []byte
+	lastHCSocket string
+	written      bool
+}
+
+func (p *persister) getHCSocket() string {
+	if p == nil {
+		return ""
+	}
+	p.unclaimedMu.Lock()
+	s := p.hcSocket
+	p.unclaimedMu.Unlock()
+	return s
+}
+
+func (p *persister) setHCSocket(sock string) {
+	if p == nil {
+		return
+	}
+	p.unclaimedMu.Lock()
+	p.hcSocket = sock
+	p.unclaimedMu.Unlock()
+}
+
+func (p *persister) setHCSocketIfEmpty(sock string) string {
+	if p == nil {
+		return ""
+	}
+	p.unclaimedMu.Lock()
+	if p.hcSocket == "" && sock != "" {
+		p.hcSocket = sock
+	}
+	out := p.hcSocket
+	p.unclaimedMu.Unlock()
+	return out
+}
+
+func (p *persister) unclaimedCount() int {
+	if p == nil {
+		return 0
+	}
+	p.unclaimedMu.Lock()
+	n := len(p.unclaimed)
+	p.unclaimedMu.Unlock()
+	return n
+}
+
+func (p *persister) isUnclaimed(id string) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	p.unclaimedMu.Lock()
+	defer p.unclaimedMu.Unlock()
+	for _, e := range p.unclaimed {
+		if e.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *persister) unclaimedSnapshot() []ManifestEntry {
+	if p == nil {
+		return nil
+	}
+	p.unclaimedMu.Lock()
+	out := slices.Clone(p.unclaimed)
+	p.unclaimedMu.Unlock()
+	return out
+}
+
+func (p *persister) unclaimedIDSet() map[string]bool {
+	if p == nil {
+		return nil
+	}
+	p.unclaimedMu.Lock()
+	defer p.unclaimedMu.Unlock()
+	if len(p.unclaimed) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(p.unclaimed))
+	for _, e := range p.unclaimed {
+		out[e.ID] = true
+	}
+	return out
+}
+
+func (p *persister) removeUnclaimedIDs(done map[string]bool) {
+	if p == nil || len(done) == 0 {
+		return
+	}
+	p.unclaimedMu.Lock()
+	kept := p.unclaimed[:0]
+	for _, e := range p.unclaimed {
+		if !done[e.ID] {
+			kept = append(kept, e)
+		}
+	}
+	clear(p.unclaimed[len(kept):])
+	p.unclaimed = kept
+	p.unclaimedMu.Unlock()
 }
 
 func (p *persister) drainKick() {
@@ -123,8 +318,40 @@ func (s *Server) startPersist(socket string) {
 	}
 	if err != nil {
 		log.Printf("ptyd: restore list: %v", err)
-	} else if n > 0 {
-		log.Printf("ptyd: %d terminal(s) of the previous ptyd were left open; offered for restore", n)
+		if prev, readErr := readManifest(p.paths.Manifest); readErr == nil {
+			if prev.HCSocket != "" {
+				p.setHCSocket(prev.HCSocket)
+			} else if hcb, ok := s.backend.(*hcBackend); ok {
+				p.setHCSocket(hcb.resolvedSocketCanonical())
+			}
+			s.mu.Lock()
+			p.unclaimedMu.Lock()
+			p.unclaimedHCSocket = prev.HCSocket
+			seen := make(map[string]bool, len(prev.Terminals))
+			for _, entry := range prev.Terminals {
+				if seen[entry.ID] {
+					continue
+				}
+				seen[entry.ID] = true
+				if s.terms[entry.ID] == nil {
+					p.unclaimed = append(p.unclaimed, entry)
+				}
+			}
+			p.unclaimedMu.Unlock()
+			s.mu.Unlock()
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			log.Printf("ptyd: cannot preserve previous terminal list, persistence disabled: %v", readErr)
+			return
+		} else if hcb, ok := s.backend.(*hcBackend); ok {
+			p.setHCSocket(hcb.resolvedSocketCanonical())
+		}
+	} else {
+		if hcb, ok := s.backend.(*hcBackend); ok {
+			p.setHCSocket(hcb.resolvedSocketCanonical())
+		}
+		if n > 0 {
+			log.Printf("ptyd: %d terminal(s) of the previous ptyd were left open; offered for restore", n)
+		}
 	}
 	s.mu.Lock()
 	s.persist = p
@@ -217,24 +444,71 @@ func (s *Server) writeManifest(p *persister) error {
 	if !ok {
 		return ErrUnavailable
 	}
+	return s.writeManifestEntries(p, entries)
+}
+
+func (s *Server) writeManifestEntries(p *persister, entries []ManifestEntry) error {
+	if unclaimed := p.unclaimedSnapshot(); len(unclaimed) > 0 {
+		seen := make(map[string]bool, len(entries)+len(unclaimed))
+		for _, e := range entries {
+			seen[e.ID] = true
+		}
+		merged := make([]ManifestEntry, 0, len(entries)+len(unclaimed))
+		for _, e := range unclaimed {
+			if seen[e.ID] {
+				continue
+			}
+			seen[e.ID] = true
+			merged = append(merged, e)
+		}
+		entries = append(merged, entries...)
+		sortEntries(entries)
+	}
+	hcSocket := p.getHCSocket()
+	if hcSocket == "" {
+		s.mu.Lock()
+		backend := s.backend
+		s.mu.Unlock()
+		if hcb, ok := backend.(*hcBackend); ok {
+			if resolved := hcb.resolvedSocketCanonical(); resolved != "" {
+				hcSocket = p.setHCSocketIfEmpty(resolved)
+			}
+		}
+	}
 	cur, err := json.Marshal(entries)
 	if err != nil {
 		p.written = false
 		p.lastEntries = nil
+		p.lastHCSocket = ""
 		return err
 	}
-	if p.written && bytes.Equal(cur, p.lastEntries) {
+	if p.written && hcSocket == p.lastHCSocket && bytes.Equal(cur, p.lastEntries) {
 		return nil
 	}
-	f := manifestFile{Version: 1, PID: os.Getpid(), Saved: time.Now().UTC(), Terminals: entries}
+	f := manifestFile{Version: 1, PID: os.Getpid(), Saved: time.Now().UTC(), HCSocket: hcSocket, Terminals: entries}
 	if err := writeAtomic(p.paths.Manifest, f); err != nil {
 		p.written = false
 		p.lastEntries = nil
+		p.lastHCSocket = ""
 		return err
 	}
 	p.written = true
 	p.lastEntries = cur
+	p.lastHCSocket = hcSocket
 	return nil
+}
+
+// flushDetachManifest synchronously writes the frozen live terminal snapshot
+// during CloseDetach after persistLoop has exited (stopPersist), bypassing
+// liveEntries()'s s.closed gate while preserving p.unclaimed and dedup state.
+func (s *Server) flushDetachManifest(terms []*terminal) error {
+	s.mu.Lock()
+	p := s.persist
+	s.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	return s.writeManifestEntries(p, entriesFromTerminals(terms))
 }
 
 // flushPersist makes an Agent→shell transition durable before its wrapper
@@ -281,7 +555,8 @@ func (t *terminal) manifestEntry() (ManifestEntry, bool) {
 		AgentOwnerPID:   t.agentOwnerPID,
 		AgentOwnerStart: t.agentOwnerStart,
 		Created:         t.meta.Created,
-		Creator:    t.meta.Creator,
+		Creator:         t.meta.Creator,
+		ShellEnv:        sanitizeManifestShellEnv(t.shellEnv),
 	}
 	pid := t.meta.PID
 	osc := t.oscCwd
@@ -296,20 +571,32 @@ func (t *terminal) manifestEntry() (ManifestEntry, bool) {
 	return entry, true
 }
 
-// liveEntries lists the terminals still running; false once closing.
-func (s *Server) liveEntries() ([]ManifestEntry, bool) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, false
+func sanitizeManifestShellEnv(env []string) []string {
+	if len(env) == 0 {
+		return nil
 	}
-	terms := make([]*terminal, 0, len(s.terms))
-	for _, t := range s.terms {
-		if !t.removing {
-			terms = append(terms, t)
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || key == "" {
+			continue
 		}
+		upper := strings.ToUpper(key)
+		if strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") ||
+			strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "PASSWD") ||
+			strings.Contains(upper, "COOKIE") || strings.Contains(upper, "CREDENTIAL") ||
+			strings.HasSuffix(upper, "_KEY") || upper == "API_KEY" {
+			continue
+		}
+		out = append(out, kv)
 	}
-	s.mu.Unlock()
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func entriesFromTerminals(terms []*terminal) []ManifestEntry {
 	out := make([]ManifestEntry, 0, len(terms))
 	for _, t := range terms {
 		if entry, ok := t.manifestEntry(); ok {
@@ -322,7 +609,24 @@ func (s *Server) liveEntries() ([]ManifestEntry, bool) {
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, true
+	return out
+}
+
+// liveEntries lists the terminals still running; false once closing.
+func (s *Server) liveEntries() ([]ManifestEntry, bool) {
+	s.mu.Lock()
+	if s.closed && !s.detaching {
+		s.mu.Unlock()
+		return nil, false
+	}
+	terms := make([]*terminal, 0, len(s.terms))
+	for _, t := range s.terms {
+		if !t.removing {
+			terms = append(terms, t)
+		}
+	}
+	s.mu.Unlock()
+	return entriesFromTerminals(terms), true
 }
 
 func sortEntries(list []ManifestEntry) {

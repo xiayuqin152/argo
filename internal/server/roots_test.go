@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,11 @@ func TestAppendProjectRootIdentityAndSharedAuthorization(t *testing.T) {
 	e.api(http.MethodPost, "/api/projects/p/roots", map[string]any{"path": selected + "/./"}, &result)
 	wantRoots := append([]workspace.Root{}, p.Roots...)
 	for i := 0; i < 3; i++ {
-		wantRoots[i].Name = wantRoots[i].Path // current, ambiguous checkout labels
+		// The checkout is live. All aliases see its current Git metadata,
+		// while their persisted spellings remain distinct context identities.
+		wantRoots[i].Name = wantRoots[i].Path
+		wantRoots[i].Kind = "repo"
+		wantRoots[i].Repo = repo
 	}
 	if result.SelectedRoot != selected || result.ID != p.ID || result.Path != p.Path || len(result.Roots) != len(p.Roots)+1 || !reflect.DeepEqual(result.Roots[:len(p.Roots)], wantRoots) || !reflect.DeepEqual(result.HiddenTasks, p.HiddenTasks) {
 		t.Fatalf("response: %+v", result)
@@ -71,6 +76,15 @@ func TestAppendProjectRootIdentityAndSharedAuthorization(t *testing.T) {
 		if hit.SelectedRoot != tc.want || !reflect.DeepEqual(hit.Project, result.Project) {
 			t.Fatalf("identity %q: %+v", tc.path, hit)
 		}
+	}
+	if _, _, err := e.s.WS.AddProjectRoots(p.ID, []string{newAlias, nested}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("adding a new root to a read-only store: %v", err)
+	}
+	if info, err := os.Stat(filepath.Dir(file)); err != nil || info.Mode().Perm() != 0500 {
+		t.Fatalf("read-only permissions changed: %v %v", info, err)
+	}
+	if current, err := e.s.WS.GetProject(p.ID); err != nil || !reflect.DeepEqual(current, result.Project) {
+		t.Fatalf("failed append changed the project: %+v %v", current, err)
 	}
 	after, _ := os.ReadFile(file)
 	if !bytes.Equal(disk, after) || bytes.Contains(after, []byte("selectedRoot")) {

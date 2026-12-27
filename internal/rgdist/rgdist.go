@@ -29,10 +29,17 @@ type Release struct {
 	SHA256 string
 }
 
-// Releases is keyed by GOARCH; tests replace URLBase and entries.
-var Releases = map[string]Release{
-	"amd64": {Triple: "x86_64-unknown-linux-musl", SHA256: "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c"},
-	"arm64": {Triple: "aarch64-unknown-linux-musl", SHA256: "800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915"},
+// Releases holds this OS's pinned builds, keyed by GOARCH.
+var Releases = releasesFor(runtime.GOOS)
+
+func releasesFor(goos string) map[string]Release {
+	if goos != "linux" {
+		return nil
+	}
+	return map[string]Release{
+		"amd64": {Triple: "x86_64-unknown-linux-musl", SHA256: "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c"},
+		"arm64": {Triple: "aarch64-unknown-linux-musl", SHA256: "800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915"},
+	}
 }
 
 // URLBase is where the release tarballs live.
@@ -48,7 +55,7 @@ func Tarball(r Release) string { return "ripgrep-" + Version + "-" + r.Triple + 
 func For(goarch string) (Release, error) {
 	r, ok := Releases[goarch]
 	if !ok {
-		return Release{}, fmt.Errorf("ripgrep %s 没有 linux/%s 的固定版本，请自行安装 rg", Version, goarch)
+		return Release{}, fmt.Errorf("Argo 未提供 %s/%s 的 ripgrep %s 安装包，请自行安装 ripgrep 并将 rg 加入 PATH", runtime.GOOS, goarch, Version)
 	}
 	return r, nil
 }

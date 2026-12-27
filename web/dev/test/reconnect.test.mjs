@@ -111,7 +111,7 @@ class FakeSocket {
   static OPEN = 1; static CONNECTING = 0; static CLOSED = 3;
   constructor(url) { this.url = url; this.readyState = FakeSocket.CONNECTING; FakeSocket.all.push(this); }
   open() { if (this.readyState === FakeSocket.CLOSED) return; this.readyState = FakeSocket.OPEN; this.onopen?.(); }
-  fail(code = 1006) { if (this.readyState === FakeSocket.CLOSED) return; this.readyState = FakeSocket.CLOSED; this.onclose?.({ code }); }
+  fail(code = 1006, reason = '') { if (this.readyState === FakeSocket.CLOSED) return; this.readyState = FakeSocket.CLOSED; this.onclose?.({ code, reason }); }
   close() { this.readyState = FakeSocket.CLOSED; }
   send() {}
 }
@@ -651,3 +651,24 @@ test('a core feed of the window socket (the Agent events, OR-014) drives the sta
   api.coreFeedState(feed, false);
   assert.equal(api.connection(), 'ok', 'a feed that left no longer counts');
 });
+
+test('LiveSocket: 1001 terminal closed after open triggers one-shot 150ms fast handoff without spending budget, and terminalIoPath includes epoch only with since', async () => {
+  const api = await apiModule();
+  assert.equal(api.terminalIoPath('t1'), '/api/terminals/t1/io?flow=1');
+  assert.equal(api.terminalIoPath('t1', null, 'ep-1'), '/api/terminals/t1/io?flow=1');
+  assert.equal(api.terminalIoPath('t1', 42, 'ep-1'), '/api/terminals/t1/io?flow=1&since=42&epoch=ep-1');
+
+  const s = new api.LiveSocket('/api/terminals/t1/io?flow=1', { client: hostClient('self'), core: true });
+  FakeSocket.all.at(-1).open();
+  FakeSocket.all.at(-1).fail(1001, 'terminal closed');
+  assert.equal(s.cycle.failures, 0, 'handoff 1001 does not spend the 3-attempt failure budget');
+  assert.equal(s.nextDelay, 150);
+  advance(150);
+  assert.equal(FakeSocket.all.length, 2, 'reconnects after 150ms');
+  FakeSocket.all.at(-1).open();
+  // Immediate second 1001 before STABLE_CONNECTION_MS enters normal backoff (no infinite 150ms loop).
+  FakeSocket.all.at(-1).fail(1001, 'terminal closed');
+  assert.equal(s.cycle.failures, 1);
+  assert.equal(s.nextDelay, 1000);
+});
+

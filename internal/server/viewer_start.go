@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log"
+	"slices"
 	"time"
 
 	"loom/internal/agent/model"
@@ -33,46 +35,111 @@ func (c *cliReadyClock) started(at time.Time) {
 	}
 }
 
-// Persist the opening message with the existing queue before waiting.
-// A timeout leaves the queue held, so failure never becomes permission to type.
-func (s *Server) holdViewerStart(term string, m model.Manifest, prompt string) error {
-	q, err := s.queue.get(m.ID)
-	if err != nil {
-		return err
-	}
+func openingPromptID(run string) string { return "opening-" + run }
+
+func (it queueItem) hasContent() bool { return it.Text != "" || len(it.Images) > 0 }
+
+// beginStart holds the queue and saves any opening prompt before ptyd publishes the terminal.
+func (q *runQueue) beginStart(run string, opening queueItem) error {
+	_, err := q.beginStartLaunch(run, "", opening)
+	return err
+}
+
+// beginStartLaunch holds the queue, saves any opening prompt before ptyd
+// publishes the terminal, cancels any prior launch's readiness watcher, and
+// returns the bound startup generation for launch.
+func (q *runQueue) beginStartLaunch(run, launch string, opening queueItem) (uint64, error) {
 	q.mu.Lock()
+	// Pending worktree launches keep their run ID when a failed launch is retried.
+	id := openingPromptID(run)
+	if opening.hasContent() && !q.doc.OpeningWithdrawn && indexOf(q.doc.Items, id) < 0 && !slices.Contains(q.doc.Sent, id) && !q.isHiddenID(id) {
+		opening.ID, opening.Created = id, time.Now().UTC()
+		if err := q.appendItem(run, opening); err != nil {
+			q.mu.Unlock()
+			return 0, err
+		}
+	}
+	prevCancel := q.startCancel
+	q.startCancel = nil
+	q.startGen++
+	gen := q.startGen
 	q.starting = true
 	q.startWaitDone = false
+	q.startLaunch = launch
+	q.startReady = false
 	q.mu.Unlock()
-	s.queue.release(m.ID, q)
-	if prompt != "" {
-		if _, err := s.Deliver(m.ID, prompt, DeliverOptions{Submit: true, Source: "quick-command", When: "queue"}); err != nil {
-			return err
-		}
+	if prevCancel != nil {
+		prevCancel()
+	}
+	return gen, nil
+}
+
+func (q *runQueue) finishStart(ready bool) {
+	q.mu.Lock()
+	gen := q.startGen
+	q.mu.Unlock()
+	q.finishStartGen(gen, ready)
+}
+
+func (q *runQueue) finishStartGen(gen uint64, ready bool) bool {
+	q.mu.Lock()
+	if q.startGen != gen {
+		q.mu.Unlock()
+		return false
+	}
+	prevCancel := q.startCancel
+	q.startCancel = nil
+	if ready {
+		q.starting = false
+		q.startReady = true
+	}
+	q.startWaitDone = q.starting
+	q.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	return true
+}
+
+// A failed wait keeps the queue held until the delivery loop sees readiness.
+func (s *Server) watchQueueStart(term string, m model.Manifest, q *runQueue, opening bool) {
+	q.mu.Lock()
+	gen := q.startGen
+	if q.startLaunch == "" && m.LaunchID != "" {
+		q.startLaunch = m.LaunchID
+	}
+	q.mu.Unlock()
+	s.watchQueueStartGen(term, m, q, opening, gen)
+}
+
+func (s *Server) watchQueueStartGen(term string, m model.Manifest, q *runQueue, opening bool, gen uint64) {
+	ctx, cancel := context.WithCancel(s.launchContext())
+	q.mu.Lock()
+	if q.startGen != gen || !q.starting {
+		q.mu.Unlock()
+		cancel()
+		return
+	}
+	prevCancel := q.startCancel
+	q.startCancel = cancel
+	q.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
 	}
 	s.goBG(func() {
-		if err := s.waitReady(s.ctx, term, m); err != nil {
-			log.Printf("viewer launch %s: %v; queued messages retained", m.ID, err)
-			if q, qerr := s.queue.get(m.ID); qerr == nil {
-				q.mu.Lock()
-				if q.starting {
-					q.startWaitDone = true
-				}
-				q.mu.Unlock()
-				s.queue.release(m.ID, q)
-			}
+		defer cancel()
+		err := s.waitReady(ctx, term, m, opening)
+		if !q.finishStartGen(gen, err == nil) {
 			return
 		}
-		if q, err := s.queue.get(m.ID); err == nil {
-			q.mu.Lock()
-			q.starting = false
-			q.startWaitDone = false
-			q.mu.Unlock()
-			s.queue.release(m.ID, q)
+		if err != nil {
+			log.Printf("agent launch %s: %v; queued messages retained", m.ID, err)
+			return
 		}
-		s.queue.kick(m.ID)
+		if s.queue != nil {
+			s.queue.kick(m.ID)
+		}
 	})
-	return nil
 }
 
 // viewerIntent is checked before a caller records a run or ends an old CLI.
@@ -84,18 +151,4 @@ func (s *Server) viewerIntent(engine string, requested bool) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// All protected launches already hold the existing queue in launchAgent.
-// First instructions (including paste-only forks) persist before readiness.
-func (s *Server) launchFirst(term, source string, m model.Manifest, text string, submit, protected bool) error {
-	if text == "" {
-		return nil
-	}
-	if protected {
-		_, err := s.Deliver(m.ID, text, DeliverOptions{Submit: submit, Source: source, When: "queue"})
-		return err
-	}
-	s.goBG(func() { s.deliverFirstFrom(term, source, m, text, submit) })
-	return nil
 }

@@ -8,9 +8,9 @@ import { sizeText } from './checkpoints-model.js';
 // Display order and grouping; an id the server adds later goes to the end of
 // the last group under its own id, never dropped.
 export const GROUPS = [
-  { title: '你产生的内容', ids: ['uploads', 'downloads', 'notes', 'checkpoints', 'sessions', 'ledger', 'worktrees'] },
+  { title: '你产生的内容', ids: ['uploads', 'downloads', 'notes', 'checkpoints', 'sessions', 'tasks', 'ledger', 'worktrees'] },
   { title: '缓存与日志', ids: ['usage', 'layouts', 'logs', 'diag', 'purge'] },
-  { title: '程序与设置', ids: ['programs', 'editor', 'editorData', 'legacyBrowser', 'other', 'otherData'] },
+  { title: '程序与设置', ids: ['programs', 'backups', 'editor', 'editorData', 'legacyBrowser', 'other', 'otherData'] },
 ];
 
 const ITEMS = {
@@ -19,6 +19,7 @@ const ITEMS = {
   notes: ['审阅笔记', '审阅里写的评论和回复；在审阅里逐条删除'],
   checkpoints: ['检查点记录', '检查点的清单和备注；快照本身在各仓库的 refs/argo/checkpoints/ 下，在「检查点」里统计和清理'],
   sessions: ['Agent 运行记录', '每个 Agent 的启动参数、状态和排队消息'],
+  tasks: ['后台任务记录', '每次后台任务的执行元数据、事件流与报告（可用 argo task du 查看明细）'],
   ledger: ['需求记录', 'Leader Agent 记下的需求条目'],
   worktrees: ['任务工作树', '这是你的代码，不在这里统计；在「工作树管理」里查看和删除'],
   usage: ['用量缓存', '从 Claude/Codex 原生 transcript 汇总的 Token 用量'],
@@ -27,14 +28,15 @@ const ITEMS = {
   diag: ['性能诊断报告', '「发送性能诊断」保存的报告'],
   purge: ['内部数据清理记录', '内部域名数据清理每次的结果'],
   programs: ['Argo 程序', '已安装的 Argo 版本'],
-  editor: ['内嵌 VS Code', 'VS Code 服务端程序'],
-  editorData: ['VS Code 扩展与用户数据', '扩展、编辑器设置和窗口状态'],
+  backups: ['状态滚动备份', '配置与用户状态的自动滚动快照（用于异常恢复与版本回退）'],
+  editor: ['旧版编辑器', '旧版 Argo 下载的编辑器程序'],
+  editorData: ['旧版编辑器扩展与用户数据', '扩展、编辑器设置和窗口状态'],
   legacyBrowser: ['旧版浏览器数据', '旧版本在这台远程上运行 Chromium 时留下的程序和配置（含 Cookie）；当前版本不再读写，可手动删除'],
   other: ['设置与其他状态', '工作区、布局、常用命令、通知目标等设置'],
   otherData: ['其他程序数据', ''],
 };
 
-const PER = { workspace: '每个工作区', repo: '每个仓库', log: '每个日志' };
+const PER = { workspace: '每个工作区', repo: '每个仓库', log: '每个日志', reason: '每类触发原因' };
 
 // keepText words a retention rule ({days, newest, limit, maxBytes, files, per}).
 export function keepText(id, keep = {}) {

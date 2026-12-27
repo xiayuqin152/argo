@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -27,24 +26,19 @@ type message struct {
 }
 
 type reply struct {
-	Type      string        `json:"type"`
-	RequestID string        `json:"requestID,omitempty"`
-	HostID    string        `json:"hostID,omitempty"`
-	OK        bool          `json:"ok"`
-	Message   string        `json:"message,omitempty"`
-	Editor    *editorInfo   `json:"editor,omitempty"`
-	Cookie    *editorCookie `json:"cookie,omitempty"`
+	Type      string `json:"type"`
+	RequestID string `json:"requestID,omitempty"`
+	HostID    string `json:"hostID,omitempty"`
+	OK        bool   `json:"ok"`
+	Message   string `json:"message,omitempty"`
 }
 
 type session struct {
 	conn   *websocket.Conn
 	origin string
-	wmu    sync.Mutex
 }
 
 func (s *session) send(v reply) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	b, err := json.Marshal(v)
@@ -99,36 +93,15 @@ func (d *Router) register(w http.ResponseWriter, r *http.Request) {
 		}
 		m.HostID = strings.ToLower(m.HostID)
 		out := reply{Type: "result", RequestID: m.RequestID, HostID: m.HostID}
-		if m.Op == "editor" {
-			rt, err := d.owned(s, m.HostID)
-			if err == nil {
-				_, err = d.editor(rt, false) // the credential is delivered only to this connection
-			}
-			out.OK = err == nil
-			if err != nil {
-				out.Message = err.Error()
-			}
+		if err := d.apply(s, m); err != nil {
+			out.Message = err.Error()
 		} else {
-			err := d.apply(s, m)
-			out.OK = err == nil
-			if err != nil {
-				out.Message = err.Error()
-			}
+			out.OK = true
 		}
 		if err := s.send(out); err != nil {
 			return
 		}
 	}
-}
-
-func (d *Router) owned(s *session, id string) (*route, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	rt := d.hosts[id]
-	if rt == nil || rt.owner != s {
-		return nil, errors.New("宿主未在此原生会话中登记")
-	}
-	return rt, nil
 }
 
 func (d *Router) apply(s *session, m message) error {

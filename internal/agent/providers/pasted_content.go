@@ -8,6 +8,43 @@ import (
 
 const pastedContentOpenPrefix = "<pasted_content"
 
+// markdownFence carries a fenced code block across adjacent text chunks.
+type markdownFence struct {
+	marker byte
+	length int
+}
+
+func (f *markdownFence) scan(text string) {
+	if f.marker == 0 && !strings.Contains(text, "```") && !strings.Contains(text, "~~~") {
+		return
+	}
+	for i := 0; i < len(text); {
+		if f.marker != 0 {
+			if end, ok := isFenceClose(text, i, f.marker, f.length); ok {
+				*f = markdownFence{}
+				i = end
+				continue
+			}
+		} else if marker, length, end, ok := parseFenceOpen(text, i); ok {
+			*f = markdownFence{marker, length}
+			i = end
+			continue
+		}
+		nl := strings.IndexByte(text[i:], '\n')
+		if nl < 0 {
+			break
+		}
+		i += nl + 1
+	}
+}
+
+func markdownIndentedCode(text string) bool {
+	// Inspect the indentation of the first nonblank line before trimming it.
+	leading := text[:len(text)-len(strings.TrimLeft(text, " \t\r\n"))]
+	indent := leading[strings.LastIndexByte(leading, '\n')+1:]
+	return strings.HasPrefix(indent, "    ") || strings.ContainsRune(indent, '\t')
+}
+
 // UnwrapPastedContent strips Claude Code's paired <pasted_content ...>...</pasted_content ...>
 // JSONL wrapper tags outside Markdown fenced code blocks and inline backtick
 // spans. It returns text unchanged with zero allocations when "<pasted_content"

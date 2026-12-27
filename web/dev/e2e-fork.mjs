@@ -223,7 +223,7 @@ try {
 
   console.log('3. 会话页：源 Agent 下列出「分叉自 <标题>」的子项');
   const f1run = log[0].run;
-  const sourceTeam = `.agent-session-pane[data-run="${run}"][data-view="team"]`;
+  const sourceTeam = `.agent-session-body[data-run="${run}"]`;
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
   await until(`document.querySelector('${sourceTeam} .fork-sec [role=listitem]')`, '源 Agent 会话页列出一项分叉');
   ok((await ev(`document.querySelector('${sourceTeam} .fork-sec [role=listitem]').textContent`)).includes('分叉自 修复登录超时'), '子项显示「分叉自 修复登录超时」');
@@ -261,7 +261,7 @@ try {
 
   console.log('5. Agent 会话标签：分叉按钮、分叉列表；其他引擎（traex）放到新标签');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
-  const team1 = `.agent-session-pane[data-run="${run}"][data-view="team"]`;
+  const team1 = `.agent-session-body[data-run="${run}"]`;
   await until(`document.querySelector('${team1} .fork-drawer-btn')`, '会话标签里有「分叉…」');
   await until(`document.querySelectorAll('${team1} .fork-sec [role=listitem]').length === 2`, '会话标签列出 2 个分叉');
   ok(await ev(`[...document.querySelectorAll('${team1} .fork-sec [role=listitem] .sub')].every((x) => x.textContent === '分叉自 修复登录超时')`), '分叉项显示「分叉自 修复登录超时」');
@@ -288,7 +288,7 @@ try {
 
   console.log('7. 分叉的会话标签：「分叉自 <标题>」可回到源 Agent');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(f1run)})`);
-  const forkTeam = `.agent-session-pane[data-run="${f1run}"][data-view="team"]`;
+  const forkTeam = `.agent-session-body[data-run="${f1run}"]`;
   await until(`document.querySelector('${forkTeam} .fork-src')?.textContent === '分叉自 修复登录超时'`, '分叉的会话标签显示来源');
   await click(q(`${forkTeam} .fork-src`));
   await until(`document.querySelectorAll('${sourceTeam} .fork-sec [role=listitem]').length === 4`, '点来源回到源 Agent 的会话标签（列出 4 个分叉）');
@@ -424,14 +424,14 @@ try {
 
   console.log('14. FT34-04 已交接的源 Agent：侧栏灰显、窗格头提示、发消息前确认');
   const row2 = `document.querySelector('[data-id="agent:${src2.id}"]')`;
-  await until(`(${row2})?.classList.contains('handed') && (${row2}).querySelector('.agent-handed').textContent === '已交接给 codex'`, '侧栏行灰显并写「已交接给 codex」');
-  await until(`__loom.term.paneOf(${JSON.stringify(src2.id)}).tagEl.textContent.startsWith('已交接给 codex')`, '窗格头写已交接');
-  await shot('handed');
+  await until(`(${row2})?.classList.contains('handed') && (${row2}).title.includes('已交接给 codex') && (${row2}).getAttribute('aria-label').includes('已交接给 codex')`, '侧栏行灰显并写「已交接给 codex」');
   const focusSrc2 = async () => {
     await ev(`__loom.term.focusTerminal(${JSON.stringify(src2.id)})`);
     await until(`document.activeElement?.classList.contains('xterm-helper-textarea') && document.activeElement.closest('.pane')?.dataset.term === ${JSON.stringify(src2.id)}`, '源 Agent 终端有焦点');
   };
   await focusSrc2();
+  await until(`__loom.term.paneOf(${JSON.stringify(src2.id)}).tagEl.textContent.startsWith('已交接给 codex')`, '窗格头写已交接');
+  await shot('handed');
   await type('zz1');
   await until(byText('.dialog footer .btn', '仍要发送'), '在终端里输入先弹确认');
   await click(byText('.dialog footer .btn', '取消'));
@@ -465,20 +465,26 @@ try {
   await until(handoffPicked, 'toast 打开分叉对话框并预选交接摘要');
   await shot('switch-cli');
   await key('Escape');
+  await until(`!document.querySelector('.dialog #fork-prompt')`, '关闭分叉对话框');
+  if (await ev(`!!document.querySelector('.dialog')`)) await key('Escape');
   await until(`!document.querySelector('.dialog')`, '关闭对话框');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run3)})`);
-  const team3 = `.agent-session-pane[data-run="${run3}"][data-view="team"]`;
+  const team3 = `.agent-session-body[data-run="${run3}"]`;
   await until(`[...document.querySelectorAll('${team3} .dr-resume .btn')].map((b) => b.textContent).join('|') === '续跑|换 CLI 接着做…'`, '出错条有「续跑」和「换 CLI 接着做…」');
   await apiPost(`/__mock/terminals/${src3.id}/exit`, {});
   await until(`[...document.querySelectorAll('${team3} .dr-resume .btn')].map((b) => b.textContent).join('|') === '换 CLI 接着做…'`, 'CLI 退出后只剩「换 CLI 接着做…」');
   await click(byText(`${team3} .dr-resume .btn`, '换 CLI 接着做…'));
   await until(handoffPicked, '出错条打开分叉对话框并预选交接摘要');
   await key('Escape');
-  await until(`!document.querySelector('.dialog')`, '关闭对话框');
+  await until(`!document.querySelector('.dialog #fork-prompt')`, '关闭分叉对话框');
+  await key('Escape');
+  await until(`!document.querySelector('.dialog')`, '关闭会话信息对话框');
   const t3 = await apiGet(`/api/terminals/${src3.id}`);
   ok(await ev(`window.loom.attention({ hostID: __loom.activeHostID(), ws: ${JSON.stringify(wsId)}, run: ${JSON.stringify(run3)}, terminal: ${JSON.stringify(src3.id)}, action: 'fork' })`) === true && !!t3, '通知动作（action fork）定位后返回');
   await until(handoffPicked, '通知动作打开分叉对话框并预选交接摘要');
   await key('Escape');
+  await until(`!document.querySelector('.dialog #fork-prompt')`, '关闭分叉对话框');
+  if (await ev(`!!document.querySelector('.dialog')`)) await key('Escape');
   await until(`!document.querySelector('.dialog')`, '关闭对话框');
 
   console.log('16. FT44-03 缓存过期的长上下文：发送按钮旁一行提示，每次闲置一次，可「精简重开…」');
@@ -524,7 +530,7 @@ try {
   // FT149-03: 会话信息 says what the latest resume re-cached (loomd's usage.recache).
   await apiPost(`/__mock/agents/${run4}/usage`, { recache: { at: new Date().toISOString(), idleSeconds: 7205, tokens: 480240, expired: true, usd: 1.8009 } });
   await ev(`__loom.agents.openDrawer(${JSON.stringify(run4)})`);
-  await until(`[...document.querySelectorAll('.agent-session-pane[data-run="${run4}"] .dr-usage .ur')].some((r) => r.textContent === '恢复这次恢复约需重新缓存 48万 token（闲置 2 小时，约 $1.80）')`, '会话信息写明这次恢复约需重新缓存多少');
+  await until(`[...document.querySelectorAll('.agent-session-body[data-run="${run4}"] .dr-usage .ur')].some((r) => r.textContent === '恢复这次恢复约需重新缓存 48万 token（闲置 2 小时，约 $1.80）')`, '会话信息写明这次恢复约需重新缓存多少');
   ok(true, '会话信息：这次恢复约需重新缓存 48万 token（闲置 2 小时，约 $1.80）');
 } catch (e) {
   failed = e;

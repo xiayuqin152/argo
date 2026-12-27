@@ -8,9 +8,12 @@ import LoomKit
 final class FileTransferCenter {
     static let shared = FileTransferCenter()
 
+    typealias AlertPresenter = @MainActor (NSAlert, UUID) async -> NSApplication.ModalResponse
+
     private struct Connection {
         var endpoint: FileTransferEndpoint
         var supported: Bool
+        var generation: UInt64
     }
     private struct Active {
         var source: UUID
@@ -18,26 +21,29 @@ final class FileTransferCenter {
         var task: Task<Void, Never>
     }
     private var connections: [UUID: Connection] = [:]
+    private var nextGeneration: UInt64 = 0
     private var offers: [UUID: FileDragOffer] = [:]
     private var active: [UUID: Active] = [:]
 
     func connect(_ host: UUID, port: Int, token: String, supported: Bool) {
         disconnect(host)
         guard let endpoint = try? FileTransferEndpoint(port: port, token: token) else { return }
-        connections[host] = Connection(endpoint: endpoint, supported: supported)
+        nextGeneration &+= 1
+        connections[host] = Connection(endpoint: endpoint, supported: supported, generation: nextGeneration)
     }
 
     func disconnect(_ host: UUID) {
         connections.removeValue(forKey: host)
+        confirming.removeValue(forKey: host)
         offers = offers.filter { $0.value.host != host && $0.value.valid() }
         for item in active.values where item.source == host || item.target == host { item.task.cancel() }
     }
 
-    func handle(_ type: String, body: [String: Any], host: UUID, reply: @escaping ([String: Any]) -> Void) {
+    func handle(_ type: String, body: [String: Any], host: UUID?, reply: @escaping ([String: Any]) -> Void) {
         switch type {
         case "fileDrag":
             offers = offers.filter { $0.value.valid() }
-            guard connections[host] != nil, let id = (body["drag"] as? String).flatMap(UUID.init(uuidString:)),
+            guard let host, connections[host] != nil, let id = (body["drag"] as? String).flatMap(UUID.init(uuidString:)),
                   let objects = body["files"] as? [[String: Any]],
                   let data = try? JSONSerialization.data(withJSONObject: objects),
                   let files = try? JSONDecoder().decode([RemoteTransferFile].self, from: data),
@@ -51,6 +57,10 @@ final class FileTransferCenter {
                 var message = message
                 message["id"] = id.uuidString.lowercased()
                 reply(message)
+            }
+            guard let host else {
+                send(["phase": "error", "error": "目标主机不可用或已移除，请重新拖拽"])
+                return
             }
             guard let sourceID = (body["source"] as? String).flatMap(UUID.init(uuidString:)),
                   let drag = (body["drag"] as? String).flatMap(UUID.init(uuidString:)),
@@ -87,16 +97,16 @@ final class FileTransferCenter {
             }
             active[id] = Active(source: sourceID, target: host, task: task)
         case "fileTransferCancel":
-            if let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let job = active[id], job.target == host {
+            if let host, let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let job = active[id], job.target == host {
                 job.task.cancel()
             }
         default: break
         }
     }
 
-    /// Hosts with a 「下载到 Mac」 confirmation on screen: a page cannot stack
-    /// up dialogs by posting fileDownload again (BG75-01).
-    private var confirming: Set<UUID> = []
+    /// Hosts with a 「下载到 Mac」 or 「上传到远程」 confirmation on screen: a page
+    /// cannot stack up dialogs by posting again (BG75-01).
+    private var confirming: [UUID: UUID] = [:]
 
     /// FT3-02 「下载到 Mac」：下载消息中 host 指定的文件。Nothing is
     /// written until the user confirms on the Mac (the page alone cannot
@@ -104,8 +114,10 @@ final class FileTransferCenter {
     /// an executable one is not selected in Finder. With `dir` (FT131-03) the
     /// path is a directory saved as one zip; the sheet shows the confirmed
     /// numbers and the reply says how many entries loomd skipped.
-    func download(_ body: [String: Any], host: UUID?, hostName: String, window: NSWindow?, reply: @escaping ([String: Any]) -> Void) {
-        guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)) else { return }
+    func download(_ body: [String: Any], host: UUID?, hostName: String,
+                  presentAlert: AlertPresenter?,
+                  reply: @escaping ([String: Any]) -> Void) {
+        guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), active[id] == nil else { return }
         let send: ([String: Any]) -> Void = { message in
             var message = message
             message["id"] = id.uuidString.lowercased()
@@ -135,8 +147,8 @@ final class FileTransferCenter {
             send(["phase": "error", "error": "找不到 Mac 的「下载」文件夹"])
             return
         }
-        guard let window, !confirming.contains(host) else {
-            send(["phase": "error", "error": window == nil ? "Argo 窗口不可用，无法确认下载" : "上一个下载还在等你在 Mac 上确认"])
+        guard let presentAlert, confirming[host] == nil else {
+            send(["phase": "error", "error": presentAlert == nil ? "Argo 窗口不可用，无法确认下载" : "上一个下载还在等你在 Mac 上确认"])
             return
         }
         let prompt = limits.map { MacFileDownload.directoryPrompt(for: name, host: hostName, limits: $0) } ?? MacFileDownload.prompt(for: name, host: hostName)
@@ -146,29 +158,44 @@ final class FileTransferCenter {
         alert.informativeText = prompt.message
         alert.addButton(withTitle: prompt.confirm)
         alert.addButton(withTitle: "取消")
-        confirming.insert(host)
-        alert.beginSheetModal(for: window) { [weak self] answer in
-            Task { @MainActor in
-                self?.confirming.remove(host)
-                guard answer == .alertFirstButtonReturn else {
-                    send(["phase": "cancelled"])
-                    return
-                }
-                do {
-                    var skipped = 0
-                    let saved: URL
-                    if let limits {
-                        (saved, skipped) = try await MacFileDownload.saveDirectory(file, limits: limits, from: connection.endpoint, into: downloads)
-                    } else {
-                        saved = try await MacFileDownload.save(file, from: connection.endpoint, into: downloads)
+        let generation = connection.generation
+        confirming[host] = id
+        let task = Task { @MainActor [weak self] in
+            defer { self?.active.removeValue(forKey: id) }
+            let answer: NSApplication.ModalResponse
+            do {
+                defer {
+                    if self?.confirming[host] == id {
+                        self?.confirming.removeValue(forKey: host)
                     }
-                    if prompt.reveal { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
-                    send(["phase": "done", "name": saved.lastPathComponent, "revealed": prompt.reveal, "skipped": skipped])
-                } catch {
-                    send(["phase": "error", "error": error.localizedDescription])
                 }
+                answer = await presentAlert(alert, host)
+            }
+            guard let self else { return }
+            guard !Task.isCancelled, answer == .alertFirstButtonReturn else {
+                send(["phase": "cancelled"])
+                return
+            }
+            guard let current = self.connections[host], current.generation == generation, current.supported else {
+                send(["phase": "error", "error": "主机已断开或重新连接，请重新下载"])
+                return
+            }
+            do {
+                var skipped = 0
+                let saved: URL
+                if let limits {
+                    (saved, skipped) = try await MacFileDownload.saveDirectory(file, limits: limits, from: current.endpoint, into: downloads)
+                } else {
+                    saved = try await MacFileDownload.save(file, from: current.endpoint, into: downloads)
+                }
+                try Task.checkCancellation()
+                if prompt.reveal { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                send(["phase": "done", "name": saved.lastPathComponent, "revealed": prompt.reveal, "skipped": skipped])
+            } catch {
+                send(["phase": "error", "error": Task.isCancelled ? "已取消下载" : error.localizedDescription])
             }
         }
+        active[id] = Active(source: host, target: host, task: task)
     }
 
     /// FT59-07: a Mac path pasted as text into a remote host's terminal. The
@@ -193,8 +220,11 @@ final class FileTransferCenter {
     /// checked again (it may have changed since the paste) and nothing leaves
     /// the Mac until the user confirms on the Mac: the page alone cannot send
     /// a Mac file (as BG75-01 for downloads).
-    func uploadPastedPath(_ body: [String: Any], host: UUID?, isLocal: Bool, hostName: String, window: NSWindow?, reply: @escaping ([String: Any]) -> Void) {
-        guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), let asked = body["path"] as? String else { return }
+    func uploadPastedPath(_ body: [String: Any], host: UUID?, isLocal: Bool, hostName: String,
+                          presentAlert: AlertPresenter?,
+                          reply: @escaping ([String: Any]) -> Void) {
+        guard let id = (body["id"] as? String).flatMap(UUID.init(uuidString:)), active[id] == nil,
+              let asked = body["path"] as? String else { return }
         let send: ([String: Any]) -> Void = { message in
             var message = message
             message["id"] = id.uuidString.lowercased()
@@ -217,8 +247,8 @@ final class FileTransferCenter {
             send(["phase": "error", "error": "「\(stat.name)」超过 50 MiB，没有上传"])
             return
         }
-        guard let window, !confirming.contains(host) else {
-            send(["phase": "error", "error": window == nil ? "Argo 窗口不可用，无法确认上传" : "上一个确认还在等你在 Mac 上处理"])
+        guard let presentAlert, confirming[host] == nil else {
+            send(["phase": "error", "error": presentAlert == nil ? "Argo 窗口不可用，无法确认上传" : "上一个确认还在等你在 Mac 上处理"])
             return
         }
         let alert = NSAlert()
@@ -227,22 +257,37 @@ final class FileTransferCenter {
         alert.informativeText = "\(file.path)（\(ByteCountFormatter.string(fromByteCount: stat.size, countStyle: .file))）\n上传后这台远程上的终端和 Agent 都能读到它。"
         alert.addButton(withTitle: "上传")
         alert.addButton(withTitle: "取消")
-        confirming.insert(host)
-        alert.beginSheetModal(for: window) { [weak self] answer in
-            Task { @MainActor in
-                self?.confirming.remove(host)
-                guard answer == .alertFirstButtonReturn else {
-                    send(["phase": "cancelled"])
-                    return
+        let generation = connection.generation
+        confirming[host] = id
+        let task = Task { @MainActor [weak self] in
+            defer { self?.active.removeValue(forKey: id) }
+            let answer: NSApplication.ModalResponse
+            do {
+                defer {
+                    if self?.confirming[host] == id {
+                        self?.confirming.removeValue(forKey: host)
+                    }
                 }
-                do {
-                    let up = try await MacPastedPath.upload(file, to: connection.endpoint)
-                    send(["phase": "done", "file": ["path": up.path, "name": up.name, "size": up.size]])
-                } catch {
-                    send(["phase": "error", "error": error.localizedDescription])
-                }
+                answer = await presentAlert(alert, host)
+            }
+            guard let self else { return }
+            guard !Task.isCancelled, answer == .alertFirstButtonReturn else {
+                send(["phase": "cancelled"])
+                return
+            }
+            guard let current = self.connections[host], current.generation == generation else {
+                send(["phase": "error", "error": "主机已断开或重新连接，请重新上传"])
+                return
+            }
+            do {
+                let up = try await MacPastedPath.upload(file, to: current.endpoint)
+                try Task.checkCancellation()
+                send(["phase": "done", "file": ["path": up.path, "name": up.name, "size": up.size]])
+            } catch {
+                send(["phase": "error", "error": Task.isCancelled ? "已取消上传" : error.localizedDescription])
             }
         }
+        active[id] = Active(source: host, target: host, task: task)
     }
 
     static func script(_ message: [String: Any]) -> String {

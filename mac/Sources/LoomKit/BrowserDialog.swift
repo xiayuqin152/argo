@@ -246,6 +246,48 @@ public struct BrowserUploadFile: Equatable, Sendable {
     }
 }
 
+/// Per-tab exclusivity for Agent `upload` commands. Prevents concurrent uploads
+/// on the same tab from racing on file staging, chooser fulfillment, or
+/// overwriting each other's armed file chooser.
+public struct BrowserUploadReservations: Equatable, Sendable {
+    public static let busyMessage = "这个标签已有正在进行的文件上传，请等待完成后重试"
+    public static var busyError: BrowserError { BrowserError("failed", busyMessage) }
+
+    public private(set) var byTab: [String: UUID] = [:]
+
+    public init() {}
+
+    public var tabs: Set<String> { Set(byTab.keys) }
+
+    public func isReserved(_ tab: String) -> Bool { byTab[tab] != nil }
+
+    /// Reserves `tab` for one Agent upload and returns its ownership token.
+    /// Throws `busyError` when another upload already holds `tab`.
+    public mutating func reserve(_ tab: String, token: UUID = UUID()) throws -> UUID {
+        guard byTab[tab] == nil else { throw Self.busyError }
+        byTab[tab] = token
+        return token
+    }
+
+    /// Releases `tab` only when `token` matches the active reservation owner.
+    @discardableResult
+    public mutating func release(_ tab: String, token: UUID) -> Bool {
+        guard byTab[tab] == token else { return false }
+        byTab.removeValue(forKey: tab)
+        return true
+    }
+
+    /// Unconditionally removes any reservation for `tab` during tab teardown.
+    @discardableResult
+    public mutating func forget(_ tab: String) -> Bool {
+        byTab.removeValue(forKey: tab) != nil
+    }
+
+    public mutating func clearAll() {
+        byTab.removeAll()
+    }
+}
+
 /// One server `grantRequest` (api.md 2026-11-02): Agents waiting for the Mac
 /// user to allow a workspace's browser on this connection. The same id comes
 /// again when more Agents join the wait.

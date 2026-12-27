@@ -128,8 +128,15 @@ func write(id, name string, value any, durable bool) error {
 // from a cache write; the disk itself cannot be observed from a test.
 var syncs atomic.Int64
 
+// writeGen advances on every state file write or text rewrite so short-lived
+// in-process run caches never serve stale metadata after an in-place update.
+var writeGen atomic.Uint64
+
 // Syncs is the number of fsyncs the state writes in this process made.
 func Syncs() int64 { return syncs.Load() }
+
+// WriteGeneration returns the monotonic in-process state write generation.
+func WriteGeneration() uint64 { return writeGen.Load() }
 
 // WriteFile atomically replaces a private state file and syncs it to disk.
 func WriteFile(id, name string, b []byte) error { return writeFile(id, name, b, true) }
@@ -198,7 +205,11 @@ func writeFile(id, name string, b []byte, durable bool) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, name))
+	if err = os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	writeGen.Add(1)
+	return nil
 }
 
 // manifestKind is sessions/<run>/manifest.json (D68). v2 protects the LD prompt
@@ -297,7 +308,7 @@ func readManifest(id string, readOnly bool) (model.Manifest, error) {
 	}
 	load := manifestKind.Load
 	if readOnly {
-		load = manifestKind.LoadReadOnly
+		load = manifestKind.LoadReadOnlyRegular
 	}
 	doc, err := load(filepath.Join(dir, "manifest.json"))
 	return decodeManifest(id, dir, doc, err, readOnly)
@@ -526,6 +537,7 @@ var (
 )
 
 var _ = statefile.OnTextRewritten(func() {
+	writeGen.Add(1)
 	listed.clear()
 	readOnlyListed.clear()
 	runtimeCache.clear()
@@ -689,7 +701,7 @@ func cachedManifestFrom(cache *manifestCache, path, id string, seen map[string]b
 	if seen != nil {
 		seen[path] = true
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		cache.RLock()
 		_, had := cache.runs[path]

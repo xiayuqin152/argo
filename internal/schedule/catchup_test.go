@@ -30,6 +30,238 @@ func (f *fixture) createWith(name string, edit func(*Item)) Item {
 	return item
 }
 
+// resume runs the New/Start steps synchronously for fixtures that seed
+// running rounds directly into their ledger. No real ticker is started.
+func (s *Service) resume() {
+	s.mu.Lock()
+	s.indexRunsLocked()
+	s.queueMissedLocked(s.opts.Now())
+	s.mu.Unlock()
+	s.resumeRounds()
+}
+
+// markMissed drives only the downtime pass, with the supplied clock.
+func (s *Service) markMissed(now time.Time) {
+	s.mu.Lock()
+	s.queueMissedLocked(now)
+	s.advanceAndUnlock(now, false)
+}
+
+func TestInjectedTickImmediatelyAfterStart(t *testing.T) {
+	f := newFixture(t)
+	item := f.createWith("开机", func(*Item) {})
+	boot := f.clk.Now().Add(5 * time.Minute)
+	f.clk.Set(boot)
+	f.svc.Start()
+	f.svc.Tick(boot)
+	runs, err := f.svc.Runs(item.ID, 10)
+	if err != nil || len(runs) != 1 || runs[0].Status != RunMissed || !runs[0].Plan.Equal(boot) || f.agent.count() != 0 {
+		t.Fatalf("first injected Tick consumed downtime: runs=%+v starts=%d err=%v", runs, f.agent.count(), err)
+	}
+}
+
+func TestRestartSchedulesInNewTimezone(t *testing.T) {
+	oldZone := time.FixedZone("UTC+4", 4*3600)
+	newZone := time.FixedZone("UTC+8", 8*3600)
+	plan := time.Date(2026, 11, 2, 9, 0, 0, 0, newZone)
+
+	for _, tc := range []struct {
+		name   string
+		bootAt time.Time
+		missed bool
+	}{
+		{"missed at startup", plan.Add(15 * time.Minute), true},
+		{"due on tick", plan.Add(-15 * time.Minute), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.clk.Set(plan.Add(-30 * time.Minute).In(oldZone))
+			item := f.createWith("09:00", func(it *Item) { it.Cron = "0 9 * * *" })
+			f.svc.Close()
+			f.clk.Set(tc.bootAt)
+			svc, agent := f.restart()
+			svc.markMissed(tc.bootAt)
+
+			if tc.missed {
+				runs, _ := svc.Runs(item.ID, 10)
+				if len(runs) != 1 || runs[0].Status != RunMissed || !runs[0].Plan.Equal(plan) || agent.count() != 0 {
+					t.Fatalf("startup in new timezone: runs = %+v, starts = %d, want missed at %v", runs, agent.count(), plan)
+				}
+				return
+			}
+
+			svc.Tick(tc.bootAt) // warm the cache using the reloaded cursor
+			f.clk.Set(plan)
+			svc.Tick(plan)
+			runs, _ := svc.Runs(item.ID, 10)
+			if len(runs) != 1 || runs[0].Status != RunRunning || !runs[0].Plan.Equal(plan) || agent.count() != 1 {
+				t.Errorf("tick in new timezone: runs = %+v, starts = %d, want dispatch at %v", runs, agent.count(), plan)
+			}
+			oldPlan := time.Date(2026, 11, 2, 9, 0, 0, 0, oldZone).In(newZone)
+			f.clk.Set(oldPlan)
+			svc.Tick(oldPlan)
+			runs, _ = svc.Runs(item.ID, 10)
+			for _, run := range runs {
+				if run.Plan.Equal(oldPlan) {
+					t.Errorf("tick used the prior timezone slot: %+v", run)
+				}
+			}
+		})
+	}
+}
+
+func TestSchedulerUsesLocalCalendarAcrossDST(t *testing.T) {
+	f := newFixture(t)
+	ny := mustLoadLocation(t, "America/New_York")
+	// At the cursor the fixed offset agrees with New York. The next 09:00
+	// falls after the spring transition, when New York is an hour ahead.
+	cursor := time.Date(2026, 3, 7, 10, 0, 0, 0, time.FixedZone("EST", -5*3600))
+	plan := time.Date(2026, 3, 8, 9, 0, 0, 0, ny)
+	f.clk.Set(cursor)
+	item := f.createWith("每日 9 点", func(it *Item) { it.Cron = "0 9 * * *" })
+	f.svc.Tick(cursor) // cache the slot in the old zone
+
+	// Even if the clock steps back behind the cursor, the next plan and
+	// preview must agree with the timezone advertised by the scheduler.
+	f.clk.Set(cursor.Add(-time.Minute).In(ny))
+	if got := f.svc.Snapshot().Items[0].NextRun; got == nil || !got.Equal(plan) || got.Location() != ny {
+		t.Errorf("next run after timezone change = %v, want %v", got, plan)
+	}
+	if got, err := f.svc.Preview(item.Cron, cursor.UTC()); err != nil || len(got) != 5 || !got[0].Equal(plan) || got[0].Location() != ny {
+		t.Errorf("preview from UTC instant = %v, %v, want first slot %v", got, err, plan)
+	}
+	f.clk.Set(plan)
+	f.svc.Tick(plan)
+	if runs, _ := f.svc.Runs(item.ID, 10); len(runs) != 1 || !runs[0].Plan.Equal(plan) || f.agent.count() != 1 {
+		t.Fatalf("stale fixed-offset cache: runs = %+v, starts = %d", runs, f.agent.count())
+	}
+}
+
+func TestTickRetriesStartupMissedWriteWithoutReplayingDowntime(t *testing.T) {
+	f := newFixture(t)
+	liveItem := f.createWith("每分钟", func(*Item) {})
+	missedItem := f.createWith("每五分钟", func(it *Item) { it.Cron = "*/5 * * * *" })
+	lastMissed := f.clk.Now().Add(5 * time.Minute)
+	bootAt := lastMissed.Add(20 * time.Second)
+	f.clk.Set(bootAt)
+	repair := f.breakSave()
+	tries := f.saveTries()
+	f.svc.Start()
+	waitFor(t, "startup missed write attempted", func() bool { return f.saveTries() > tries })
+	f.svc.Tick(bootAt.Add(time.Second))
+	if runs := f.svc.RunsBetween(lastMissed.Add(-5*time.Minute), bootAt.Add(time.Minute)); len(runs) != 0 || len(f.svc.Notices()) != 0 || f.agent.count() != 0 {
+		t.Fatalf("failed write published state: runs = %+v, notices = %+v, starts = %d", runs, f.svc.Notices(), f.agent.count())
+	}
+
+	repair()
+	// Only the every-minute item has a live slot when storage recovers.
+	live := lastMissed.Add(time.Minute)
+	f.clk.Set(live)
+	f.svc.Tick(live)
+	f.svc.Tick(live)
+	state := f.fileState()
+	if runs, _ := f.svc.Runs(missedItem.ID, 10); len(runs) != 1 || runs[0].Status != RunMissed || !runs[0].Plan.Equal(lastMissed) {
+		t.Errorf("storage recovery did not record the downtime slot as missed with catch-up disabled: %+v", runs)
+	}
+	runs, err := f.svc.Runs(liveItem.ID, 10)
+	if err != nil || len(runs) != 2 || runs[1].Status != RunMissed || !runs[1].Plan.Equal(lastMissed) ||
+		runs[0].Status != RunRunning || !runs[0].Plan.Equal(live) || runs[0].Trigger != TriggerSchedule ||
+		len(state.Runs) != 3 || runsFor(state.Runs, liveItem.ID) != 2 ||
+		!state.Cursors[liveItem.ID].Equal(live) || !state.Cursors[missedItem.ID].Equal(lastMissed) || len(state.Notices) != 1 || f.agent.count() != 1 {
+		t.Fatalf("recovery: runs = %+v, cursors = %v, notices = %+v, starts = %d", state.Runs, state.Cursors, state.Notices, f.agent.count())
+	}
+}
+
+func TestStartupWithoutCursorRetriesFromBoot(t *testing.T) {
+	f := newFixture(t)
+	item := f.createWith("无游标", func(it *Item) { it.CatchUp = true })
+	f.create(agentItem("停用"))
+	st := f.svc.doc.clone()
+	delete(st.Cursors, item.ID)
+	if err := f.svc.saveLocked(st); err != nil {
+		t.Fatal(err)
+	}
+	boot := f.clk.Now().Add(5 * time.Minute)
+	repair := f.breakSave()
+	f.svc.markMissed(boot)
+	repair()
+	live := boot.Add(time.Minute)
+	f.svc.Tick(live)
+	f.svc.Tick(live)
+	st = f.fileState()
+	if len(st.Cursors) != 1 || !st.Cursors[item.ID].Equal(live) || len(st.Notices) != 0 ||
+		len(st.Runs) != 1 || st.Runs[0].Trigger != TriggerSchedule || !st.Runs[0].Plan.Equal(live) || f.agent.count() != 1 {
+		t.Fatalf("missing cursor did not start at boot: %+v", st)
+	}
+}
+
+func TestResumeRetriesResultBeforeCatchUp(t *testing.T) {
+	f := newFixture(t)
+	item := f.createWith("重启补跑", func(it *Item) { it.CatchUp, it.Notify = true, NotifyAlways })
+	boot := f.clk.Now()
+	old := f.seedRunningRound(item, "old-task", boot.Add(-5*time.Minute))
+	f.svc.Close()
+	svc, agent := f.restart()
+	agent.set(old.TaskID, AgentState{Ended: true, Summary: "已完成"})
+	ch, unsubscribe := svc.Subscribe(t.Context())
+	defer unsubscribe()
+
+	repair := f.breakSave()
+	svc.resume()
+	svc.markMissed(boot)
+	svc.Tick(boot.Add(time.Second))
+	if svc.Running() != 1 || agent.count() != 0 || len(ch) != 0 || len(svc.Notices()) != 0 {
+		t.Errorf("lost recovery slot or published before save: running=%d starts=%d notices=%d", svc.Running(), agent.count(), len(ch))
+	}
+	repair()
+	if _, err := svc.RunNow(item.ID); !errors.Is(err, ErrBusy) {
+		t.Fatalf("manual run before result retry = %v, want ErrBusy", err)
+	}
+
+	// On recovery the old result frees its slot for the catch-up. The live
+	// minute belongs to the same item, so it must not launch a second task.
+	live := boot.Add(time.Minute)
+	f.clk.Set(live)
+	svc.Tick(live)
+	svc.Tick(live)
+	state := f.fileState()
+	runs := state.Runs
+	if len(runs) != 4 || runs[0].ID != old.ID || runs[0].Status != RunDone || runs[0].Summary != "已完成" ||
+		runs[1].Status != RunMissed || !runs[1].Plan.Equal(boot) ||
+		runs[2].Trigger != TriggerCatchUp || runs[2].Status != RunRunning || !runs[2].Plan.Equal(boot) || runs[2].TaskID == "" ||
+		runs[3].Trigger != TriggerSchedule || runs[3].Status != RunSkipped || !runs[3].Plan.Equal(live) ||
+		!state.Cursors[item.ID].Equal(live) || len(state.Notices) != 2 || len(ch) != 2 || agent.count() != 1 || svc.Running() != 1 {
+		t.Fatalf("recovery: runs=%+v notices=%+v published=%d starts=%d running=%d", runs, state.Notices, len(ch), agent.count(), svc.Running())
+	}
+}
+
+func TestPendingMissedResetOnScheduleEdit(t *testing.T) {
+	f := newFixture(t)
+	item := f.createWith("改时间表", func(it *Item) { it.CatchUp = true })
+	base := f.clk.Now()
+	repair := f.breakSave()
+	f.clk.Set(base.Add(5 * time.Minute))
+	f.svc.markMissed(f.clk.Now())
+	repair()
+
+	// An edit after a clock rollback starts a new schedule at the edit
+	// instant. The old cutoff would run a future slot of the new cron.
+	f.clk.Set(base)
+	cron := "*/2 * * * *"
+	if _, err := f.svc.Update(item.ID, Patch{Cron: &cron}); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.Tick(base)
+	if f.agent.count() != 0 || len(f.svc.Notices()) != 0 {
+		t.Fatalf("old cutoff replayed after cron change: %+v", f.fileState().Runs)
+	}
+	plan := base.Add(2 * time.Minute)
+	f.svc.Tick(plan)
+	if runs := f.fileState().Runs; len(runs) != 1 || !runs[0].Plan.Equal(plan) || runs[0].Trigger != TriggerSchedule || f.agent.count() != 1 {
+		t.Fatalf("first live slot after edit: %+v", runs)
+	}
+}
+
 // FT55-01: loomd was down 10:31–10:35. A catch-up item runs the 10:35 slot
 // once; one notice lists every item that missed, except a silenced one; the
 // next loomd neither repeats the catch-up nor the notice.
@@ -106,12 +338,7 @@ func TestCatchUpWriteFailureRetriesOnNextStart(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(f.path), ".scheduled-*")); len(left) != 0 {
 		t.Fatalf("temp files left: %v", left)
 	}
-	f.svc.mu.Lock()
-	err := f.svc.saveLocked(f.svc.doc) // the file as it was before the failed write
-	f.svc.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.svc.Close()
 	svc2, agent2 := f.restart()
 	svc2.markMissed(down)
 	if agent2.count() != 1 || len(svc2.Notices()) != 1 {
@@ -319,5 +546,21 @@ func TestMarkMissedWriteFailureDoesNotPolluteSeenOnSameService(t *testing.T) {
 	}
 	if runs, _ := f.svc.Runs(ci.ID, 10); len(runs) != 2 {
 		t.Fatalf("retry runs = %+v", runs)
+	}
+}
+
+func TestLiveTickAfterSleepRunsOnlyLatestSlot(t *testing.T) {
+	f := newFixture(t)
+	item := f.createWith("休眠恢复", func(*Item) {})
+	wake := f.clk.Now().Add(8 * time.Hour)
+	f.clk.Set(wake)
+	f.svc.Tick(wake)
+	f.svc.Tick(wake)
+	runs, err := f.svc.Runs(item.ID, 10)
+	if err != nil || len(runs) != 2 || f.agent.count() != 1 ||
+		runs[0].Status != RunRunning || !runs[0].Plan.Equal(wake) ||
+		runs[1].Status != RunMissed || !runs[1].Plan.Equal(wake.Add(-time.Minute)) ||
+		!strings.Contains(runs[1].Summary, "错过 479 轮") {
+		t.Fatalf("after 8 hours: runs=%+v starts=%d err=%v", runs, f.agent.count(), err)
 	}
 }

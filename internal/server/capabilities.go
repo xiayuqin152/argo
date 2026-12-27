@@ -1,22 +1,23 @@
 package server
 
-import (
-	"runtime"
-	"sync"
-)
+import "sync"
 
-// Capabilities is reported by GET /api/health (api.md v1.10). loomd embeds
-// the web page, so the page needs no switch for anything this binary always
-// serves; the list holds only names a separately installed client checks
-// before using a route: the Mac app (HostSession, AppUpdateCenter) may be
-// older or newer than this loomd. Names are lowercase words joined by dots
-// and never change meaning.
+// Capabilities is reported by GET /api/health (api.md v1.10). A page
+// connected to a remote host or a separately installed client may run a
+// different version from this loomd. Names never change meaning.
 var Capabilities = []string{
-	"agents.await-viewer", // page-originated protected new Codex launch
-	"agents.attention",    // Mac: native attention stream (with agents.replies)
-	"agents.replies",      // Mac: replies from a notification
-	"app.update",          // Mac: 2026-11-04 /api/app/latest and /api/app/download
-	"app.publish",         // Mac: POST /api/app/publish, a Mac seeds its own package (IN-04)
+	"files.source",          // Native text editing and symbol navigation
+	"review.patch",          // GET /api/review/patch for a single changed file
+	"terminal.display",      // accept renderer colors and cell measurements at creation and on the IO socket
+	"agents.await-viewer",   // page-originated protected new Codex launch
+	"agents.opening-images", // POST /api/agents accepts images with or without a prompt
+	"agents.attention",      // Mac: native attention stream (with agents.replies)
+	"agents.replies",        // Mac: replies from a notification
+	"chat.changes",          // chat feed on /api/events, wake visible terminals on native transcript writes
+	"terminal.dialog",       // GET/POST /api/terminals/{id}/dialog for screen-verified Claude Yes/No menus
+	"terminal.suggestion",   // GET /api/terminals/{id}/suggestion and focus-retained dim prompt suggestion rows
+	"tasks.scoped-history",  // GET /api/tasks accepts teamRun and parentTaskId on both lists
+	"app.update",            // Mac: 2026-11-04 /api/app/latest and /api/app/download
 }
 
 // CapDesktopRouter is reported by the Mac app's own local serve only (NewLocal):
@@ -41,9 +42,6 @@ func AddCapabilities(src func() []string) {
 // CurrentCapabilities is Capabilities plus the registered sources' names now.
 func CurrentCapabilities() []string {
 	out := append([]string(nil), Capabilities...)
-	if runtime.GOOS != "darwin" {
-		out = append(out, "editor")
-	}
 	capMu.Lock()
 	list := append([]func() []string(nil), capSources...)
 	capMu.Unlock()

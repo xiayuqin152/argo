@@ -41,6 +41,7 @@ func TestArtifactRoutes(t *testing.T) {
 	html := put(t, filepath.Join(root, "demo.html"), []byte(`<!doctype html><html><script>alert(1)</script><p>demo</p></html>`))
 	pdf := put(t, filepath.Join(root, "demo.pdf"), []byte("%PDF-1.7\n%%EOF"))
 	md := put(t, filepath.Join(root, "demo.md"), []byte("# Hello"))
+	mdx := put(t, filepath.Join(root, "demo.mdx"), []byte("# Hello MDX\n\n<Callout />"))
 	office := put(t, filepath.Join(root, "demo.docx"), []byte("PK\x03\x04office"))
 	outside := put(t, filepath.Join(base, "temp.png"), pngBytes(1, 1))
 	store := workspace.OpenAt(filepath.Join(base, "workspaces.json"))
@@ -132,9 +133,20 @@ func TestArtifactRoutes(t *testing.T) {
 			t.Fatalf("sandbox %s: %d %v", p, r.Code, r.Header())
 		}
 	}
-	for _, p := range []string{pdf, md, office} {
+	for _, p := range []string{pdf, md, mdx, office} {
 		if r := request("/api/artifact", p, "", true, ""); r.Code != 200 {
 			t.Fatalf("document %s: %d %s", p, r.Code, r.Body)
+		}
+	}
+	// Verify GET and HEAD for .mdx return text/markdown with identical workspace scope checks.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/api/artifact?"+url.Values{"ws": {w.ID}, "path": {mdx}}.Encode(), nil)
+		req.Header.Set("Authorization", "Bearer image-test-token")
+		req.Host = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || rec.Header().Get("Content-Type") != "text/markdown; charset=utf-8" {
+			t.Fatalf("%s .mdx: %d type=%q body=%s", method, rec.Code, rec.Header().Get("Content-Type"), rec.Body)
 		}
 	}
 	for _, terminal := range []string{"", other.ID} {

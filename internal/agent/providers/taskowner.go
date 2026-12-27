@@ -176,6 +176,6 @@ func taskProcessOwnerAlive(t TaskMeta) bool {
 
 func finishLostTaskRunner(t *TaskMeta, cause error) {
 	now := time.Now().UTC()
-	t.Status, t.Finished, t.AutoPending = TaskCrashed, &now, false
+	t.Status, t.Finished, t.RetryAt, t.AutoPending = TaskCrashed, &now, nil, false
 	t.setError(fmt.Sprintf("runner %d lost: %v", t.RunnerPID, cause), "任务执行器已退出", "runner_lost")
 }

@@ -113,6 +113,70 @@ func TestNativeTaskFatalAndDiagnosticEvents(t *testing.T) {
 	}
 }
 
+func TestAliasTaskSurvivesFileCollision(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	t.Setenv("LOOM_CLI_PATH", dir)
+	rc := fixtureAliasBash(t, "alias persona='command claude --model shell'\n")
+	rec := filepath.Join(dir, "rec")
+	fakeCLI(t, filepath.Join(dir, "claude"), rec, jsonLines(t, claudeStream(reportBlock, false)...), "", "", 0)
+	RescanCLIs()
+	runner := testRunner(t, dir)
+	orig := tasker{t}.await(StartTaskSpec(TaskSpec{CLI: "persona", Workdir: dir, Prompt: "first"}, runner))
+	if orig.Status != TaskDone || orig.Profile != "persona" || orig.ProfileAlias == nil || !*orig.ProfileAlias {
+		t.Fatalf("initial alias task: %+v", orig)
+	}
+	// Editing the login file invalidates the disk cache. Resolution must
+	// wait for the pending scan even before a manual rescan has run.
+	writeAliasFixture(t, rc, "# changed\nalias persona='command claude --model shell'\n", 0600)
+	if p, err := orig.ResolveProfile(); err != nil || !p.Alias {
+		t.Fatalf("lost task alias while refreshing: %+v, %v", p, err)
+	}
+	// Both entries run the same engine. Only the launch kind tells them apart.
+	file := taskTestScript(t, filepath.Join(dir, "persona"), `exec claude --model file "$@"`)
+	for i, want := range []string{"persona (alias)", "persona"} {
+		if i == 1 {
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+		}
+		RescanCLIs()
+		if i == 0 {
+			legacy := orig
+			legacy.ProfileAlias = nil
+			if _, err := legacy.ResolveProfile(); err == nil {
+				t.Fatal("ambiguous legacy task selected the same-name executable")
+			}
+		}
+		next := tasker{t}.await(SendTask(orig.ID, "continue", runner))
+		if next.Status != TaskDone || next.Profile != want || next.SessionID != orig.SessionID ||
+			!strings.HasPrefix(recorded(t, rec, "args", i+1), "--model\nshell\n") {
+			t.Fatalf("alias continuation %d: %+v", i, next)
+		}
+		next.AutoReason = autoGateway
+		if !isAutomaticSuccessor(orig, next) {
+			t.Fatalf("lost automatic successor after rename to %q", want)
+		}
+		orig = next
+	}
+	// A hand-written name can have the same spelling as an automatic
+	// label. Removing it must not switch the task to another configuration.
+	config := filepath.Join(dir, "config", "loom", "config.json")
+	const named = `{"name":"persona","command":"persona","engine":"claude","alias":true}`
+	const other = `{"name":"persona (alias)","command":"persona","engine":"claude","alias":true,"args":["other"]}`
+	writeAliasFixture(t, config, `{"profiles":[`+named+","+other+`]}`, 0600)
+	done := tasker{t}.await(StartTaskSpec(TaskSpec{CLI: "persona", Workdir: dir, Prompt: "named"}, runner))
+	if done.Status != TaskDone || !done.NamedAlias {
+		t.Fatalf("lost explicit alias name: %+v", done)
+	}
+	writeAliasFixture(t, config, `{"profiles":[`+other+`]}`, 0600)
+	if p, err := done.ResolveProfile(); err == nil {
+		t.Fatalf("deleted profile resumed as %+v", p)
+	}
+}
+
 func TestTaskProfileChangeFailsExplicitly(t *testing.T) {
 	if isolate(t) {
 		return

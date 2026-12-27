@@ -228,7 +228,13 @@ func TestTaskCleanupLaunchIdentityOffline(t *testing.T) {
 			process := taskProcessResult{pid: launched.PID, done: done,
 				exitCode: func() int { t.Fatal("replaced worker produced an exit receipt"); return 0 }}
 			err = waitTaskProcessResult(launched, process, taskStopGrace, nil)
-			if err == nil || !strings.Contains(err.Error(), "changed") || !scope.alive || len(scope.signals) != 0 {
+			changed := err != nil && strings.Contains(err.Error(), "changed")
+			if replacement.ID != launched.ID {
+				// ReadTask rejects the wrong execution before the waiter can
+				// compare the remaining launch identity fields.
+				changed = errors.Is(err, errTaskIDMismatch)
+			}
+			if !changed || !scope.alive || len(scope.signals) != 0 {
 				t.Fatalf("identity change escaped the launched target: err=%v alive=%v signals=%v", err, scope.alive, scope.signals)
 			}
 		})

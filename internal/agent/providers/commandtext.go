@@ -3,7 +3,7 @@ package providers
 import (
 	"encoding/json"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -93,16 +93,51 @@ var jsEscapes = strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\'`, "'", "\\`", "`
 
 func jsUnescape(s string) string { return jsEscapes.Replace(s) }
 
-var exitCodeRE = regexp.MustCompile(`"exit_code"\s*:\s*(-?\d+)|Process exited with code (-?\d+)`)
+func codexCommandOutput(output any) (bool, string) {
+	if out := obj(output); out != nil {
+		text, failed, _, known := chatObjectOutcome(out)
+		if !known {
+			raw, _ := json.Marshal(out)
+			text = string(raw)
+		}
+		return failed, text
+	}
+	return codexCommandResult(str(output) + "\n" + contentText(output))
+}
 
-// codexCommandResult reads an exec/exec_command result: failed for any
-// non-zero exit code; exit 0, a command still running (only a session id) or
-// no exit code at all is not. The text is the output with its quotes undone.
+// codexCommandResult reads a runner header and any exec result objects returned
+// by a code-mode script. Command stdout is kept as text.
 func codexCommandResult(out string) (bool, string) {
-	out = strings.ReplaceAll(out, `\"`, `"`)
-	for _, m := range exitCodeRE.FindAllStringSubmatch(out, -1) {
-		if code := m[1] + m[2]; code != "0" {
-			return true, out
+	line, rest, _ := strings.Cut(strings.TrimLeft(out, "\r\n"), "\n")
+	failed, script := codexScriptStatus(line)
+	if failed {
+		return true, out
+	}
+	if script {
+		line, rest, _ = strings.Cut(rest, "\n")
+	}
+	for strings.HasPrefix(line, "Chunk ID: ") || strings.HasPrefix(line, "Wall time: ") || strings.HasPrefix(line, "Wall time ") {
+		line, rest, _ = strings.Cut(rest, "\n")
+	}
+	line = strings.TrimSuffix(line, "\r")
+	if code, ok := strings.CutPrefix(line, "Process exited with code "); ok {
+		n, err := strconv.Atoi(code)
+		return err == nil && n != 0, out
+	}
+	if script && line == "Output:" {
+		body := strings.TrimLeft(rest, " \t\r\n")
+		if strings.HasPrefix(body, "{") {
+			dec := json.NewDecoder(strings.NewReader(body))
+			for {
+				var result object
+				if err := dec.Decode(&result); err != nil {
+					break
+				}
+				_, failed, _, known := chatObjectOutcome(result)
+				if known && failed {
+					return true, out
+				}
+			}
 		}
 	}
 	return false, out

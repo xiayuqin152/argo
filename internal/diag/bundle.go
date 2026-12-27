@@ -82,11 +82,21 @@ func (m Masker) Text(s string) string {
 // trace, a wrapped message), which then belongs to the line before it.
 type Stamp func(line string) (t time.Time, ok bool)
 
-// TextStamp reads the RFC 3339 prefix loomd.log and ptyd.log lines carry.
+// TextStamp reads the timestamp prefix loomd.log and ptyd.log lines carry:
+// either RFC 3339 (startup lines) or Go's standard log local-time prefix
+// ("2006/01/02 15:04:05", with optional fractional seconds).
 func TextStamp(line string) (time.Time, bool) {
-	head, _, _ := strings.Cut(line, " ")
-	t, err := time.Parse(time.RFC3339Nano, head)
-	return t, err == nil
+	head, rest, found := strings.Cut(line, " ")
+	if t, err := time.Parse(time.RFC3339Nano, head); err == nil {
+		return t, true
+	}
+	if found && len(head) == 10 && head[4] == '/' && head[7] == '/' {
+		clock, _, _ := strings.Cut(rest, " ")
+		if t, err := time.ParseInLocation("2006/01/02 15:04:05.999999999", head+" "+clock, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // JSONStamp reads the "time" field of a JSON line (supervise events.jsonl).
@@ -142,8 +152,8 @@ func ReadWindow(files []string, since time.Time, stamp Stamp, budget int) (Windo
 	}
 	w.NoFile = !exists
 	size := 0
+	keep := false
 	for _, f := range open {
-		keep := false
 		r := bufio.NewReaderSize(f, 64<<10)
 		for {
 			line, cut, err := readLine(r)

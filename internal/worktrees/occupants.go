@@ -194,6 +194,18 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 	// occupants. The parent chain comes from this one snapshot, so no extra
 	// process-table read is needed.
 	own := excludedDescendants(byPID, os.Getpid(), exclude)
+	// A same-user non-dumpable process (PR_SET_DUMPABLE=0) hides its cwd.
+	// When every unreadable process is already excluded (Argo itself or a
+	// verified excluded process tree), its hidden cwd cannot be an outside
+	// occupant of a worktree. An unreadable process outside that set still
+	// makes occupancy unknown and keeps the explicit-confirmation refusal.
+	// External exclude roots are re-verified against the snapshot start
+	// identity so a reused terminal pid cannot hide an external process.
+	unreadableOwn := own
+	if len(exclude) > 0 {
+		unreadableOwn = excludedDescendants(byPID, os.Getpid(), verifiedExcludeRoots(byPID, exclude, startOf))
+	}
+	scanErr = filterExcludedUnreadable(scanErr, unreadableOwn)
 
 	uid := uint32(os.Getuid())
 	classify := providers.NewProcessClassifier()
@@ -299,6 +311,62 @@ func (o *OccupantScanner) scan(ctx, readCtx context.Context, roots []string, exc
 		out[root] = rows
 	}
 	return out, scanErr
+}
+
+// verifiedExcludeRoots keeps exclude roots that are present in this snapshot
+// and whose live start identity matches the snapshot. The scanner's own pid
+// is never reused during a scan, but an external root (for example a terminal
+// that just exited) can be reused by another same-user process within the
+// scan window; filtering an unreadable error for an unverified pid could hide
+// that external process.
+func verifiedExcludeRoots(byPID map[int]*procid.Info, exclude []int, startOf func(int) string) []int {
+	if len(exclude) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(exclude))
+	for _, pid := range exclude {
+		if pid <= 0 {
+			continue
+		}
+		info := byPID[pid]
+		if info == nil || info.Start == "" || info.Zombie || startOf(pid) != info.Start {
+			continue
+		}
+		out = append(out, pid)
+	}
+	return out
+}
+
+// filterExcludedUnreadable drops UnreadableProcess errors for excluded pids
+// (Argo itself or excluded process trees). Other errors, including unreadable
+// processes outside the excluded set, stay so occupancy remains unknown.
+func filterExcludedUnreadable(err error, own map[int]bool) error {
+	if err == nil {
+		return nil
+	}
+	if up, ok := err.(*procid.UnreadableProcess); ok {
+		if up != nil && own[up.PID] {
+			return nil
+		}
+		return err
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		kept := make([]error, 0, len(children))
+		for _, child := range children {
+			if filtered := filterExcludedUnreadable(child, own); filtered != nil {
+				kept = append(kept, filtered)
+			}
+		}
+		return errors.Join(kept...)
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		if filterExcludedUnreadable(single.Unwrap(), own) == nil {
+			return nil
+		}
+		return err
+	}
+	return err
 }
 
 // excludedDescendants returns every pid reachable within depth < 64 (0..63)

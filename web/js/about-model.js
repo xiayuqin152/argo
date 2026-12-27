@@ -1,6 +1,12 @@
 // 设置 › 关于 (UD-03): what each running component's row says. Pure, so the
 // wording is tested without a page.
 
+function formatFailure(err) {
+  const s = String(err || '').trim();
+  if (!s) return '重启失败';
+  return s.startsWith('重启失败') ? s : `重启失败：${s}`;
+}
+
 // aboutRows turns GET /api/components into rows: stale components first
 // (loomd sorts them), each with its state line and whether it offers
 // 「空闲时重启」.
@@ -8,14 +14,25 @@ export function aboutRows(components) {
   return (Array.isArray(components) ? components : []).map((c) => {
     const n = c.pids?.length || 0;
     const name = n > 1 ? `${c.label}（${n} 个）` : c.label;
-    if (c.current) return { name: c.name, title: name, build: c.build, state: '当前版本', stale: false, action: null };
+    if (c.current) return { name: c.name, title: name, build: c.build, state: '当前版本', stale: false, action: null, gaveUp: false };
     let state = '仍在旧版本' + (c.deleted ? '（二进制已被删除）' : '');
     let action = null;
-    if (c.restart === 'idle') {
-      action = c.pending ? 'cancel' : 'restart';
-      if (c.pending) state = c.error ? `重启失败：${c.error}` : c.waiting ? `等空闲后重启：${c.waiting}` : '即将重启';
+    const gaveUp = Boolean(c.gaveUp);
+    const restartMode = c.restart === 'hot' || c.restart === 'idle' ? c.restart : '';
+    if (restartMode) {
+      if (gaveUp) {
+        action = 'restart';
+        state = formatFailure(c.error);
+      } else {
+        action = c.pending ? 'cancel' : 'restart';
+        if (c.pending) {
+          if (c.error) state = formatFailure(c.error);
+          else if (c.waiting) state = `${restartMode === 'hot' ? '等待就绪后重启' : '等空闲后重启'}：${c.waiting}`;
+          else state = restartMode === 'hot' ? '正在无损重启' : '即将重启';
+        }
+      }
     }
-    return { name: c.name, title: name, build: c.build || '未知', state, why: c.why || '', stale: true, action };
+    return { name: c.name, title: name, build: c.build || '未知', state, why: c.why || '', stale: true, action, gaveUp, restartMode, waiting: Boolean(c.waiting), hasError: Boolean(c.error) };
   });
 }
 

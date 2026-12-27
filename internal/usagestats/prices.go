@@ -3,20 +3,28 @@ package usagestats
 import (
 	"encoding/json"
 	"math"
+	"math/big"
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
-	"time"
+
+	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 )
 
 // Price is one model's price per million tokens. The fields map to the four
-// counters in Event; an omitted field is zero.
+// counters in model.ModelTokens; an omitted field is zero.
 type Price struct {
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`
 	CacheRead  float64 `json:"cache_read"`
 	CacheWrite float64 `json:"cache_write"`
+}
+
+func (p Price) rates() [4]float64 {
+	return [4]float64{p.Input, p.Output, p.CacheRead, p.CacheWrite}
 }
 
 // isFinite reports whether x is neither NaN nor an infinity. math.IsFinite only
@@ -29,9 +37,7 @@ func isFinite(x float64) bool {
 // guard's per-second reads and summary/session queries do not parse the file
 // every time. Guarded by Service.pricesMu.
 type priceCache struct {
-	loaded   bool
-	size     int64
-	mod      time.Time
+	stamp    providers.TranscriptStamp
 	table    priceTable
 	warnings []string
 }
@@ -43,7 +49,7 @@ func (s *Service) prices() priceTable {
 }
 
 // pricesWithWarnings returns the configured price table and any config warnings,
-// cached by config.json size and mtime.
+// cached by file identity, size, mtime and ctime.
 func (s *Service) pricesWithWarnings() (priceTable, []string) {
 	if s.configPath == "" {
 		return priceTable{}, nil
@@ -58,13 +64,19 @@ func (s *Service) pricesWithWarnings() (priceTable, []string) {
 	if err != nil {
 		return priceTable{}, []string{"读取价格表失败：" + err.Error()}
 	}
+	stamp := providers.StampTranscript(info)
 	s.pricesMu.Lock()
 	defer s.pricesMu.Unlock()
-	if s.priceCache.loaded && s.priceCache.size == info.Size() && s.priceCache.mod.Equal(info.ModTime()) {
+	if stamp == s.priceCache.stamp {
 		return s.priceCache.table, slices.Clone(s.priceCache.warnings)
 	}
+	// An in-place edit can preserve even ctime within one Linux clock tick.
+	// Only cache a read made after that tick has ended.
+	if err := stamp.WaitStable(s.baseCtx); err != nil {
+		return loadPrices(s.configPath)
+	}
 	table, warnings := loadPrices(s.configPath)
-	s.priceCache = priceCache{loaded: true, size: info.Size(), mod: info.ModTime(), table: table, warnings: warnings}
+	s.priceCache = priceCache{stamp: stamp, table: table, warnings: warnings}
 	return table, slices.Clone(warnings)
 }
 
@@ -72,23 +84,30 @@ func (s *Service) pricesWithWarnings() (priceTable, []string) {
 // false without a configured price for that model: the caller shows tokens
 // only instead of inventing an amount. currency is the table's (USD unless
 // the user named another), also when the model itself is unpriced.
-func (s *Service) Cost(model string, input, output, cacheRead, cacheWrite int64) (amount float64, currency string, ok bool) {
+func (s *Service) Cost(name string, input, output, cacheRead, cacheWrite int64) (amount float64, currency string, ok bool) {
+	return s.CostByModel(model.UsageByModel{{Model: name, Input: input, Output: output, CacheRead: cacheRead, CacheWrite: cacheWrite}})
+}
+
+// CostByModel uses one price table for the entire bill. A budget requires
+// complete pricing; a partial total cannot be compared with the limit.
+func (s *Service) CostByModel(parts model.UsageByModel) (amount float64, currency string, ok bool) {
 	table := s.prices()
 	if !table.configured() {
 		return 0, "", false
 	}
 	currency = table.currencyOr()
-	p, found := table.lookup(model)
-	if !found {
+	if len(parts) == 0 {
 		return 0, currency, false
 	}
-	// Convert the counters to millions before multiplying so an intermediate
-	// token×price product cannot overflow while the final amount is finite.
-	amount = (float64(input)/1e6)*p.Input + (float64(output)/1e6)*p.Output +
-		(float64(cacheRead)/1e6)*p.CacheRead + (float64(cacheWrite)/1e6)*p.CacheWrite
-	// A finite, very large unit price can still overflow once multiplied by the
-	// counters: report the run as unpriced rather than returning Inf/NaN, which
-	// no JSON response can encode.
+	var bill charge
+	for _, p := range parts {
+		cost := table.cost(p)
+		if cost.units == nil {
+			return 0, currency, false
+		}
+		bill.add(cost)
+	}
+	amount = bill.amount()
 	if !isFinite(amount) {
 		return 0, currency, false
 	}
@@ -113,7 +132,9 @@ type priceTable struct {
 	currency   string
 	exact      map[string]Price
 	lowerExact map[string]Price
-	prefixes   []pricePrefix // longest key first for prefix matching
+	prefixes   []pricePrefix        // longest key first for prefix matching
+	weights    map[float64]*big.Int // decimal prices on the same scale
+	divisor    *big.Int
 }
 
 func (t priceTable) configured() bool { return len(t.exact) > 0 }
@@ -211,6 +232,7 @@ func loadPrices(path string) (priceTable, []string) {
 		return keys[i] < keys[j]
 	})
 	table.lowerExact = make(map[string]Price, len(keys))
+	table.prepareRates()
 	table.prefixes = make([]pricePrefix, 0, len(keys))
 	for _, key := range keys {
 		lower := strings.ToLower(key)
@@ -223,18 +245,64 @@ func loadPrices(path string) (priceTable, []string) {
 	return table, warnings
 }
 
-// cost returns the price of one event's tokens. ok is false when the model is
-// not priced; the caller reports that as partial, never as a zero cost. A
-// priced event whose amount is non-finite still returns ok=true: callers run
-// it through the shared accum entry, which rejects non-finite values and raises
-// an explicit warning instead of emitting JSON that cannot be encoded.
-func (t priceTable) cost(e Event) (float64, bool) {
-	p, ok := t.lookup(e.Model)
-	if !ok {
-		return 0, false
+// prepareRates scales all the table's decimal prices to integers once.
+// The shortest decimal for each float64 is also what the pricing API saves.
+// All charges in a summary, session or budget use this one table.
+func (t *priceTable) prepareRates() {
+	decimals := make(map[float64]string)
+	places := 0
+	for _, p := range t.exact {
+		for _, rate := range p.rates() {
+			if rate != 0 && decimals[rate] == "" {
+				text := strconv.FormatFloat(rate, 'f', -1, 64)
+				decimals[rate] = text
+				_, fraction, _ := strings.Cut(text, ".")
+				places = max(places, len(fraction))
+			}
+		}
 	}
-	return (float64(e.Input)/1e6)*p.Input +
-		(float64(e.Output)/1e6)*p.Output +
-		(float64(e.CacheRead)/1e6)*p.CacheRead +
-		(float64(e.CacheWrite)/1e6)*p.CacheWrite, true
+	t.weights = make(map[float64]*big.Int, len(decimals))
+	for rate, text := range decimals {
+		whole, fraction, _ := strings.Cut(text, ".")
+		t.weights[rate], _ = new(big.Int).SetString(whole+fraction+strings.Repeat("0", places-len(fraction)), 10)
+	}
+	// Prices are per million tokens.
+	t.divisor = new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(6+places)), nil)
+}
+
+// A nil numerator means unpriced. A priced zero participates in the sum.
+type charge struct{ units, divisor *big.Int }
+
+func (c *charge) add(part charge) {
+	if c.units == nil {
+		c.units, c.divisor = new(big.Int), part.divisor
+	}
+	c.units.Add(c.units, part.units)
+}
+
+// Round only the complete bill to the precision of the budget and JSON API.
+func (c charge) amount() float64 {
+	amount, _ := new(big.Rat).SetFrac(c.units, c.divisor).Float64()
+	return amount
+}
+
+func (c charge) overflows() bool {
+	// Only a quotient reaching exponent 1023 can round to infinity.
+	return c.units.BitLen()-c.divisor.BitLen() >= 1023 && !isFinite(c.amount())
+}
+
+func (t priceTable) cost(p model.ModelTokens) charge {
+	price, ok := t.lookup(p.Model)
+	if !ok {
+		return charge{}
+	}
+	rates := price.rates()
+	var sum, term big.Int
+	for i, n := range [...]int64{p.Input, p.Output, p.CacheRead, p.CacheWrite} {
+		if weight := t.weights[rates[i]]; n != 0 && weight != nil {
+			term.Mul(term.SetInt64(n), weight)
+			sum.Add(&sum, &term)
+		}
+	}
+	return charge{&sum, t.divisor}
 }

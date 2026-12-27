@@ -6,21 +6,20 @@ import { api, apiFor } from './api.js';
 import { activeHostID, hostDirectory, HostScopedMap, workspaceKey } from './host-client.js';
 import { LAYOUT_LAST_WS, LAYOUT_LAST_WS_SAVED_AT, LAYOUT_SAVED_AT, LAYOUT_WS, storageSlot } from './host-storage.js';
 import { AUTO_RESUME_DEFAULT } from './usage.js';
-import { SIDEBAR_DEFAULT_PX, UI_VERSION, sanitizeEditorTabs, sanitizeFloatingTerminal, persistableUi, staleLayoutWrite, upgradeUi } from './layout-model.js';
+import { SIDEBAR_DEFAULT_PX, UI_VERSION, sanitizeFloatingTerminal, staleLayoutWrite, upgradeUi } from './layout-model.js';
 import { hydrateNativeLayout, publishNativeLayout } from './native-layout.js';
 import { flushLayoutSync, layoutSaved } from './layout-sync.js';
 import { inNativeShell, post } from './bridge.js';
-import { editorRoots, editorDefaultRoot, editorOpensByDefault, editorUsesAllRoots } from './contexts.js';
 import { normalizeFontFamily } from './termfont.js';
 import { applyExternalSettings, changedFields, mergeSettings } from './settings-sync.js';
 import { DEFAULT_BROWSER_DARK_MODE, browserDarkMode, validBrowserDarkExceptions } from './browser-dark-model.js';
-import { DEFAULT_APPEARANCE, validAppearance } from './appearance-model.js';
+import { CHAT_WIDTHS, CHAT_SIZES, DEFAULT_APPEARANCE, validAppearance } from './appearance-model.js';
 import { DEFAULT_PERFORMANCE_MODE, validPerformanceMode } from './performance-model.js';
 import { TERM_THEME_DEFAULTS, validTermTheme } from './terminal-themes.js';
 import { CHAT_THEME_DEFAULTS, validChatTheme } from './chat-themes.js';
 import { boot } from './caps.js';
 
-export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, uiAppearance: DEFAULT_APPEARANCE, performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, chatThemeDark: CHAT_THEME_DEFAULTS.dark, chatThemeLight: CHAT_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, autoManageCLI: true, takeoverHint: true, webSearchHint: true, customShortcuts: {} }; // Orca: terminal 14px
+export const DEFAULT_SETTINGS = { termFont: 14, termLineHeight: 1, pasteGuard: true, termFontFamily: '', termScrollback: 5000, termMinContrast: true, termFoldEdits: true, chatFoldPrompts: true, chatContinuous: true, chatTextSize: 'standard', chatWidth: 'comfortable', uiAppearance: DEFAULT_APPEARANCE, workspaceMode: 'terminal', workingEnterMode: 'cli', performanceMode: DEFAULT_PERFORMANCE_MODE, termThemeDark: TERM_THEME_DEFAULTS.dark, termThemeLight: TERM_THEME_DEFAULTS.light, chatThemeDark: CHAT_THEME_DEFAULTS.dark, chatThemeLight: CHAT_THEME_DEFAULTS.light, termOptionMeta: 'off', termScreenReader: false, termCopyOnSelect: false, sidebarFollowOnPress: false, notifyNeedsYou: true, notifyDone: true, notifyAsking: true, notifyReply: true, notifyNeedsYouSound: 'default', notifyNeedsYouVolume: 100, notifyDoneSound: 'none', notifyDoneVolume: 100, browserAutoOpen: true, browserPreview: true, browserLinkSwap: false, browserDarkMode: DEFAULT_BROWSER_DARK_MODE, browserDarkExceptions: [], browserAgentTools: true, browserAgentTabLimit: 3, phoneAgentTools: true, uiAgentTools: true, autoResume: AUTO_RESUME_DEFAULT, checkpointAuto: false, checkpointAutoError: '', checkpointKeep: 30, usageIndicator: true, continuePlan: false, continuePlanLimit: 3, fastForwardLocalMain: false, autoManageCLI: true, takeoverHint: true, webSearchHint: true, customShortcuts: {} };
 
 // U082: the old single `notify` switch was both halves' initial value. The
 // value migrates once; there is no remaining `notify` branch.
@@ -32,6 +31,8 @@ const savedSettings = storedSettings && typeof storedSettings === 'object' && !A
 // compared with the page's first values to decide what boot itself changed
 // (web/js/settings-sync.js).
 const storedSnapshot = { ...savedSettings };
+// Older versions stored the full-width toggle outside the shared settings.
+if (!('chatWidth' in savedSettings) && store.peek('argo.chat.wide', 0) === 1) savedSettings.chatWidth = 'full';
 if (!('notifyNeedsYou' in savedSettings) && !('notifyDone' in savedSettings)) {
   const legacy = savedSettings.notify !== false;
   savedSettings.notifyNeedsYou = legacy;
@@ -42,14 +43,10 @@ delete savedSettings.notify;
 export function defaultUi() {
   return {
     ctx: null,                 // current context key
-    contexts: {},              // key -> {tabs: [{id, tree, focus}], active, lastRoot, editor: {open, root}}
-    sizes: { sidebar: SIDEBAR_DEFAULT_PX, code: 0.46 },   // code: share of center+code width
-    codeHidden: false,         // workspace editor visibility, independent of terminal context
-    codeFocused: false,        // editor focus mode (Project/Agent areas hidden, iframes alive)
-    codeFocusRestore: null,    // pre-focus {codeHidden,sidebarHidden}, per workspace
-    editorTabs: null,          // durable {tabs:[{id,title,context,roots}], active, manual}
+    contexts: {},              // key -> {tabs: [{id, tree, focus}], active, lastRoot}
+    sizes: { sidebar: SIDEBAR_DEFAULT_PX },
     floatingTerminal: null,    // global borrowed terminal + geometry, carried to the workspace on screen
-    editorState: UI_VERSION,   // this record's schema version (layout-model.js UI_STEPS)
+    editorState: UI_VERSION,   // this record's schema version (layout-model.js upgradeUi)
     sidebarHidden: false,
     selected: [],              // trunk repo paths pinned in front ("已选仓库")
     moreOpen: false,
@@ -63,20 +60,36 @@ export function defaultUi() {
 // fields and a window cannot roll back settings another window changed
 // (web/js/settings-sync.js).
 const settingsWrites = new Set();
+const transientSettings = new Set();
 function trackedSettings(value) {
   return new Proxy(value, {
     set(target, key, next) {
-      if (typeof key === 'string') settingsWrites.add(key);
+      if (typeof key === 'string') {
+        transientSettings.delete(key);
+        settingsWrites.add(key);
+      }
       target[key] = next;
       return true;
     },
     deleteProperty(target, key) {
-      if (typeof key === 'string') settingsWrites.add(key);
+      if (typeof key === 'string') {
+        transientSettings.delete(key);
+        settingsWrites.add(key);
+      }
       return delete target[key];
     },
   });
 }
 const settingsValue = { ...DEFAULT_SETTINGS, ...savedSettings };
+
+// Host-owned settings restored for an unconfirmed/switched host or optimistic
+// rollback update in-memory `app.settings` without queueing `loom.settings`
+// persistence or letting an unrelated save resurrect the previous host's value.
+export function setTransientSetting(key, value) {
+  settingsValue[key] = value;
+  settingsWrites.delete(key);
+  transientSettings.add(key);
+}
 
 export const app = {
   projects: [],
@@ -89,7 +102,6 @@ export const app = {
   get ws() { return this.workspaces.find((w) => w.id === this.wsId) || null; },
   settings: trackedSettings(settingsValue),
   ui: defaultUi(),
-  editorChosen: false,     // the user set editor visibility this page session; ends the narrow-window default
   terms: new HostScopedMap(),      // terminal id -> info (current workspace)
   agents: new HostScopedMap(),     // run -> summary (current workspace)
   agentsByWs: new HostScopedMap(), // wsId -> summaries
@@ -106,8 +118,9 @@ export const app = {
 // The identity that scopes per-host browser records (the Agent catalog, the
 // boot snapshot): the Mac shell's saved hostID, else loomd's health host;
 // empty until one is known, and then nothing is persisted.
-export function hostIdentity() {
-  return activeHostID() === 'self' ? app.pageHostName || '' : activeHostID();
+export function hostIdentity(hostID = activeHostID()) {
+  const h = hostID || activeHostID();
+  return h === 'self' ? app.pageHostName || '' : h;
 }
 // The focused workspace as a value, and the check an async continuation makes
 // before it writes page state: the host and workspace it started under must
@@ -122,17 +135,8 @@ export const isFocusedWs = (ws) => !!ws && ws.id === app.wsId && (!ws.hostID || 
 // menus, drafts) still says whose it is.
 export const stampHost = (rows, hostID) => rows.map((row) => ({ ...row, hostID }));
 
-// The focused host's CLI profiles. A reply that arrives after the page moved to
-// another host is not stored.
-export async function loadProfiles() {
-  const hostID = activeHostID();
-  const list = await apiFor(hostID).profiles();
-  if (hostFocused(hostID)) app.profiles = list;
-  return list;
-}
-
 // Explicit Project mutations reload authoritative derived views. Session/UI
-// state and editor instances are never recreated to propagate directory changes.
+// state and pane instances are never recreated to propagate directory changes.
 export async function refreshProjectViews() {
   const hostID = activeHostID(), api = apiFor(hostID);
   const settles = viewsStale;
@@ -157,23 +161,30 @@ export async function refreshProjectViews() {
 // re-read) and skip removingRoot(path). A failed re-read settles too: the
 // reads then use the view they have.
 let viewsStale = null;
-const removing = new Map(); // checkout path -> removals of this page in flight
+const removing = new HostScopedMap(); // checkout path -> removals of this page in flight, per host
 // whileRemovingRoots runs a removal request of this page (single, batch,
 // prune) for paths. Only those paths are skipped, from the request until the
 // re-read after its answer (the server re-lists before it answers, so that
 // re-read no longer lists what it removed); other roots keep updating.
-export async function whileRemovingRoots(paths, remove) {
-  for (const p of paths) removing.set(p, (removing.get(p) || 0) + 1);
+export async function whileRemovingRoots(paths, remove, hostID = activeHostID()) {
+  const targetHost = hostID || activeHostID();
+  const map = removing.bound(targetHost);
+  for (const p of paths) map.set(p, (map.get(p) || 0) + 1);
+  const release = () => {
+    for (const p of paths) {
+      const n = (map.get(p) || 0) - 1;
+      if (n > 0) map.set(p, n); else map.delete(p);
+    }
+  };
   try { return await remove(); } finally {
-    refreshProjectViews().catch(() => { /* the view it has stays; the next frame reads again */ }).finally(() => {
-      for (const p of paths) {
-        const n = (removing.get(p) || 0) - 1;
-        if (n > 0) removing.set(p, n); else removing.delete(p);
-      }
-    });
+    if (hostFocused(targetHost)) {
+      refreshProjectViews().catch(() => { /* the view it has stays; the next frame reads again */ }).finally(release);
+    } else {
+      release();
+    }
   }
 }
-export const removingRoot = (path) => removing.has(path);
+export const removingRoot = (path, hostID = activeHostID()) => removing.bound(hostID).has(path);
 export function markProjectViewsStale() {
   if (viewsStale) return;
   let resolve;
@@ -199,6 +210,10 @@ function sanitizeStoredSettings(target, { onlyPresent = false } = {}) {
   if (!onlyPresent || 'browserDarkMode' in target) {
     target.browserDarkMode = browserDarkMode(target.browserDarkMode);
   }
+  if ((!onlyPresent || 'workingEnterMode' in target) && target.workingEnterMode !== 'queue') target.workingEnterMode = DEFAULT_SETTINGS.workingEnterMode;
+  if ((!onlyPresent || 'chatTextSize' in target) && !CHAT_SIZES.some(([size]) => size === target.chatTextSize)) target.chatTextSize = DEFAULT_SETTINGS.chatTextSize;
+  if ((!onlyPresent || 'chatWidth' in target) && !CHAT_WIDTHS.some(([width]) => width === target.chatWidth)) target.chatWidth = DEFAULT_SETTINGS.chatWidth;
+  if ((!onlyPresent || 'workspaceMode' in target) && target.workspaceMode !== 'session') target.workspaceMode = DEFAULT_SETTINGS.workspaceMode;
   if (!onlyPresent || 'uiAppearance' in target) {
     if (!validAppearance(target.uiAppearance)) target.uiAppearance = DEFAULT_SETTINGS.uiAppearance;
   }
@@ -259,13 +274,12 @@ export function loadUi(wsId, hostID = activeHostID()) {
   const saved = up.value;
   const ui = { ...d, ...saved, sizes: { ...d.sizes, ...(saved.sizes && typeof saved.sizes === 'object' ? saved.sizes : {}) }, contexts: saved.contexts && typeof saved.contexts === 'object' && !Array.isArray(saved.contexts) ? saved.contexts : {} };
   ui.editorState = UI_VERSION;
-  ui.editorTabs = sanitizeEditorTabs(saved.editorTabs);
   ui.floatingTerminal = sanitizeFloatingTerminal(saved.floatingTerminal);
   // Seed write state for an already up-to-date record so unchanged boots and
   // switches skip redundant localStorage writes and full-host native IPC scans.
   const wkey = workspaceKey(hostID, wsId);
   if (stored.editorState === UI_VERSION && !layoutWriteState.has(wkey)) {
-    layoutWriteState.set(wkey, { fingerprint: layoutFingerprint(persistableUi(ui)), at: storedAt });
+    layoutWriteState.set(wkey, { fingerprint: layoutFingerprint(ui), at: storedAt });
   }
   return ui;
 }
@@ -292,7 +306,6 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
     return false;
   }
   bus.emit('layout-saving', { hostID, wsID: wsId, contexts: ui.contexts });
-  ui = persistableUi(ui);
   const fingerprint = layoutFingerprint(ui);
   const key = workspaceKey(hostID, wsId);
   const previous = layoutWriteState.get(key);
@@ -322,6 +335,9 @@ export function persistUi(hostID, wsId, ui, at = Date.now()) {
     bus.emit('layout-save-error', { hostID, wsId, message: '浏览器拒绝保存布局（存储空间不足或被禁用），上次保存仍然保留' });
     return false;
   }
+  // Keep actual edits newer than the native mirror even if the clock moved
+  // backwards. The stale-tab check above still protects unchanged layouts.
+  at = Math.max(at, storedAt + 1);
   store.set(storageSlot(LAYOUT_SAVED_AT, hostID, wsId), at);
   layoutWriteState.set(key, { fingerprint, at });
   // The Mac shell gets the same host-scoped mirror; outside the shell this is a no-op.
@@ -389,8 +405,10 @@ export function saveSettings() {
   } else {
     // The page now runs on the record it wrote, other windows' fields included.
     // Write the raw value, not through the proxy: these are not local edits.
-    Object.assign(settingsValue, merged);
-    sanitizeStoredSettings(settingsValue);
+    const nextSnapshot = sanitizeStoredSettings({ ...merged });
+    for (const [k, v] of Object.entries(nextSnapshot)) {
+      if (!transientSettings.has(k)) settingsValue[k] = v;
+    }
     settingsWrites.clear();
   }
   bus.emit('settings', app.settings, { persisted });
@@ -406,7 +424,7 @@ window.addEventListener('storage', (event) => {
   try { record = JSON.parse(event.newValue); } catch { return; }
   if (!record || typeof record !== 'object' || Array.isArray(record)) return;
   const sanitized = sanitizeStoredSettings({ ...record }, { onlyPresent: true });
-  const applied = applyExternalSettings(settingsValue, sanitized, settingsWrites);
+  const applied = applyExternalSettings(settingsValue, sanitized, new Set([...settingsWrites, ...transientSettings]));
   if (!applied.length) return;
   bus.emit('settings', app.settings);
   bus.emit('settings-external', { keys: applied });
@@ -418,24 +436,6 @@ export function ctxUi(key) {
   let c = app.ui.contexts[key];
   if (!c) { c = { tabs: [], active: null, lastRoot: null }; app.ui.contexts[key] = c; }
   return c;
-}
-
-export const newEditorTabID = () => Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
-export function ensureEditorTabs(ws, key = app.ui.ctx) {
-  if (!ws) return null;
-  if (app.ui.editorTabs) return app.ui.editorTabs;
-  const state = { tabs: [], active: null, manual: true };
-  // No stored tabs: one default editor for the current context, never one per root.
-  const open = editorOpensByDefault(ws, key);
-  const root = editorDefaultRoot(ws, key, app.ui.contexts[key]?.lastRoot);
-  const roots = editorUsesAllRoots(ws, key) ? editorRoots(ws, key) : root && ws.roots.some(r => r.path === root) ? [root] : [];
-  if (open && roots.length) {
-    const tab = { id: newEditorTabID(), title: roots.length === 1 ? roots[0].split('/').filter(Boolean).pop() || '/' : key.slice(5), context: key, roots };
-    state.tabs.push(tab); state.active = tab.id;
-  }
-  app.ui.codeHidden = !open;
-  app.ui.editorTabs = state;
-  return state;
 }
 
 export const layoutBlockStatus = () => layoutBlock;

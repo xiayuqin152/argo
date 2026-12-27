@@ -1,6 +1,5 @@
-// The Agent session tab edits the same title as the main Agent tab. Isolate the
-// pane class from the page module so the title/API contract runs under node
-// without a browser; DOM entry, IME and redraw coverage is e2e-orca-sidebar.mjs.
+// Session info and sidebar share the same title API. Keep the native IME
+// tests on the real terminal tab input, and exercise the shared rename writer.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,10 +9,10 @@ import { workspaceKey } from '../../js/host-client.js';
 
 const source = fs.readFileSync(new URL('../../js/agents.js', import.meta.url), 'utf8');
 const renameStart = source.indexOf('const agentRenames =');
-const start = source.indexOf('class AgentSessionPane {');
-const end = source.indexOf("\nregisterPaneType('agent-session'", start);
+const start = source.indexOf('class SessionInfo {');
+const end = source.indexOf("\nsetAgentRename((p, title)", start);
 assert.ok(renameStart >= 0 && renameStart < start, 'shared Agent rename source is isolated');
-assert.ok(start >= 0 && end > start, 'AgentSessionPane source is isolated');
+assert.ok(start >= 0 && end > start, 'SessionInfo source is isolated');
 
 function paneWith(card, { reply, host = 'host-a', ws = 'ws-1', request } = {}) {
   const calls = [], events = [], cache = new Map();
@@ -46,16 +45,19 @@ function paneWith(card, { reply, host = 'host-a', ws = 'ws-1', request } = {}) {
     cliLogo: () => ({}),
     icon: () => ({}),
   };
-  vm.runInNewContext(`${source.slice(renameStart, start)}\n${source.slice(start, end)}\nglobalThis.AgentSessionPane = AgentSessionPane;`, context);
-  const pane = Object.create(context.AgentSessionPane.prototype);
+  vm.runInNewContext(`${source.slice(renameStart, start)}\n${source.slice(start, end)}\n${source.slice(source.indexOf('async function renameAgentFromPane'), source.indexOf('function renderMemberView'))}
+globalThis.SessionInfo = SessionInfo;`, context);
+  const pane = Object.create(context.SessionInfo.prototype);
   pane.run = 'run-1';
   pane.agent = card;
   pane.detail = null;
   pane.nameEl = {};
-  pane.viewEl = {};
-  pane.logoEl = { replaceChildren: () => {} };
-  pane.stEl = { replaceChildren: () => {} };
-  pane.el = { isConnected: true, offsetParent: {}, setAttribute: (name, value) => { pane.el[name] = value; } };
+  pane.dialog = { box: { querySelector: selector => {
+    assert.equal(selector, 'header > h2');
+    return pane.nameEl;
+  } } };
+  pane.requestRename = () => context.renameAgentFromPane(pane);
+  pane.saveTitle = title => context.renameAgentTitle(context.agentRenameTarget(pane.agent), title, { pane });
   Object.defineProperty(pane, 'headerTitle', { get: () => pane.nameEl.textContent });
   const updateHeader = pane.updateHeader;
   updateHeader.call(pane);
@@ -222,16 +224,16 @@ test('an ordinary left-click outside still saves on blur without composition', (
   assert.deepEqual(commits, [false]);
 });
 
-test('team tab rename starts with the manual Agent title, not its view prefix or name tag', () => {
+test('session info rename starts with the manual Agent title, not its view prefix or name tag', () => {
   const card = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
   const { pane } = paneWith(card);
-  assert.equal(pane.renameTitle(), 'argo');
+  assert.equal(pane.agent.title, 'argo');
 });
 
-test('team tab rename writes the Agent API and updates the shared card and header', async () => {
+test('session info rename writes the Agent API and updates the shared card and header', async () => {
   const card = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
   const { pane, calls, eventNames } = paneWith(card);
-  await pane.rename('中文团队');
+  await pane.saveTitle('中文团队');
   assert.deepEqual(calls, [{ hostID: 'host-a', run: 'run-1', title: '中文团队' }]);
   assert.equal(card.title, '中文团队', 'the main Agent tab reads this same card');
   assert.equal(pane.agent, card);
@@ -244,7 +246,7 @@ test('a delayed rename merges into the current shared card after refreshWs repla
   const old = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
   let release;
   const { pane, setShared } = paneWith(old, { request: () => new Promise((resolve) => { release = resolve; }) });
-  const pending = pane.rename('中文团队');
+  const pending = pane.saveTitle('中文团队');
   const current = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1', state: 'working' };
   setShared(current); // the production feed replaces both the cache and app.agents
   release({ title: '中文团队' });
@@ -252,7 +254,7 @@ test('a delayed rename merges into the current shared card after refreshWs repla
   assert.equal(current.title, '中文团队');
   assert.equal(old.title, 'argo', 'the detached pre-refresh card is not mutated');
   assert.equal(pane.agent, current);
-  assert.equal(pane.renameTitle(), '中文团队');
+  assert.equal(pane.agent.title, '中文团队');
   assert.equal(pane.headerTitle, '中文团队');
 });
 
@@ -261,7 +263,7 @@ test('a delayed background-host reply updates only its own host cache', async ()
   const other = { run: 'run-1', title: '其他宿主', hostID: 'host-b', ws: 'ws-2' };
   let release;
   const { pane, app, setShared, focusHost, events } = paneWith(old, { request: () => new Promise((resolve) => { release = resolve; }) });
-  const pending = pane.rename('原宿主中文名');
+  const pending = pane.saveTitle('原宿主中文名');
   const current = { ...old };
   setShared(current, { refreshPane: false });
   focusHost('host-b');
@@ -283,7 +285,7 @@ test('a reply for a closed member does not resurrect its card or repaint a dispo
   const old = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
   let release;
   const { pane, app, setShared, eventNames } = paneWith(old, { request: () => new Promise((resolve) => { release = resolve; }) });
-  const pending = pane.rename('关闭后的名字');
+  const pending = pane.saveTitle('关闭后的名字');
   setShared(null);
   pane.disposed = true;
   const headers = pane.headers;
@@ -299,30 +301,30 @@ test('a late reply never overwrites a newer manual title from another surface', 
   const old = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
   let release;
   const { pane, setShared, eventNames } = paneWith(old, { request: () => new Promise((resolve) => { release = resolve; }) });
-  const pending = pane.rename('旧请求名');
+  const pending = pane.saveTitle('旧请求名');
   const current = { ...old, title: '更新的手动名' };
   setShared(current);
   release({ title: '旧请求名' });
   await pending;
   assert.equal(current.title, '更新的手动名');
   assert.equal(pane.agent, current);
-  assert.equal(pane.renameTitle(), '更新的手动名');
+  assert.equal(pane.agent.title, '更新的手动名');
   assert.equal(pane.headerTitle, '更新的手动名');
   assert.deepEqual(eventNames(), []);
 });
 
-test('two tab renames cannot merge their replies out of order', async () => {
+test('two renames cannot merge their replies out of order', async () => {
   const card = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
   const releases = new Map();
   const { pane, eventNames } = paneWith(card, { request: ({ title }) => new Promise((resolve) => { releases.set(title, resolve); }) });
-  const first = pane.rename('第一个请求');
-  const second = pane.rename('第二个请求');
+  const first = pane.saveTitle('第一个请求');
+  const second = pane.saveTitle('第二个请求');
   releases.get('第二个请求')({ title: '第二个请求' });
   await second;
   releases.get('第一个请求')({ title: '第一个请求' });
   await first;
   assert.equal(card.title, '第二个请求');
-  assert.equal(pane.renameTitle(), '第二个请求');
+  assert.equal(pane.agent.title, '第二个请求');
   assert.equal(pane.headerTitle, '第二个请求');
   assert.deepEqual(eventNames(), ['agents-changed']);
 });
@@ -330,39 +332,13 @@ test('two tab renames cannot merge their replies out of order', async () => {
 test('clearing the title uses the server-resolved automatic name and the owning host', async () => {
   const card = { run: 'run-1', title: 'argo', ws: 'ws-1' };
   const { pane, calls } = paneWith(card, { reply: { title: '修复 | 登录失败' }, host: 'host-active' });
-  await pane.rename('');
+  await pane.saveTitle('');
   assert.deepEqual(calls, [{ hostID: 'host-active', run: 'run-1', title: '' }]);
   assert.equal(card.title, '修复 | 登录失败');
 });
 
-test('a vanished Agent fails before issuing a rename', async () => {
-  const { pane, calls, eventNames } = paneWith(null);
-  await assert.rejects(() => pane.rename('中文团队'), /这个 Agent 已经不在了/);
-  assert.equal(calls.length, 0);
-  assert.equal(eventNames().length, 0);
-});
-
-// Integration: the candidate's team tab shows 「团队 · 名称」 (lead-badge-model
-// labelParts) while rename edits only the stored title, from every entry.
-test('team tab keeps the 「团队 · 」 prefix while rename starts from and writes the bare title', async () => {
-  const card = { run: 'run-1', title: 'argo', hostID: 'host-a', ws: 'ws-1' };
-  const { pane } = paneWith(card);
-  assert.equal(pane.label(), '团队 · argo');
-  assert.equal(pane.renameTitle(), 'argo');
-  const renameStart = terminalSource.indexOf('const renameTitle = (p) =>');
-  const beginEnd = terminalSource.indexOf('\nfunction tabRenameInput(ren, p) {', renameStart);
-  assert.ok(renameStart >= 0 && beginEnd > renameStart, 'beginRename source is isolated');
-  const sandbox = { renaming: null, renderTabs: () => {}, createImeGuard, tabsEl: null,
-    canRename: (p) => typeof p.rename === 'function', CSS: { escape: String } };
-  vm.runInNewContext(`${terminalSource.slice(renameStart, beginEnd)}\nglobalThis.begin = beginRename;`, sandbox);
-  pane.id = 'run-1@team';
-  pane.key = 'agent-session:run-1@team';
-  assert.equal(sandbox.begin(pane), true);
-  assert.equal(sandbox.renaming.value, 'argo', 'the input starts with the bare manual title');
-  assert.equal(sandbox.renaming.original, 'argo');
-  await pane.rename('中文团队');
-  assert.equal(pane.label(), '团队 · 中文团队');
-  assert.equal(pane.el['aria-label'], '团队 · 中文团队');
-  assert.equal(pane.renameTitle(), '中文团队');
-  assert.doesNotMatch(pane.renameTitle(), /团队 · |· 团队/);
+test('a vanished Agent has no rename action', async () => {
+  const { pane, calls } = paneWith(null);
+  await pane.requestRename();
+  assert.deepEqual(calls, []);
 });

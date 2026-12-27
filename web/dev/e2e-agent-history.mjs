@@ -246,7 +246,7 @@ try {
       };
       const result = {};
       try {
-        for (const state of ['hidden', 'settings-active', 'code-focus', 'detached']) {
+        for (const state of ['hidden', 'settings-active', 'detached']) {
           const before = reads;
           if (state === 'hidden') column.hidden = true;
           else if (state === 'detached') root.remove();
@@ -265,7 +265,7 @@ try {
         return result;
       } finally { window.fetch = original; }
     });
-    for (const state of ['hidden', 'settings-active', 'code-focus', 'detached']) ok(visibility[state] === 0, `${state} history panel does not read`, engine);
+    for (const state of ['hidden', 'settings-active', 'detached']) ok(visibility[state] === 0, `${state} history panel does not read`, engine);
     ok(visibility.visible === 1, 'visible history panel still reads fresh data', engine);
     await until(() => panel.getByRole('button', { name: '刷新会话历史', exact: true }).isEnabled(), 'visibility probe finished');
     if (argv.includes('--loading-only')) { await browser.close(); browser = null; continue; }

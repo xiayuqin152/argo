@@ -22,7 +22,7 @@ import (
 // `loomd stop` + start. Every runner and CLI must stay alive and every task
 // must still finish as reported_done.
 func TestE2ETaskRunnersSurviveUpgradeAndRestart(t *testing.T) {
-	e := newE2E(t, "-overlay", upgradeTriggerOverlay(t))
+	e := newE2E(t)
 	bin := filepath.Join(e.base, "bin")
 	release := filepath.Join(e.base, "release")
 	frame := e2eTaskFrame("result", map[string]any{"report": e2eTaskReport()})
@@ -39,17 +39,7 @@ func TestE2ETaskRunnersSurviveUpgradeAndRestart(t *testing.T) {
 			e.env[i] = "PATH=" + testisolate.Path(bin)
 		}
 	}
-	// The upgrade target is a copy of the same build under another path, so
-	// the supervisor really execs a different file.
-	next := filepath.Join(e.base, "next", "argo")
-	if err := os.MkdirAll(filepath.Dir(next), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if b, err := os.ReadFile(e.bin); err != nil || os.WriteFile(next, b, 0755) != nil {
-		t.Fatalf("copy argo: %v", err)
-	}
-	trigger := filepath.Join(e.base, "trigger-upgrade")
-	e.env = append(e.env, "LOOM_CLI_PATH="+bin, "LOOM_TEST_UPGRADE_EXE="+next, "LOOM_TEST_UPGRADE_TRIGGER="+trigger,
+	e.env = append(e.env, "LOOM_CLI_PATH="+bin,
 		"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@invalid", "GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@invalid")
 	cfg := `{"gateway":{"listen":"127.0.0.1:0"},"tasks":{"maxCPU":1,"maxMem":1},"profiles":[{"name":"SlowCC","command":"slowcc","engine":"claude"},{"name":"SlowCX","command":"slowcx","engine":"codex"}]}`
 	if err := os.WriteFile(filepath.Join(e.base, "config", "loom", "config.json"), []byte(cfg), 0600); err != nil {
@@ -119,9 +109,7 @@ func TestE2ETaskRunnersSurviveUpgradeAndRestart(t *testing.T) {
 	// Supervisor upgrade: serve exits with the upgrade code and the
 	// supervisor execs the new binary.
 	oldServe := e.servePID()
-	if err := os.WriteFile(trigger, []byte("go\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	next := e.update()
 	e.waitServe(30*time.Second, func(pid int) bool { return pid > 0 && pid != oldServe })
 	if exe, err := os.Readlink("/proc/" + strconv.Itoa(e.servePID()) + "/exe"); err != nil || exe != next {
 		t.Fatalf("serve after upgrade runs %q %v, want %q", exe, err, next)

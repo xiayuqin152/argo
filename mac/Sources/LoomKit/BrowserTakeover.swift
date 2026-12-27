@@ -32,6 +32,14 @@ public enum BrowserTakeover {
             return true
         }
     }
+
+    /// Whether a pointer event actually lands on a live browser view's page
+    /// rather than a parked/hidden view, a masked overlay hole, a scaled
+    /// preview card, or a native overlay placed above the view.
+    public static func pointerTargetsView(parked: Bool, hidden: Bool, hasOverlayHoles: Bool,
+                                          inPreview: Bool, hitInView: Bool) -> Bool {
+        !parked && !hidden && !hasOverlayHoles && !inPreview && hitInView
+    }
 }
 
 /// When a tab the user took over goes back to its Agent without the user

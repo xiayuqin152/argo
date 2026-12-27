@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyze, judge, fit, monotoneShare, parseCsv, METRICS } from '../soak-trend.mjs';
+import { analyze, judge, fit, measureState, monotoneShare, parseCsv, METRICS } from '../soak-trend.mjs';
 
 const GOR = METRICS.find((m) => m.key === 'loomd_goroutines');
 const RSS = METRICS.find((m) => m.key === 'loomd_rss_kb');
@@ -116,4 +116,41 @@ test('ptyd accounts for the bounded buffers of live terminals', async (t) => {
     const rows = series(base + 12 * perTerminal).map((r) => ({ ...r, [rss.key]: r[heap.key] / 1024 }));
     assert.equal(judge(rows, rss).allowance, 12 * perTerminal / 1024);
   });
+});
+
+test('state accounts only for bounded fixture history and rejects excess bytes in each run', () => {
+  const runs = new Map([['live', true], ['churn', false]]);
+  const files = [
+    ['usage-stats.json', 2000],
+    ['sessions/live/events.jsonl', 3000],
+    ['sessions/live/observer/hooks/hooks.json', 2500],
+    ['sessions/churn/manifest.json', 512],
+    ['sessions/churn/events.jsonl', 760],
+    ['sessions/unknown/events.jsonl', 800],
+    ['sessions/live/tmp.bin', 100],
+    ['ordinary.bin', 250],
+  ];
+  assert.deepEqual(measureState(files, runs, 3, 2), {
+    state_bytes: 9922, run_count: 2, run_bytes: 3012, event_bytes: 3760, index_bytes: 2000, state_other_bytes: 1150,
+  });
+  const excess = measureState([
+    ['sessions/live/kit.json', 8193], ['sessions/churn/kit.json', 300],
+    ['sessions/live/events.jsonl', 1930], ['sessions/churn/events.jsonl', 793],
+    ['usage-stats.json', 1100],
+  ], runs, 0, 0);
+  assert.equal(excess.state_other_bytes, 1 + 10 + 25 + 76);
+});
+
+test('durable runs do not hide growth in temporary files or the same run', () => {
+  const runs = new Map(Array.from({ length: 400 }, (_, i) => [String(i), false]));
+  const files = [...runs.keys()].map(id => [`sessions/${id}/observer/hooks/hooks.json`, 3000]);
+  const verdict = extra => analyze(run((i, phase) => 0).map(({ t, phase }) => ({
+    t, phase, ...measureState(phase === 'warm' ? [] : [...files, ...extra], runs, t, 0),
+  }))).find(m => m.key === 'state_other_bytes').verdict;
+  assert.equal(verdict([]), '平稳');
+  for (const file of ['sessions/7/kit.json', 'sessions/7/events.jsonl', 'usage-stats.json', 'unknown']) {
+    assert.equal(verdict([[file, 2 << 20]]), '增长', file);
+  }
+  assert.equal(judge(run((i, phase) => phase === 'warm' ? 0 : 2 << 20, 'state_bytes'),
+    METRICS.find(m => m.key === 'state_bytes')).verdict, '增长', 'unclassified samples count all state');
 });

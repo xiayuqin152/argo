@@ -192,8 +192,10 @@ test('real pointerdown + click lifecycle does not shell persistent board body el
   };
   const dependencies = {
     './util.js': f.util,
-    './api.js': { api },
-    './state.js': { app: f.app },
+    './api.js': { api, apiFor: () => api },
+    './host-client.js': { activeHostID: () => 'self' },
+    './state.js': { app: f.app, hostFocused: () => true, stillFocused: () => true },
+    './host-storage.js': { storageSlot: (prefix, hostID) => `${prefix}.${hostID || 'self'}` },
     './commands.js': { register() {}, shortcutOf: () => 'Ctrl+P' },
     './ui.js': {
       modal: (options) => new Promise((resolve) => {

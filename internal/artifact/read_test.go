@@ -285,3 +285,47 @@ func TestUploadsDirectoryGrant(t *testing.T) {
 		status(t, err, 403)
 	}
 }
+
+func TestMDXDocumentRead(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	scope := Scope{Roots: []string{root}}
+	for _, name := range []string{"guide.mdx", "NOTES.MDX"} {
+		p := put(t, filepath.Join(root, name), []byte("# Heading\n\n<Badge>ok</Badge>\n"))
+		f, err := Read(p, scope, false)
+		if err != nil || f.Type != "text/markdown; charset=utf-8" {
+			t.Fatalf("%s: f=%+v err=%v", name, f, err)
+		}
+	}
+	bin := put(t, filepath.Join(root, "binary.mdx"), []byte("bad\x00mdx"))
+	_, err := Read(bin, scope, false)
+	status(t, err, 415)
+	outside := put(t, filepath.Join(base, "outside.mdx"), []byte("# Secret"))
+	_, err = Read(outside, scope, false)
+	status(t, err, 403)
+}
+
+func TestPersonaUploadsTempRootRequiresExplicitGrant(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	uploads := filepath.Join(home, ".persona", "uploads", "2026-12-24")
+	if err := os.MkdirAll(uploads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82")
+	imgPath := put(t, filepath.Join(uploads, "shot.png"), png)
+
+	deniedScope := Scope{Roots: []string{t.TempDir()}, Recent: func(string) (bool, error) { return false, nil }}
+	_, err := Read(imgPath, deniedScope, true)
+	status(t, err, 403)
+
+	realImg, err := filepath.EvalSymlinks(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantedScope := Scope{Roots: []string{t.TempDir()}, Recent: func(p string) (bool, error) { return p == realImg, nil }}
+	f, err := Read(imgPath, grantedScope, true)
+	if err != nil || f.Type != "image/png" {
+		t.Fatalf("Persona upload read failed: f=%+v err=%v", f, err)
+	}
+}

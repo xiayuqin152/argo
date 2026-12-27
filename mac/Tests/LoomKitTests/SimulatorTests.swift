@@ -8,19 +8,79 @@ private let simBetaDeveloperDir = "/Applications/Xcode Beta.app/Contents/Develop
 private let simCLT = "/Library/Developer/CommandLineTools"
 private let simPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1cAAAAASUVORK5CYII=")!
 
+private actor AsyncGate {
+    private var arrived = false
+    private var cancelled = false
+    private var released = false
+    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait(observeCancellation: Bool = false) async {
+        arrived = true
+        for w in arrivalWaiters { w.resume() }
+        arrivalWaiters.removeAll()
+        if released { return }
+        if observeCancellation {
+            await withTaskCancellationHandler {
+                await self.waitRelease()
+            } onCancel: {
+                Task { await self.markCancelled() }
+            }
+        } else {
+            await waitRelease()
+        }
+    }
+
+    private func waitRelease() async {
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    private func markCancelled() {
+        cancelled = true
+        for w in cancelWaiters { w.resume() }
+        cancelWaiters.removeAll()
+    }
+
+    func waitUntilEntered() async {
+        if arrived { return }
+        await withCheckedContinuation { arrivalWaiters.append($0) }
+    }
+
+    func waitUntilCancelled() async {
+        if cancelled { return }
+        await withCheckedContinuation { cancelWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        for w in releaseWaiters { w.resume() }
+        releaseWaiters.removeAll()
+    }
+}
+
 private actor SimulatorFixture: SimulatorInputDriver {
     var booted = false
     var mode = "ready"
     var calls: [[String]] = []
     var inputs: [(String, SimulatorInput)] = []
     var releases: [String] = []
+    var events: [String] = []
     var preparations = 0
     var activeDeveloperDir = simDeveloperDir
     var registeredDeveloperDir: String? = simDeveloperDir
     var registeredLookups = 0
     var preparedDirectories: [String] = []
+    private var inventoryGate: AsyncGate?
+    private var launchGate: (bundleId: String, gate: AsyncGate)?
+    private var releaseGate: AsyncGate?
     func setMode(_ value: String) { mode = value }
     func setToolchain(active: String, registered: String?) { activeDeveloperDir = active; registeredDeveloperDir = registered }
+    func armInventoryGate(_ gate: AsyncGate?) { inventoryGate = gate }
+    func armLaunchGate(bundleId: String, gate: AsyncGate?) { launchGate = gate.map { (bundleId, $0) } }
+    func armReleaseGate(_ gate: AsyncGate?) { releaseGate = gate }
+    func eventLog() -> [String] { events }
     func registeredXcode() -> String? { registeredLookups += 1; return registeredDeveloperDir }
     func toolchainSnapshot() -> (Int, [String]) { (registeredLookups, preparedDirectories) }
     func command(_ path: String, _ rawArgs: [String], _ timeout: TimeInterval) async throws -> Data {
@@ -56,6 +116,10 @@ private actor SimulatorFixture: SimulatorInputDriver {
             return Data()
         }
         if args == ["simctl", "list", "--json"] {
+            if let gate = inventoryGate {
+                inventoryGate = nil
+                await gate.enterAndWait()
+            }
             if mode == "list-failure" { throw MacCapError(.failed, "CoreSimulator fixture failure 42") }
             if ["setup-license", "setup-first-launch", "setup-check-failure", "setup-license-timeout", "setup-first-launch-cancelled", "list-process-failure"].contains(mode) { throw failure(1, "CoreSimulator fixture failure 42") }
             if mode == "invalid-json" { return Data("invalid fixture JSON".utf8) }
@@ -64,6 +128,13 @@ private actor SimulatorFixture: SimulatorInputDriver {
             let available = mode != "unavailable"
             let devices: [[String: Any]] = mode == "no-runtime" ? [] : [["udid": simUDID, "name": "iPhone fixture", "state": booted ? "Booted" : "Shutdown", "isAvailable": available]]
             return try JSONSerialization.data(withJSONObject: ["runtimes": [["identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-5", "version": "18.5", "isAvailable": available]], "devices": ["com.apple.CoreSimulator.SimRuntime.iOS-18-5": devices]])
+        }
+        if args.contains("launch"), let target = launchGate, args.last == target.bundleId {
+            launchGate = nil
+            events.append("launch-start:" + target.bundleId)
+            await target.gate.enterAndWait(observeCancellation: true)
+            events.append("launch-end:" + target.bundleId)
+            try Task.checkCancellation()
         }
         if args.contains("boot") { if mode == "boot-failure" { throw MacCapError(.failed, "simctl boot: fixture failure 42") }; booted = true }
         if args.contains("bootstatus") {
@@ -82,7 +153,15 @@ private actor SimulatorFixture: SimulatorInputDriver {
         preparedDirectories.append(developerDir)
     }
     func send(session: String, udid: String, input: SimulatorInput) async throws { try Task.checkCancellation(); inputs.append((session, input)) }
-    func release(session: String) { releases.append(session) }
+    func release(session: String) async {
+        events.append("release-start:" + session)
+        if let gate = releaseGate {
+            releaseGate = nil
+            await gate.enterAndWait()
+        }
+        releases.append(session)
+        events.append("release-end:" + session)
+    }
     func snapshot() -> ([[String]], Int, Int, Int) { (calls, preparations, inputs.count, releases.count) }
 }
 
@@ -366,5 +445,227 @@ final class SimulatorTests: XCTestCase {
         XCTAssertEqual(ProcessInfo.processInfo.environment["DEVELOPER_DIR"], before)
         do { _ = try await SimulatorHost.execute("/bin/sh", ["-c", "printf 'fixture stderr' >&2; exit 69"], 5); XCTFail("nonzero command accepted") }
         catch let error as SimulatorCommandFailure { XCTAssertEqual(error.status, 69); XCTAssertEqual(error.stderr, "fixture stderr") }
+    }
+
+    func testDetachRejectsResumingJobsAndHoldsReservationUntilDrainCompletes() async throws {
+        let (host, fixture) = make()
+        let session = try await connect(host)
+
+        let jobGate = AsyncGate()
+        await fixture.armLaunchGate(bundleId: "com.example.first", gate: jobGate)
+        let firstJob = Task {
+            try await host.request(owner: "paired-a", op: "launch", args: ["workspace": "ws-a", "session": session, "bundleId": "com.example.first"])
+        }
+        await jobGate.waitUntilEntered()
+
+        let inventoryGate = AsyncGate()
+        await fixture.armInventoryGate(inventoryGate)
+        let secondJob = Task {
+            try await host.request(owner: "paired-a", op: "launch", args: ["workspace": "ws-a", "session": session, "bundleId": "com.example.second"])
+        }
+        await inventoryGate.waitUntilEntered()
+
+        let releaseGate = AsyncGate()
+        await fixture.armReleaseGate(releaseGate)
+        let disconnectTask = Task {
+            try await host.request(owner: "paired-a", op: "disconnect", args: ["workspace": "ws-a", "session": session])
+        }
+        await jobGate.waitUntilCancelled()
+
+        // While detach awaits work1.result, bindings[scope] is already cleared
+        // and reservations[udid] is still held for both same and other scopes.
+        let statusDuringDrain = try await host.request(owner: "paired-a", op: "status", args: ["workspace": "ws-a"])
+        XCTAssertTrue(statusDuringDrain["session"] is NSNull)
+        do {
+            _ = try await host.request(owner: "paired-a", op: "screenshot", args: ["workspace": "ws-a", "session": session])
+            XCTFail("fresh request during detach must fail")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .notFound)
+        }
+        do {
+            _ = try await connect(host, "paired-a", "ws-a")
+            XCTFail("same workspace must wait for detach drain before re-binding UDID")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .unavailable)
+        }
+        do {
+            _ = try await connect(host, "paired-b", "ws-b")
+            XCTFail("other workspace must not bind UDID while detach is draining")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        // Let work1 unwind so detach advances into await input.release(session:).
+        await jobGate.release()
+        await releaseGate.waitUntilEntered()
+
+        // Resume Request 2 from inventory while detach is suspended in input.release.
+        await inventoryGate.release()
+        do {
+            _ = try await secondJob.value
+            XCTFail("request resuming from inventory during detach must abort without spawning a job")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+
+        // Reservation must remain held until input.release finishes.
+        do {
+            _ = try await connect(host, "paired-b", "ws-b")
+            XCTFail("other workspace must not bind UDID before input.release finishes")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+        do {
+            _ = try await connect(host, "paired-a", "ws-a")
+            XCTFail("same workspace must not bind UDID before input.release finishes")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .unavailable)
+        }
+
+        await releaseGate.release()
+        let disconnected = try await disconnectTask.value
+        XCTAssertEqual(disconnected["disconnected"] as? Bool, true)
+        do { _ = try await firstJob.value; XCTFail("cancelled job must not succeed") } catch { }
+
+        let calls = await fixture.snapshot().0
+        XCTAssertFalse(calls.contains { $0.contains("com.example.second") }, "resuming job must never run simctl launch")
+        let events = await fixture.eventLog()
+        let launchEnd = try XCTUnwrap(events.firstIndex(of: "launch-end:com.example.first"))
+        let releaseStart = try XCTUnwrap(events.firstIndex(of: "release-start:" + session))
+        XCTAssertLessThan(launchEnd, releaseStart, "active job must drain before input.release runs")
+
+        let nextSession = try await connect(host, "paired-b", "ws-b")
+        XCTAssertNotEqual(nextSession, session)
+    }
+
+    func testDetachWithoutActiveJobRejectsResumingRequestAcrossInputRelease() async throws {
+        let (host, fixture) = make()
+        let session = try await connect(host)
+
+        let inventoryGate = AsyncGate()
+        await fixture.armInventoryGate(inventoryGate)
+        let screenshotTask = Task {
+            try await host.request(owner: "paired-a", op: "screenshot", args: ["workspace": "ws-a", "session": session])
+        }
+        await inventoryGate.waitUntilEntered()
+
+        let releaseGate = AsyncGate()
+        await fixture.armReleaseGate(releaseGate)
+        let disconnectTask = Task {
+            try await host.request(owner: "paired-a", op: "disconnect", args: ["workspace": "ws-a", "session": session])
+        }
+        await releaseGate.waitUntilEntered()
+
+        let callsBeforeResume = (await fixture.snapshot()).0.filter { $0.contains("screenshot") }.count
+        await inventoryGate.release()
+        do {
+            _ = try await screenshotTask.value
+            XCTFail("screenshot resuming during detach must abort")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        let callsAfterResume = (await fixture.snapshot()).0.filter { $0.contains("screenshot") }.count
+        XCTAssertEqual(callsBeforeResume, callsAfterResume, "screenshot must not run after detach began")
+
+        await releaseGate.release()
+        let reply = try await disconnectTask.value
+        XCTAssertEqual(reply["disconnected"] as? Bool, true)
+        _ = try await connect(host, "paired-a", "ws-a")
+    }
+
+    func testAbortCancelsAndDrainsBeforeReleasingReservation() async throws {
+        let (host, fixture) = make()
+        let session = try await connect(host)
+
+        let jobGate = AsyncGate()
+        await fixture.armLaunchGate(bundleId: "com.example.aborting", gate: jobGate)
+        let activeJob = Task {
+            try await host.request(owner: "paired-a", op: "launch", args: ["workspace": "ws-a", "session": session, "bundleId": "com.example.aborting"])
+        }
+        await jobGate.waitUntilEntered()
+
+        let inventoryGate = AsyncGate()
+        await fixture.armInventoryGate(inventoryGate)
+        let lateJob = Task {
+            try await host.request(owner: "paired-a", op: "launch", args: ["workspace": "ws-a", "session": session, "bundleId": "com.example.late"])
+        }
+        await inventoryGate.waitUntilEntered()
+
+        let releaseGate = AsyncGate()
+        await fixture.armReleaseGate(releaseGate)
+        let abortTask = Task { await host.abort(owner: "paired-a") }
+        await jobGate.waitUntilCancelled()
+
+        do {
+            _ = try await connect(host, "paired-b", "ws-b")
+            XCTFail("UDID must remain reserved while abort drains active job")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        await jobGate.release()
+        await releaseGate.waitUntilEntered()
+        await inventoryGate.release()
+
+        do {
+            _ = try await lateJob.value
+            XCTFail("late request must abort during host abort")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .aborted)
+        }
+        do {
+            _ = try await connect(host, "paired-b", "ws-b")
+            XCTFail("UDID must remain reserved until abort finishes input.release")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        await releaseGate.release()
+        await abortTask.value
+        do { _ = try await activeJob.value; XCTFail("aborted job must not succeed") } catch { }
+
+        let calls = await fixture.snapshot().0
+        XCTAssertFalse(calls.contains { $0.contains("com.example.late") })
+        _ = try await connect(host, "paired-b", "ws-b")
+    }
+
+    func testDisconnectDuringPendingConnectHoldsReservationUntilReleaseCompletes() async throws {
+        let (host, fixture) = make()
+        await fixture.setMode("slow-boot")
+        let requested = UUID().uuidString
+        let pendingConnect = Task {
+            try await host.request(owner: "paired-a", op: "connect", args: ["workspace": "ws-a", "udid": simUDID, "session": requested])
+        }
+        for _ in 0..<100 {
+            if (await fixture.snapshot()).0.contains(where: { $0.contains("bootstatus") }) { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+
+        let releaseGate = AsyncGate()
+        await fixture.armReleaseGate(releaseGate)
+        let disconnectTask = Task {
+            try await host.request(owner: "paired-a", op: "disconnect", args: ["workspace": "ws-a", "session": requested])
+        }
+        await releaseGate.waitUntilEntered()
+
+        await fixture.setMode("ready")
+        do {
+            _ = try await connect(host, "paired-a", "ws-a")
+            XCTFail("same workspace must wait for pending disconnect release")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .unavailable)
+        }
+        do {
+            _ = try await connect(host, "paired-b", "ws-b")
+            XCTFail("other workspace must wait for pending disconnect release")
+        } catch let error as MacCapError {
+            XCTAssertEqual(error.code, .denied)
+        }
+
+        await releaseGate.release()
+        let disconnected = try await disconnectTask.value
+        XCTAssertEqual(disconnected["disconnected"] as? Bool, true)
+        do { _ = try await pendingConnect.value; XCTFail("disconnected pending connect must fail") } catch { }
+        _ = try await connect(host, "paired-b", "ws-b")
     }
 }

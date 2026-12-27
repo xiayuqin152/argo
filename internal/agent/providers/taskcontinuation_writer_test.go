@@ -204,7 +204,7 @@ func TestResumedWriterLeadCLIProbeProcess(t *testing.T) {
 	if os.Getenv("ARGO_TASK_SEND_PROBE") != "1" {
 		return
 	}
-	readTaskUsage = func() (TaskUsage, error) { return readTestUsage(os.Getenv("LOOM_TASK_TEST_USAGE")) }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(os.Getenv("LOOM_TASK_TEST_USAGE")) }
 	TestTaskSendProbeProcess(t)
 }
 

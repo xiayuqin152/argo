@@ -1,12 +1,14 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"loom/internal/discover"
 )
@@ -49,65 +51,83 @@ func (s *Store) AddProjectRoots(id string, paths []string) (Project, []string, e
 	if len(paths) == 0 {
 		return Project{}, nil, fmt.Errorf("%w：没有选择目录", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, writeErr := s.beginUpdate()
+	var p *Project
+	switch {
+	case writeErr == nil:
+		defer unlock()
+		for i := range f.Projects {
+			if f.Projects[i].ID == id {
+				p = &f.Projects[i]
+				break
+			}
+		}
+		if p == nil {
+			return Project{}, nil, ErrNotFound
+		}
+	case errors.Is(writeErr, os.ErrPermission), errors.Is(writeErr, unix.EROFS):
+		// Re-selecting a saved directory (including an alias) is a read.
+		// Only resolve against a private snapshot when we cannot take the lock.
+		snapshot, err := s.GetProjectReadOnly(id)
+		if err != nil {
+			return Project{}, nil, err
+		}
+		p = &snapshot
+	default:
+		return Project{}, nil, writeErr
+	}
+	selected, added, err := p.selectRoots(paths)
 	if err != nil {
 		return Project{}, nil, err
 	}
-	for i := range f.Projects {
-		p := &f.Projects[i]
-		if p.ID != id {
+	if len(added) == 0 {
+		return p.withRootMetadata(), selected, nil
+	}
+	if writeErr != nil {
+		return Project{}, nil, writeErr
+	}
+	unresolved := labelRoots(p.Roots, added)
+	if err := s.write(f); err != nil {
+		return Project{}, nil, err
+	}
+	return p.withVerifiedRepos(unresolved), selected, nil
+}
+
+func (p *Project) selectRoots(paths []string) ([]string, map[string]discover.Checkout, error) {
+	// Resolve the existing roots once: a batch of hundreds must not
+	// re-resolve every saved root for every new path.
+	byReal := map[string]string{}
+	for _, previous := range p.Roots {
+		if existing, err := filepath.EvalSymlinks(previous.Path); err == nil {
+			if _, ok := byReal[existing]; !ok {
+				byReal[existing] = previous.Path
+			}
+		}
+	}
+	selected := make([]string, len(paths))
+	added := make(map[string]discover.Checkout, len(paths))
+	for j, path := range paths {
+		if !filepath.IsAbs(path) {
+			return nil, nil, fmt.Errorf("%w：目录必须是绝对路径：%s", ErrInvalid, path)
+		}
+		if saved, ok := savedRoot(p.Roots, path); ok {
+			selected[j] = saved
 			continue
 		}
-		// Resolve the existing roots once: a batch of hundreds must not
-		// re-resolve every saved root for every new path.
-		byReal := map[string]string{}
-		for _, previous := range p.Roots {
-			if existing, err := filepath.EvalSymlinks(previous.Path); err == nil {
-				if _, ok := byReal[existing]; !ok {
-					byReal[existing] = previous.Path
-				}
-			}
+		root, checkout, err := makeRoot(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
 		}
-		selected := make([]string, len(paths))
-		added := false
-		for j, path := range paths {
-			if !filepath.IsAbs(path) {
-				return Project{}, nil, fmt.Errorf("%w：目录必须是绝对路径：%s", ErrInvalid, path)
-			}
-			if saved, ok := savedRoot(p.Roots, path); ok {
-				selected[j] = saved
-				continue
-			}
-			path = filepath.Clean(path)
-			root, err := MakeRoot(path)
-			if err != nil {
-				return Project{}, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
-			}
-			real, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return Project{}, nil, fmt.Errorf("%w：%v", ErrInvalid, err)
-			}
-			if existing, ok := byReal[real]; ok {
-				selected[j] = existing
-				continue
-			}
-			p.Roots = append(p.Roots, root)
-			byReal[real] = root.Path
-			selected[j] = root.Path
-			added = true
+		if existing, ok := byReal[checkout.Path]; ok {
+			selected[j] = existing
+			continue
 		}
-		if !added {
-			return *p, selected, nil
-		}
-		labelRootNames(p.Roots)
-		if err := s.write(f); err != nil {
-			return Project{}, nil, err
-		}
-		return *p, selected, nil
+		p.Roots = append(p.Roots, root)
+		byReal[checkout.Path] = root.Path
+		selected[j] = root.Path
+		added[root.Path] = checkout
 	}
-	return Project{}, nil, ErrNotFound
+	return selected, added, nil
 }
 
 // ManualRoots validates a full, explicitly selected membership list. Retained
@@ -125,82 +145,119 @@ func ManualRoots(paths []string, previous []Root) ([]Root, error) {
 	}
 	roots := make([]Root, 0, len(paths))
 	seenReal := map[string]bool{}
+	added := make(map[string]discover.Checkout, len(paths))
 	for _, p := range paths {
 		if !filepath.IsAbs(p) {
 			return nil, fmt.Errorf("目录必须是绝对路径：%s", p)
 		}
 		p = filepath.Clean(p)
-		real, resolveErr := filepath.EvalSymlinks(p)
 		if prev, ok := byPath[p]; ok {
 			// Historical aliases may each own a context. Keep each existing path.
 			roots = append(roots, prev)
-			if resolveErr == nil {
-				seenReal[real] = true
-			}
 			continue
 		}
-		if resolveErr == nil {
-			if prev, ok := byReal[real]; ok {
-				roots = append(roots, prev)
-				seenReal[real] = true
-				continue
+		if len(byReal) != 0 {
+			if real, err := filepath.EvalSymlinks(p); err == nil {
+				if prev, ok := byReal[real]; ok {
+					roots = append(roots, prev)
+					continue
+				}
 			}
 		}
-		root, err := MakeRoot(p)
+		root, checkout, err := makeRoot(p)
 		if err != nil {
 			return nil, err
 		}
-		if !seenReal[real] {
+		if !seenReal[checkout.Path] {
 			roots = append(roots, root)
-			seenReal[real] = true
+			seenReal[checkout.Path] = true
+			added[p] = checkout
 		}
 	}
-
-	return LabelManualRoots(roots), nil
+	roots = dedupe(roots)
+	labelRoots(roots, added)
+	return roots, nil
 }
 
 // LabelManualRoots refreshes available Git metadata and distinguishes display
 // names. Paths are the context identity; unavailable existing roots stay intact.
 func LabelManualRoots(roots []Root) []Root {
 	out := dedupe(roots)
-	var checkouts []discover.Checkout
-	var indexes []int
-	for i, r := range out {
-		real, err := evalSymlinksForLabel(r.Path)
-		if err != nil {
-			continue
-		}
-		if c, err := inspectCached(real); err == nil {
-			checkouts = append(checkouts, c)
-			indexes = append(indexes, i)
-		}
-	}
-	for j, r := range discover.LabelRoots(checkouts) {
-		i := indexes[j]
-		out[i] = Root{Path: out[i].Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}
-	}
-	counts := map[string]int{}
-	for _, r := range out {
-		counts[r.Name]++
-	}
-	for i, r := range out {
-		if counts[r.Name] > 1 {
-			out[i].Name = r.Path
-		}
-	}
+	labelRoots(out, nil)
 	return out
 }
 
-// labelRootNames refreshes display labels without changing saved identities or
-// directory kinds, including historical aliases that each own a context.
-func labelRootNames(roots []Root) {
-	names := map[string]string{}
-	for _, r := range LabelManualRoots(roots) {
-		names[r.Path] = r.Name
+// labelRoots refreshes a private slice. Keep the saved identity of an
+// unavailable worktree so a registration edit cannot replace it with a label
+// from a different checkout. View callers can handle those indices separately.
+func labelRoots(roots []Root, added map[string]discover.Checkout) (unresolved []int) {
+	// Only linked checkouts need a second pass: a later selected primary
+	// can supply their label when the Git directory lives elsewhere.
+	type linkedRoot struct {
+		index    int
+		checkout discover.Checkout
 	}
-	for i := range roots {
-		roots[i].Name = names[roots[i].Path]
+	var linked []linkedRoot
+	primary := make(map[string]string)
+	label := func(i int, c discover.Checkout) {
+		r := c.Root()
+		root := &roots[i]
+		root.Name, root.Repo, root.Kind, root.Worktree = r.Name, r.Repo, r.Kind, r.Worktree
 	}
+	for i, r := range roots {
+		c, ok := added[r.Path]
+		if !ok {
+			c, ok = r.currentCheckout()
+		}
+		if !ok {
+			if r.savedWorktree() {
+				unresolved = append(unresolved, i)
+			}
+			continue
+		}
+		if c.Common == "" {
+			continue
+		}
+		if c.Linked {
+			linked = append(linked, linkedRoot{i, c})
+		} else {
+			primary[c.Common] = c.Path
+			label(i, c)
+		}
+	}
+	for _, l := range linked {
+		c := l.checkout
+		if p, ok := primary[c.Common]; ok {
+			c.Primary = p
+		}
+		label(l.index, c)
+	}
+	if len(roots) < 2 {
+		return unresolved
+	}
+	names := make(map[string]string, len(roots))
+	for _, r := range roots {
+		if path, known := names[r.Name]; known && path != r.Path {
+			names[r.Name] = ""
+		} else {
+			names[r.Name] = r.Path
+		}
+	}
+	for i, r := range roots {
+		if names[r.Name] == "" {
+			roots[i].Name = r.Path
+		}
+	}
+	return unresolved
+}
+
+func (r Root) currentCheckout() (discover.Checkout, bool) {
+	real, err := evalSymlinksForLabel(r.Path)
+	if err != nil {
+		return discover.Checkout{}, false
+	}
+	c, err := InspectCheckout(real)
+	return c, err == nil && (!r.savedWorktree() || r.matchesWorktree(c))
 }
 
 // inspect reads a checkout's git metadata (a seam for the cache test).
@@ -216,14 +273,20 @@ type gitStampVal struct {
 	ino    uint64
 	mod    int64
 	size   int64
-	mode   os.FileMode
+	mode   uint32
 	exists bool
 }
 
 type inspected struct {
 	stamp gitStampVal
+	admin *worktreeAdminFiles
 	c     discover.Checkout
 	err   error
+}
+
+type worktreeAdminFiles struct {
+	paths  [3]string
+	stamps [3]fileStatStamp
 }
 
 type labelRealEntry struct {
@@ -245,19 +308,19 @@ const (
 )
 
 func lstatStamp(p string) (gitStampVal, error) {
-	info, err := os.Lstat(p)
+	var st unix.Stat_t
+	err := unix.Lstat(p, &st)
+	for err == unix.EINTR {
+		err = unix.Lstat(p, &st)
+	}
 	if err != nil {
 		return gitStampVal{}, err
 	}
-	var ino uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-		ino = st.Ino
-	}
 	return gitStampVal{
-		ino:    ino,
-		mod:    info.ModTime().UnixNano(),
-		size:   info.Size(),
-		mode:   info.Mode(),
+		ino:    uint64(st.Ino),
+		mod:    st.Mtim.Nano(),
+		size:   st.Size,
+		mode:   uint32(st.Mode),
 		exists: true,
 	}, nil
 }
@@ -309,22 +372,62 @@ func evalSymlinksForLabel(path string) (string, error) {
 	return real, nil
 }
 
-func inspectCached(real string) (discover.Checkout, error) {
+// InspectCheckout inspects a canonical checkout path, sharing the metadata
+// cache between saved roots and linked worktree refreshes. It grants no access.
+func InspectCheckout(real string) (discover.Checkout, error) {
 	stamp := gitStamp(real)
 	inspectMu.RLock()
 	hit, ok := inspectCache[real]
 	inspectMu.RUnlock()
-	if ok && hit.stamp == stamp {
+	if ok && hit.stamp == stamp && (hit.admin == nil || hit.admin.unchanged()) {
 		return hit.c, hit.err
 	}
 	c, err := inspect(real)
+	if c.Indirect {
+		return c, err // the stamps below would only cover the old targets
+	}
+	var admin *worktreeAdminFiles
+	if err == nil && c.Linked {
+		// Changes to the registration don't rewrite the checkout's .git file.
+		// Capture the dependency stamps around the inspection we will cache.
+		admin = stampWorktreeAdmin(c.GitDir)
+		confirmed, checkErr := inspect(real)
+		if checkErr != nil {
+			return confirmed, checkErr
+		}
+		if c != confirmed || !admin.unchanged() {
+			return confirmed, nil // metadata changed mid-inspection; return fresh result without caching
+		}
+	}
+	if err != nil && stamp.exists && stamp.mode&unix.S_IFMT == unix.S_IFREG {
+		// A gitfile can start working again after its target is repaired.
+		return c, err
+	}
 	inspectMu.Lock()
 	if len(inspectCache) >= maxInspectCache {
 		inspectCache = map[string]inspected{}
 	}
-	inspectCache[real] = inspected{stamp: stamp, c: c, err: err}
+	inspectCache[real] = inspected{stamp: stamp, admin: admin, c: c, err: err}
 	inspectMu.Unlock()
 	return c, err
+}
+
+func stampWorktreeAdmin(dir string) *worktreeAdminFiles {
+	admin := &worktreeAdminFiles{}
+	for i, file := range [...]string{"HEAD", "commondir", "gitdir"} {
+		admin.paths[i] = filepath.Join(dir, file)
+		admin.stamps[i], _ = statFileStamp(admin.paths[i])
+	}
+	return admin
+}
+
+func (admin *worktreeAdminFiles) unchanged() bool {
+	for i, path := range admin.paths {
+		if stamp, err := statFileStamp(path); err != nil || stamp != admin.stamps[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // SameRepo compares real Git identities instead of possibly ambiguous names.

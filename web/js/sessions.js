@@ -104,6 +104,7 @@ export async function launchNativeSession(s, mode, ws = app.wsId, extra = {}) {
         hostID: focus.hostID,
         ws: termWS,
         ctx: termCtx,
+        onCancel: ({ stale } = {}) => finishSwitch(stale ? 'stale' : 'failed'),
         then: async () => {
           try {
             if (switchIntent && !switchIntent()) { finishSwitch('stale'); return; }

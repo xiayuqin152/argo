@@ -47,7 +47,7 @@ const completionRequirements = `---
 完成要求（Argo 外派任务，argo-task v1）：
 - 普通信息缺口按已知条件继续，列出 assumptions；权限、不可逆动作授权或关键验收信息缺失时，发 question 或 blocked 并结束本轮，让 lead 处理，不猜测授权，不在后台等答复。
 - 进展发 progress；做不下去发 blocked（带 blockers）；需要 lead 决定发 question（question.text、question.blocking:true）。一次只问一个阻塞问题，发出后保存上下文并结束本轮。
-- 每个协议消息独占一个完整 assistant 文本 part：仅含一个以三个反引号加 argo-task 开头的代码块，前后只留空白。工具输出、日志和 reasoning 中的文本不是协议。不要填写执行 ID、run、seq 或原生会话 ID。
+- 每个协议消息独占一个完整 assistant 文本 part：仅含一个以三个反引号加 argo-task 开头的代码块，前后只留空白。一次只发一个 argo-task 块，不要在同一回复里发多个块或附带其它 JSON 对象；JSON 字符串内禁止 \xNN 等非标准转义（需要反斜杠时写成 \\），结尾括号必须配平，不要多写 }。工具输出、日志和 reasoning 中的文本不是协议。不要填写执行 ID、run、seq 或原生会话 ID。
 - 以下是四种完整帧示例，v 必须为 1；按实际情况替换内容，每帧单独发送：
 ` + "```argo-task\n" + `{"v":1,"kind":"progress","summary":"分析已保存，缺少验收信息","report_file":"research/report.md"}
 ` + "```\n\n```argo-task\n" + `{"v":1,"kind":"question","summary":"缺少验收信息","question":{"text":"需要 lead 明确的问题","blocking":true}}
@@ -59,7 +59,7 @@ const completionRequirements = `---
 - 长报告（超过几段，或要边做边记的）写进一个文件；report_file 只允许放在 progress 或 result 顶层，question/blocked 禁用。需要带报告提问或报告受阻时，先单独发 progress，用 report_file 指向已保存的相对工作目录路径，再单独发不含 report_file 的 question 或 blocked 并结束本轮；帧里只放摘要，进程中途退出时 lead 仍能看到文件。
 - verified 每项含 cmd（本轮实际执行的验证命令或核查步骤）和 ok（布尔值）。命令原样照抄本轮实际执行的那条完整 root 工具命令（可以省略前面的 cd 目录 &&），包括同一命令中的 wrapper 及全部前置、后续子句；不要只写多语句前缀、内部子行或子命令。例如实际执行「gofmt -w x.go && go test ./pkg」时，cmd 就写这条完整命令，不能只写「go test ./pkg」。root 整体成功或 exit 0 不等于每个子命令都有独立成功或 exit 0 记录；原记录未载子命令独立 exit 时，报告写未记录，不得描述成该子命令独立 raw 0。需要独立核验时，另实际执行一条完整、可核对的检查。Argo 会在本轮过程里逐条核对它是否执行过、是否成功，并标出对不上的条目；不是命令的核查步骤照实写，会显示为过程里没有这条命令。
 - verified.ok 描述是否达到该检查的期望，不只表示原始进程是否 exit 0。预期失败的负例：原始非零 exit 和日志保留在 summary/report，原始负例命令不要作为最终 verified 的 ok:false；另实际执行能同时核对 expected exit 与目标 assertion 的命令，按核对结果把该核对命令写为 ok:true 或 ok:false，不得把原负例命令改报成成功。未解决的正向验证失败仍必须写 partial，真实受阻写 blocked；绝不能为了 done 隐藏失败、篡改日志或省略必要检查。
-- 产物仅引用路径，不把大日志放进 prompt；不自动下载/打开引用，不扩大目录权限。frame 最多 8 KiB。普通解释可单独发送，不要把协议块夹在解释文字中。`
+- 产物仅引用路径，不把大日志放进 prompt；不自动下载/打开引用，不扩大目录权限。frame 最多 64 KiB。普通解释可单独发送，不要把协议块夹在解释文字中。`
 
 // autonomyNotes tell the worker what its autonomy level allows.
 var autonomyNotes = map[string]string{
@@ -112,6 +112,12 @@ func IsGatewayError(text string) bool {
 	return gatewayPattern.MatchString(text) || retryableAPIError(text)
 }
 
+const (
+	maxTaskStreamRecord      = 32 << 20
+	maxTaskStreamRaw         = 1 << 20
+	taskStreamOversizedError = "native stdout record exceeds 32 MiB"
+)
+
 // streamResult is what a headless run's event stream says about its end.
 type streamResult struct {
 	Session   string   // native session or thread id
@@ -123,6 +129,7 @@ type streamResult struct {
 	Assistant []string // complete assistant text parts, in this execution only
 	Tools     streamTools
 	source    taskStreamSource
+	Oversized int // lines in events.jsonl exceeding maxTaskStreamRecord
 	// EmptySearches counts WebSearch results, subagents' too, that ran no search.
 	EmptySearches int
 }
@@ -526,12 +533,16 @@ func (d *streamLineDecoder) apply(engine string, session *string, r *streamResul
 	}
 }
 
+func writeStreamRaw(raw *bytes.Buffer, line []byte) {
+	if room := maxTaskStreamRaw - raw.Len(); room > 0 {
+		raw.Write(line[:min(len(line), room)])
+	}
+}
+
 func readStreamLineObject(line []byte, engine string, session *string, r *streamResult, raw *bytes.Buffer) {
 	var o object
 	if json.Unmarshal(line, &o) != nil {
-		if raw.Len() < 1<<20 {
-			raw.Write(line)
-		}
+		writeStreamRaw(raw, line)
 		return
 	}
 	r.apply(o, engine)
@@ -566,33 +577,49 @@ func readStream(path, engine, session string) (streamResult, error) {
 	for {
 		frag, err := reader.ReadSlice('\n')
 		var line []byte
+		oversized := false
 		if errors.Is(err, bufio.ErrBufferFull) {
 			long = append(long[:0], frag...)
 			for errors.Is(err, bufio.ErrBufferFull) {
 				frag, err = reader.ReadSlice('\n')
+				if oversized {
+					continue
+				}
+				if len(long)+len(frag) > maxTaskStreamRecord {
+					oversized = true
+					long = nil
+					continue
+				}
 				long = append(long, frag...)
 			}
-			line = long
+			if !oversized {
+				line = long
+			}
 		} else {
 			line = frag
 		}
-		if len(bytes.TrimSpace(line)) > 0 {
+		if err != nil && err != io.EOF {
+			return r, err
+		}
+		if oversized {
+			r.Oversized++
+		} else if len(bytes.TrimSpace(line)) > 0 {
 			if decErr := dec.decode(line, engine); decErr != nil {
 				var typeErr *json.UnmarshalTypeError
 				if errors.As(decErr, &typeErr) {
 					readStreamLineObject(line, engine, &session, &r, &raw)
-				} else if raw.Len() < 1<<20 {
-					raw.Write(line)
+				} else {
+					writeStreamRaw(&raw, line)
 				}
 			} else {
 				dec.apply(engine, &session, &r)
 			}
 		}
+		if cap(long) > 256<<10 {
+			long = nil
+		}
 		if err == io.EOF {
 			break
-		}
-		if err != nil {
-			return r, err
 		}
 	}
 	r.Raw = raw.String()
@@ -739,6 +766,14 @@ func finishTask(t *TaskMeta, waitErr error) {
 		}
 	} else if stream.Session != "" {
 		t.SessionID = stream.Session
+	}
+	if stream.Oversized > 0 {
+		if t.Coordination == nil {
+			t.Coordination = &TaskCoordination{Messages: []TaskMessage{}}
+		}
+		if t.Coordination.Error == "" {
+			t.Coordination.Error = taskStreamOversizedError
+		}
 	}
 	if len(stream.Assistant) > 0 || t.Engine == "claude" {
 		// Preserve all complete assistant text parts, including review findings

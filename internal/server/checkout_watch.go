@@ -198,11 +198,14 @@ func (w *checkoutWatch) add(run string, n checkoutNotice) {
 			return
 		}
 	}
-	list := append(w.notices[run], n)
-	if len(list) > noticeKeep {
-		list = list[len(list)-noticeKeep:]
+	list := w.notices[run]
+	if len(list) >= noticeKeep {
+		drop := len(list) - noticeKeep + 1
+		kept := copy(list, list[drop:])
+		clear(list[kept:])
+		list = list[:kept]
 	}
-	w.notices[run] = list
+	w.notices[run] = append(list, n)
 }
 
 func (w *checkoutWatch) forget(keep map[string]bool) {

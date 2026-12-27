@@ -33,6 +33,17 @@ func otpEdits(s string) []edit {
 	if !strings.Contains(s, "验证码") && !containsASCIIFoldCode(s) {
 		return nil
 	}
+	return otpEditsCore(s)
+}
+
+func otpEditsWith(s string, f redactFeatures) []edit {
+	if !f.otp {
+		return nil
+	}
+	return otpEditsCore(s)
+}
+
+func otpEditsCore(s string) []edit {
 	var out []edit
 	for _, m := range oneTimeCode.FindAllStringIndex(s, -1) {
 		sub := oneTimeCode.FindStringSubmatch(s[m[0]:m[1]])

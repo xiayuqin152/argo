@@ -217,3 +217,125 @@ func TestSparseDirsWithoutSparseFileReadsNoGit(t *testing.T) {
 		t.Fatalf("subdir dirs=%v err=%v", dirs, err)
 	}
 }
+
+func TestAddWorktreeReplacedInHook(t *testing.T) {
+	for _, exit := range []string{"0", "1"} {
+		t.Run(exit, func(t *testing.T) {
+			repo := sparseRepo(t)
+			dest := filepath.Join(filepath.Dir(repo), "wt")
+			sparseGit(t, repo, "worktree", "add", "-q", "--detach", "../spare")
+			hook := `#!/bin/sh
+set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+cd ../repo
+git worktree move ../wt ../created
+git worktree move ../spare ../wt
+exit ` + exit
+			if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "post-checkout"), []byte(hook), 0700); err != nil {
+				t.Fatal(err)
+			}
+			id, err := AddWorktreeID(t.Context(), repo, dest, []string{"-b", "feat", dest}, nil)
+			if err == nil || id != "" {
+				t.Fatalf("claimed replacement: id=%q err=%v", id, err)
+			}
+			if got := sparseGit(t, dest, "rev-parse", "--abbrev-ref", "HEAD"); got != "HEAD" {
+				t.Fatalf("hook did not install the detached checkout: %s", got)
+			}
+		})
+	}
+}
+
+func TestSparseDirsAfterDisableAndConfigPrecedence(t *testing.T) {
+	t.Run("linked worktree disable returns nil without spawning git", func(t *testing.T) {
+		repo := sparseRepo(t)
+		dest := filepath.Join(filepath.Dir(repo), "wt")
+		if err := AddWorktree(context.Background(), repo, dest, []string{"-b", "feat", dest, "HEAD"}, []string{"a"}); err != nil {
+			t.Fatal(err)
+		}
+		sparseGit(t, dest, "sparse-checkout", "disable")
+		gitDir, _, err := worktreeGitDirs(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(filepath.Join(gitDir, "info", "sparse-checkout"))
+		if err != nil || fi.Size() == 0 {
+			t.Fatalf("expected non-empty info/sparse-checkout to remain after disable: fi=%v err=%v", fi, err)
+		}
+		t.Setenv("PATH", "")
+		dirs, err := SparseDirs(context.Background(), dest)
+		if err != nil || len(dirs) != 0 {
+			t.Fatalf("SparseDirs after disable with empty PATH = (%v, %v), want (nil, nil)", dirs, err)
+		}
+	})
+
+	t.Run("main repo disable returns nil without spawning git", func(t *testing.T) {
+		repo := sparseRepo(t)
+		sparseGit(t, repo, "sparse-checkout", "set", "--cone", "--", "a")
+		sparseGit(t, repo, "sparse-checkout", "disable")
+		fi, err := os.Stat(filepath.Join(repo, ".git", "info", "sparse-checkout"))
+		if err != nil || fi.Size() == 0 {
+			t.Fatalf("expected non-empty info/sparse-checkout to remain after disable: fi=%v err=%v", fi, err)
+		}
+		t.Setenv("PATH", "")
+		dirs, err := SparseDirs(context.Background(), repo)
+		if err != nil || len(dirs) != 0 {
+			t.Fatalf("SparseDirs on main repo after disable with empty PATH = (%v, %v), want (nil, nil)", dirs, err)
+		}
+	})
+
+	t.Run("worktreeConfig inherits core.sparseCheckout from common config", func(t *testing.T) {
+		repo := sparseRepo(t)
+		dest := filepath.Join(filepath.Dir(repo), "wt")
+		if err := AddWorktree(context.Background(), repo, dest, []string{"-b", "feat", dest, "HEAD"}, []string{"a"}); err != nil {
+			t.Fatal(err)
+		}
+		sparseGit(t, repo, "config", "core.sparseCheckout", "true")
+		sparseGit(t, repo, "config", "core.sparseCheckoutCone", "true")
+		gitDir, _, err := worktreeGitDirs(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, "config.worktree"), []byte("[user]\n\tname = tester\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		dirs, err := SparseDirs(context.Background(), dest)
+		if err != nil || strings.Join(dirs, ",") != "a" {
+			t.Fatalf("SparseDirs with common sparseCheckout=true and unrelated config.worktree = (%v, %v), want [a]", dirs, err)
+		}
+	})
+
+	t.Run("stale sparse-checkout file with unset core.sparseCheckout returns nil", func(t *testing.T) {
+		repo := sparseRepo(t)
+		infoDir := filepath.Join(repo, ".git", "info")
+		if err := os.MkdirAll(infoDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(infoDir, "sparse-checkout"), []byte("/*\n!/*/\n/a/\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		dirs, err := SparseDirs(context.Background(), repo)
+		if err != nil || len(dirs) != 0 {
+			t.Fatalf("SparseDirs with unset core.sparseCheckout = (%v, %v), want (nil, nil)", dirs, err)
+		}
+	})
+
+	t.Run("config parser handles comments quotes and bails on include or syntax error", func(t *testing.T) {
+		var st sparseConfigState
+		cfg := []byte("[CORE]\n\tsparseCheckout = \"FALSE\" # disabled\n[extensions]\n\tworktreeConfig = off ; nope\n")
+		if !parseSparseConfig(cfg, &st) || !st.hasSparse || st.sparse || !st.hasWorktreeCfg || st.worktreeCfg {
+			t.Fatalf("unexpected parse state: %+v", st)
+		}
+		for _, bail := range []string{
+			"[include]\n\tpath = other\n[core]\n\tsparseCheckout = false\n",
+			"[includeIf \"gitdir:/tmp/\"]\n\tpath = other\n[core]\n\tsparseCheckout = false\n",
+			"[core]\n\tsparseCheckout = false \\\n",
+			"[core\n\tsparseCheckout = false\n",
+			"[core]\n\tsparseCheckout = maybe\n",
+		} {
+			var s sparseConfigState
+			if parseSparseConfig([]byte(bail), &s) {
+				t.Errorf("expected parseSparseConfig to bail out on %q", bail)
+			}
+		}
+	})
+}

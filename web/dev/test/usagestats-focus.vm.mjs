@@ -119,7 +119,8 @@ async function harness(cached) {
       tpsHistory: () => Promise.resolve(history),
     }), api: {} },
     'host-client.js': { activeHostID: () => 'fixture' },
-    'commands.js': { register() {} }, 'ui.js': { toast() {}, toastError() {} },
+    'commands.js': { register() {} },
+    'ui.js': { toast() {}, toastError() {}, registerDialog: () => ({ isTop: () => true, remove() {} }), menuOpen: () => false },
     'chart.js': { createChart: () => ({ el: h('div.chart'), update() {}, destroy() {} }) },
     'sidebar-model.js': { taggedName: String },
   };

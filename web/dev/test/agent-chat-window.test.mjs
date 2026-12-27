@@ -32,6 +32,7 @@ function chat(read, render = false) {
   const c = Object.create(context.AgentChat.prototype);
   Object.assign(c, { p: { id: 'fixture' }, items: new Map(), pending: [], seq: 0, stuck: true, start: 0, end: 0, mode: 'latest',
     scroller: { scrollTop: 17, getBoundingClientRect: () => ({ top: 0 }) }, list: { querySelectorAll: () => [] }, navigation: { reset() {} }, earlier: {}, next: {}, jump: {}, notice: { textContent: '' }, sendBtn: {}, modelBtn: { setAttribute() {} }, stopBtn: {}, input: {}, approvalItems: new Map(), approvals: { replaceChildren() {} },
+    speedLabel: {}, firstTokenLabel: {}, speed: {}, firstToken: {},
     calls: [], bottoms: 0, renders: [], api: { async terminalChat(id, q = {}) { c.calls.push(q); return read(q, c.calls.length); } } });
   c.windowPage = new ChatWindow();
   for (const method of ['saveDraft', 'restoreDraft', 'renderPending', 'renderQuestion', 'renderApprovals', 'updateComposer']) c[method] = () => {};
@@ -62,6 +63,27 @@ test('301 blocks at byte zero: Block0 remains reachable with a bounded DOM', asy
   await c.load('after');
   assert.deepEqual(ids(c), blocks(301).slice(1).map(x => x.id));
   assert.equal(c.mode, 'latest');
+});
+
+test('measured speed belongs to the latest page and is cleared on reset or absent telemetry', async () => {
+  let performance = { outputPerSecond: 128.2, ttftMs: 88 };
+  const c = chat(() => ({...page(blocks(301)), performance}));
+  await c.load('latest');
+  assert.equal(c.speedLabel.textContent, '128 tok/s');
+  assert.equal(c.firstTokenLabel.textContent, 'TTFT 88 ms');
+  await c.load('before');
+  assert.ok(c.speed.hidden && c.firstToken.hidden);
+  await c.load('after');
+  assert.equal(c.speed.hidden, false);
+  assert.equal(c.firstToken.hidden, false);
+  assert.equal(c.calls.length, 1);
+  c.resetWindow();
+  assert.ok(c.speed.hidden && c.firstToken.hidden);
+  await c.load('latest');
+  assert.equal(c.speed.hidden, false);
+  performance = null;
+  await c.load('latest');
+  assert.ok(c.speed.hidden && c.firstToken.hidden);
 });
 
 test('nonzero-offset oversized record is exhausted before requesting older records', async () => {
@@ -575,3 +597,167 @@ test('chat-history-send-race-and-pagination-drop: before/after pagination preemp
   await c.poll();
   assert.deepEqual(scheduled, [null], 'tail error keeps normal poll interval without 0ms spin');
 });
+
+test('continuous reading crosses ten mixed pages both ways without losing, duplicating or retaining remote records', () => {
+  const size = CHAT_WINDOW;
+  const rows = Array.from({ length: size * 10 }, (_, n) => {
+    const offset = 12 * n;
+    const id = `msg-${n}`;
+    if (n % 41 === 0) return { id, offset, type: 'message', role: 'user', text: '第' + n + '条 🔍' };
+    if (n % 41 === 1 || n < 600) return { id, offset, type: 'message', role: 'assistant', text: '继续 ' + n };
+    return { id, offset, type: n % 2 ? 'result' : 'tool', name: 'read_file', call: 't' + Math.floor(n / 2), text: '{}' };
+  });
+  const w = new ChatWindow();
+  const get = (lo, hi) => page(rows.slice(lo, hi), 12 * lo, 12 * hi, hi < rows.length);
+  w.read(get(rows.length - size, rows.length), 'latest', true);
+  for (const dir of ['before', 'after']) {
+    const before = dir === 'before';
+    let turns = 0;
+    const seen = new Set();
+    for (;;) {
+      const current = w.visible;
+      const lo = current[0].offset / 12;
+      const hi = current.at(-1).offset / 12 + 1;
+      assert.deepEqual(current, rows.slice(lo, hi), 'visible window is a contiguous interval');
+      assert.equal(w.items.length, w.byId.size);
+      assert.deepEqual(w.slotOffsets, w.items.map(it => it.offset));
+      assert.equal(w.start, w.items[0].offset);
+      assert.equal(w.end, w.items.at(-1).offset + 12);
+      assert.ok(current.length <= size * 3);
+      assert.ok(w.items.length <= size * 4, 'bounded even after advancing a partial page locally');
+      for (const row of current) seen.add(row.id);
+      if (!(before ? w.older : w.later)) break;
+      assert.ok(++turns < 50, 'navigation must make progress');
+      if (!w.move(dir, true)) {
+        const edge = (before ? w.start : w.end) / 12;
+        w.read(before ? get(Math.max(0, edge - size), edge)
+          : get(edge, Math.min(rows.length, edge + size)), dir, true);
+      }
+      assert.ok(before ? w.visible[0].offset < current[0].offset : w.visible.at(-1).offset > current.at(-1).offset);
+      assert.ok(w.visible.includes(before ? current[0] : current.at(-1)), 'retain the reading anchor');
+    }
+    assert.equal(seen.size, rows.length);
+  }
+  const end = w.end;
+  w.read(page([{ type:'message', role:'assistant', text:'新回复', id:'fresh', offset:end }], end, end+19), 'tail', true);
+  assert.equal(w.visible.at(-1).id, 'fresh');
+  assert.equal(w.end, end+19);
+  assert.equal(w.later, false);
+});
+
+test('continuous reading preserves record boundaries and resolves an earlier call when its result was on the next page', () => {
+  const w = new ChatWindow();
+  const result = { id: 'r', type: 'result', call: 'check', offset: 400, text: 'ok' };
+  const tool = { id: 'c', type: 'tool', name:'exec_command', call:'check', text: '{"cmd":"pwd"}', offset: 380 };
+  w.read(page([result, ...blocks(8, 410)], 400, 500), 'latest', true);
+  assert.equal(projectChat(w.visible).orphans, 1);
+  const big = blocks(1301, 0, 'wide');
+  w.read(page([...big, tool], 0, 400, true), 'before', true);
+  assert.equal(projectChat(w.visible).orphans, 0);
+  assert.equal(projectChat(w.visible).tools.get(tool).result, result);
+  const all = new Set(w.visible);
+  while (w.move('before', true)) for (const it of w.visible) all.add(it);
+  assert.equal(all.size, big.length + 10);
+  assert.equal(w.visible[0], big[0]);
+  assert.equal(w.older, false);
+  while (w.move('after', true)) assert.ok(w.visible.length <= CHAT_WINDOW * 3);
+  assert.equal(w.visible.at(-1).id, 'Block7');
+  assert.equal(w.end, 500);
+  assert.equal(w.later, false);
+});
+
+test('continuous reading deduplicates replayed prompts while preserving their separate blocks and distinct same-text turns', () => {
+  const w = new ChatWindow();
+  const msg = (id, offset) => ({ type:'message', role:'user', id, offset, text:'重复正文' });
+  w.read(page([msg('p:1', 20), msg('p:2', 20), msg('q:1', 40)], 20, 60), 'latest', true);
+  w.read(page([msg('p:1', 0), msg('p:2', 0)], 0, 20, true), 'before', true);
+  assert.deepEqual(w.visible.map(it => [it.id, it.offset]), [['p:1',0], ['p:2',0], ['q:1',40]]);
+  w.read(page([msg('q:2', 65), msg('r:1', 70)], 60, 90), 'tail', true);
+  assert.deepEqual(w.visible.map(it => it.id), ['p:1', 'p:2', 'q:1', 'r:1']);
+  assert.equal(w.userPromptBases.get('p').count, 2);
+});
+
+test('conversation backfill keeps the newest reply and does not detach the live cursor even when the third page overflows', () => {
+  const w = new ChatWindow();
+  const rows = Array.from({ length: 1200 }, (_, i) => ({
+    id: 'b-' + i, offset: 8 * i,
+    type: i % 30 ? i % 2 ? 'thinking' : 'tool' : 'message',
+    role: i % 150 === 0 ? 'user' : 'assistant',
+  }));
+  const batch = end => page(rows.slice(end - 300, end), 8 * (end - 300), end * 8, end < 1200);
+  w.read(batch(1200), 'latest', true);
+  assert.ok(w.canFill);
+  w.read(batch(900), 'fill', true);
+  assert.ok(w.canFill);
+  w.read(batch(600), 'fill', true);
+  assert.equal(w.canFill, false);
+  assert.equal(w.later, false);
+  assert.equal(w.visible.at(-1), rows.at(-1));
+  assert.ok(w.visible.includes(rows[450]));
+  assert.equal(w.end, 9600);
+  assert.equal(w.start, w.visible[0].offset);
+  assert.equal(w.byId.size, w.visible.length);
+  assert.equal(w.items.length, w.visible.length);
+  const more = rows.filter(it => it.offset < w.start);
+  w.read(page(more, 0, w.start, true), 'before', true);
+  assert.equal(w.visible[0], rows[0]);
+  assert.equal(w.older, false);
+});
+
+test('do not backfill full text pages or huge raw records', () => {
+  const w = new ChatWindow();
+  w.read(page(blocks(300, 42), 42, 60), 'latest', true);
+  assert.equal(w.canFill, false);
+  w.read(page([{ id: 'image', type:'message', offset: 60 }], 60, 5 * 1024 * 1024), 'latest', true);
+  assert.equal(w.canFill, false);
+});
+
+test('prepending earlier turns and steps retains surviving chat-turn DOM nodes and avoids middle-zone edge ping-pong', async () => {
+  const tailItems = [
+    { id: 't2-step2', offset: 60, type: 'message', role: 'assistant', phase: 'commentary', text: 'checking' },
+    { id: 't2-final', offset: 70, type: 'message', role: 'assistant', text: 'final answer' },
+  ];
+  const earlierItems = [
+    { id: 'u1', offset: 0, type: 'message', role: 'user', text: 'first question' },
+    { id: 't1-final', offset: 10, type: 'message', role: 'assistant', text: 'first answer' },
+    { id: 'u2', offset: 30, type: 'message', role: 'user', text: 'second question' },
+    { id: 't2-step1', offset: 40, type: 'message', role: 'assistant', phase: 'commentary', text: 'starting' },
+  ];
+  const c = chat(q => q.before === 60 ? page(earlierItems, 0, 60, true) : page(tailItems, 60, 100), true);
+  Object.defineProperty(c, 'sessionMode', { value: true });
+  Object.defineProperty(c, 'continuousHistory', { value: true });
+  await c.load('latest');
+  const initialTurns = c.list.children.filter(el => el.matches('.chat-turn'));
+  assert.equal(initialTurns.length, 1);
+  const keptTurn = initialTurns[0];
+  const keptFinalMsg = keptTurn.querySelectorAll('.chat-message').at(-1);
+  assert.equal(keptFinalMsg.textContent, 'final answer');
+
+  // Prepending earlier prompts + the first half of turn 2 moves turn 2 from groups[0] to groups[3],
+  // yet must keep the exact same .chat-turn container and existing final answer DOM node.
+  await c.load('before');
+  const afterTurns = c.list.children.filter(el => el.matches('.chat-turn'));
+  assert.equal(afterTurns.length, 2);
+  assert.equal(afterTurns[1], keptTurn, 'existing assistant turn container must not tear down and rebuild');
+  assert.equal(afterTurns[1].querySelectorAll('.chat-message').at(-1), keptFinalMsg, 'existing message node must stay mounted');
+
+  // Identical overlapping records merged into ChatWindow preserve object identity.
+  const w = new ChatWindow();
+  const orig = { id: 'same-1', offset: 10, type: 'message', role: 'assistant', text: 'hello' };
+  w.read(page([orig], 10, 20), 'latest', true);
+  w.read(page([{ id: 'same-1', offset: 10, type: 'message', role: 'assistant', text: 'hello' }], 10, 20), 'tail', true);
+  assert.equal(w.items[0], orig, 'identical re-read item preserves object identity');
+
+  // Bidirectional edge deadband: with both earlier and next available and maxScroll=240,
+  // scrolling in the middle (scrollTop=120) triggers neither edge.
+  let edgeReads = 0;
+  c.earlier.hidden = false;
+  c.next.hidden = false;
+  c.canPoll = () => true;
+  c.scroller = { scrollTop: 120, scrollHeight: 840, clientHeight: 600, getBoundingClientRect: () => ({ top: 0 }) };
+  c.readEdge = () => { edgeReads++; };
+  c.approachEdge(true);
+  c.approachEdge(false);
+  assert.equal(edgeReads, 0, 'middle deadband must not trigger before/after window slides');
+});
+

@@ -107,6 +107,47 @@ test('a pane closed before the replay leaves no stream open', async () => {
   s.close();
   await tick();
   assert.equal(made[0].readyState, FakeWS.CLOSED);
+  assert.equal(made[0].closes, 1, 'adopted open socket is closed once, not re-closed during replay');
+  assert.equal(made[0].onopen, null);
+  assert.equal(made[0].onmessage, null);
+  assert.equal(made[0].onclose, null);
+  assert.equal(made[0].onerror, null);
   assert.ok(!log.includes('open'), 'no handler ran after close');
   assert.equal(earlySocketStats().pending, 0);
+});
+
+test('closing or superseding a CONNECTING early socket before replay keeps handlers detached and drains events', async () => {
+  made.length = 0;
+  const ws = new FakeWS('ws://loom.test/api/terminals/d/io?flow=1');
+  const handoff = new EarlySocket(ws);
+  const buffered = handoff.events;
+  ws.text({ type: 'snapshot' });
+  assert.equal(buffered.length, 1);
+  const { s, log } = live(terminalIoPath('d'), handoff);
+  s.close();
+  await tick();
+  assert.equal(ws.closes, 1);
+  assert.equal(ws.onopen, null);
+  assert.equal(ws.onmessage, null);
+  assert.equal(ws.onclose, null);
+  assert.equal(ws.onerror, null);
+  assert.equal(buffered.length, 0, 'buffered early events are drained even when LiveSocket closed before replay');
+  assert.deepEqual(log, ['state:connecting']);
+
+  // _hostLost() before replay also keeps handlers detached and drains events.
+  const ws2 = new FakeWS('ws://loom.test/api/terminals/e/io?flow=1');
+  const handoff2 = new EarlySocket(ws2);
+  const buffered2 = handoff2.events;
+  ws2.text({ type: 'snapshot' });
+  const { s: s2, log: log2 } = live(terminalIoPath('e'), handoff2);
+  s2._hostLost();
+  await tick();
+  assert.equal(ws2.closes, 1);
+  assert.equal(ws2.onopen, null);
+  assert.equal(ws2.onmessage, null);
+  assert.equal(ws2.onclose, null);
+  assert.equal(ws2.onerror, null);
+  assert.equal(buffered2.length, 0);
+  assert.deepEqual(log2, ['state:connecting', 'state:waiting-host']);
+  s2.close();
 });

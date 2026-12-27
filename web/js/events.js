@@ -242,7 +242,7 @@ if (typeof window !== 'undefined') {
   unlisten = () => { offManual(); window.removeEventListener('pageshow', onPageShow); };
 }
 
-function close() { unlisten?.(); for (const feed of feeds.values()) stop(feed); feeds.clear(); sent.clear(); sock?.close(); sock = null; }
+function close() { unlisten?.(); for (const feed of feeds.values()) { feed.retired = true; stop(feed); } feeds.clear(); sent.clear(); sock?.close(); sock = null; }
 return { subscribeFeed, unsubscribeFeed, sendFeed, feedIsOpen, resubscribeFeed, eventsInfo, close };
 
 }

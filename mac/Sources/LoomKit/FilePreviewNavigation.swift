@@ -7,9 +7,9 @@ public enum FilePreviewNavigation {
     public static func allowsBlobFrame(url: URL, pageOrigin: String,
                                        sourceOrigin: String?, sourceIsMainFrame: Bool,
                                        targetIsMainFrame: Bool, shouldPerformDownload: Bool) -> Bool {
-        guard !targetIsMainFrame, sourceIsMainFrame, !shouldPerformDownload,
-              let local = EditorOrigins.canonical(pageOrigin), sourceOrigin == local,
-              url.scheme == "blob" else { return false }
-        return url.absoluteString.hasPrefix("blob:\(local)/")
+        guard !targetIsMainFrame, !shouldPerformDownload, url.scheme == "blob",
+              WorkspaceOrigin.trustedMainFrame(isMainFrame: sourceIsMainFrame, sourceOrigin: sourceOrigin,
+                                               pageOrigin: pageOrigin) else { return false }
+        return url.absoluteString.hasPrefix("blob:\(pageOrigin)/")
     }
 }

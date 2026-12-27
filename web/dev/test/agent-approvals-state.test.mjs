@@ -33,6 +33,7 @@ test('rejection retains an explicit rejected receipt', async () => {
   await button(notification, '拒绝').click();
   assert.equal(h.posts.length, 1); assert.equal(h.posts[0].approve, false);
   assert.equal(status(body), '已拒绝'); assert.equal(status(notification), '已拒绝');
+  assert.equal(h.toasts[0].timeout, 5000);
   await button(body, '确认执行').onclick(); assert.equal(h.posts.length, 1);
 });
 
@@ -282,3 +283,34 @@ test('BUG-7: a live approval event for another Agent before first Chat open does
   assert.equal(retried, 1, 'next showWindow retries GET /api/agent-approvals');
   assert.deepEqual(chatC.approvals.children.map((c) => c.dataset.approval), ['ap-c']);
 });
+
+test('global snapshot during in-flight loadApprovals preserves approvalVersions guards for live events', async () => {
+  const existing = pending('ap-old');
+  const fresh = pending('ap-new');
+  const h = approvalHarness([existing]);
+  const globalRefresh = deferred();
+  h.setRead(() => globalRefresh.promise);
+  // Opening the socket starts refresh() with state.request = 1 while HTTP is still in flight.
+  h.page.sock().up();
+  const chat = h.chat();
+  const chatRead = deferred();
+  chat.api.agentApprovals = () => chatRead.promise;
+  // loadApprovals() captures snapshot = 1 (from in-flight refresh()) and seq = 0.
+  const loading = chat.loadApprovals();
+  // Mid-flight live events: ap-new arrives pending, ap-old is decided executed.
+  h.page.frame('agent-approvals', '', fresh);
+  h.page.frame('agent-approvals', '', { ...existing, status: 'executed' });
+  // Global refresh #1 finishes and emits snapshot = 1 while loadApprovals() is still in flight.
+  globalRefresh.resolve({ items: [existing, fresh] });
+  await flush();
+  assert.equal(chat.approvalGlobalSnapshot, 1);
+  // Stale loadApprovals() HTTP response arrives: still has ap-old as pending and lacks ap-new.
+  chatRead.resolve({ items: [existing] });
+  await loading;
+  assert.equal(chat.approvalItems.get('ap-new')?.status, 'pending', 'newly arrived live pending approval survives stale HTTP load');
+  assert.equal(chat.approvalItems.get('ap-old')?.status, 'executed', 'newly decided approval is not reverted to pending by stale HTTP load');
+  // Once no loadApprovals() is in flight, a newer global snapshot clears approvalVersions cleanly.
+  h.page.bus.emit('agent-approval', { hostID: 'self', live: false, snapshot: 2, items: [fresh] });
+  assert.equal(chat.approvalVersions?.size || 0, 0, 'global snapshot clears approvalVersions when idle');
+});
+

@@ -75,6 +75,9 @@ public enum DiagBundle {
 
     public static func fileName(now: Date, timeZone: TimeZone = .current) -> String {
         let f = DateFormatter()
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        f.calendar = cal
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = timeZone
         f.dateFormat = "yyyyMMdd-HHmmss"
@@ -125,7 +128,7 @@ public struct DiagBundleWriter {
     /// its final one and renamed only when complete.
     public func save(hosts: [DiagHostPart], shellLog: [DiagShellLogLine], files: [(name: String, url: URL)],
                      shell: String, since: Date, now: Date, downloads: URL) throws -> URL {
-        var zip = DiagZip(now: now)
+        var zip = DiagZip(now: now, calendar: Calendar(identifier: .gregorian))
         var notes: [String] = []
         var taken = Set<String>()
         for host in hosts {

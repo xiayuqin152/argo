@@ -66,8 +66,7 @@ const launch = (pw, engine) => (engine === 'webkit' ? pw.webkit.launch({ headles
   : pw.chromium.launch({ executablePath: chromePath(), headless: true, timeout: 60000, args: ['--no-sandbox', '--disable-gpu'] }));
 
 async function startMock(home) {
-  // --ext on: the LogID pane (FT143-01) needs the ext capability.
-  const proc = spawn(process.execPath, [path.join(DIR, 'mock.mjs'), '--home', home, '--fast', '--ext', 'on'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const proc = spawn(process.execPath, [path.join(DIR, 'mock.mjs'), '--home', home, '--fast'], { stdio: ['ignore', 'pipe', 'inherit'] });
   const info = await new Promise((resolve, reject) => {
     let out = '';
     proc.stdout.on('data', (d) => { out += d; const m = out.match(/LOOM_MOCK (.*)/); if (m) resolve(JSON.parse(m[1])); });
@@ -435,8 +434,7 @@ async function runEngine(pw, engine) {
     const logPreview = ev(({ ws, p, h }) => import('/js/data-preview.js').then((m) => m.openDataPreview({ ws, path: p, hostID: h })), { ws: ws.id, p: log, h: HOST }).catch((e) => e);
     await until(() => !!document.querySelector('.dv-dialog .dv-actions'), '日志预览带文件操作');
     const acts = await ev(() => [...document.querySelectorAll('.dv-dialog .dv-actions button')].map((b) => b.textContent));
-    const editor = await ev(async () => (await import('/js/caps.js')).hasCap('editor'));
-    ok(JSON.stringify(acts) === JSON.stringify(['重新读取', ...(editor ? ['在 VS Code 中打开'] : []), '下载', '复制路径']), '操作：重新读取 / VS Code / 下载 / 复制路径', { acts, editor });
+    ok(JSON.stringify(acts) === JSON.stringify(['重新读取', '在文件标签中打开', '下载', '复制路径']), '日志预览的文件操作', acts);
     await page.click('.dv-dialog .dv-lv.lv-error');
     await until(() => document.querySelector('.dv-text .dv-count').textContent === '4 / 80 行', '日志只看 ERROR：4 行');
     // Enough new ERROR lines that the filtered view scrolls, so 「滚到最后」 is visible.
@@ -457,17 +455,19 @@ async function runEngine(pw, engine) {
     const download = page.waitForEvent('download', { timeout: 10000 });
     await page.click('.dv-actions button:has-text("下载")');
     ok((await download).suggestedFilename() === 'pack-dev.log', '「下载」下载这个文件');
-    ok(editor, 'mock 有编辑器能力（VS Code 入口要测到）');
-    await page.click('.dv-actions button:has-text("在 VS Code 中打开")');
-    await until((want) => window.__opened.includes(want) && !document.querySelector('.dv-dialog'), '「在 VS Code 中打开」关掉预览并打开文件', log);
+    await page.click('.dv-actions button:has-text("在文件标签中打开")');
+    await until((want) => window.__opened.includes(want) && !document.querySelector('.dv-dialog'), '「在文件标签中打开」关掉预览并打开文件', log);
     ok((await logPreview) === undefined, '日志预览正常结束', String(await logPreview));
+    await until((want) => __loom.term.focusedPane()?.activeDocument?.file.path === want, '代码区显示日志文件', log);
+    await ev(id => __loom.term.focusTerminal(id), id);
+    await until(id => __loom.term.focusedPane()?.id === id, '返回原终端', id);
     fs.rmSync(log);
     // A csv table preview carries the same file actions (no 重新读取).
     const csv = path.join(roots.api, 'out.csv');
     fs.writeFileSync(csv, 'a,b\n1,2\n');
     const csvPreview = ev(({ ws, p, h }) => import('/js/data-preview.js').then((m) => m.openDataPreview({ ws, path: p, hostID: h })), { ws: ws.id, p: csv, h: HOST }).catch((e) => e);
     await until(() => !!document.querySelector('.data-dialog .dv-actions'), 'csv 预览带文件操作');
-    ok(JSON.stringify(await ev(() => [...document.querySelectorAll('.data-dialog .dv-actions button')].map((b) => b.textContent))) === JSON.stringify(['在 VS Code 中打开', '下载', '复制路径']), 'csv 预览：VS Code / 下载 / 复制路径');
+    ok(JSON.stringify(await ev(() => [...document.querySelectorAll('.data-dialog .dv-actions button')].map((b) => b.textContent))) === JSON.stringify(['在文件标签中打开', '下载', '复制路径']), 'CSV 预览包含文件标签、下载和复制路径');
     await page.keyboard.press('Escape');
     ok((await csvPreview) === undefined, 'csv 预览正常结束', String(await csvPreview));
     fs.rmSync(csv);
@@ -484,57 +484,13 @@ async function runEngine(pw, engine) {
     ok(await ev(() => !document.querySelector('.dv-scroll').hidden && document.querySelector('.dv-records-tree').hidden), '「看原文」切回文本');
     await page.keyboard.press('Escape');
 
-    // ---------- FT143-01 / FT145-03: the LogID pane ----------
-    // loomd's /api/ext/example/logs/* stand-in: checks the id it was given; counts queries.
-    // The query is a POST: like loomd, it wants the page key (BG10-01).
-    const pageKey = await ev(() => localStorage.getItem('loom.pageKey'));
-    const LOGS = Array.from({ length: 150 }, (_, i) => (i === 6 ? 'INFO resp={"code":0,"data":{"ads":[{"style":"endcard"}],"expire_at":"2026-11-05T17:45:00Z"}} req={"x":1}'
-      : i % 30 === 3 ? `ERROR 2026-11-06T03:00:0${i % 10}Z timeout ${i}` : `INFO line ${i} ` + 'y'.repeat(300)));
-    const logCalls = { query: 0, page: [] };
-    await page.route('**/api/ext/example/logs/query', (route) => {
-      logCalls.query++;
-      if (!/^[0-9a-f]{64}$/.test(pageKey || '') || route.request().headers()['x-loom-session'] !== pageKey) { route.fulfill({ status: 401, json: { error: 'unauthorized' } }); return; }
-      route.fulfill({ json: { id: 'q1', total: LOGS.length, psm: 'ad.acme.api' } });
-    });
-    await page.route('**/api/ext/example/logs/page**', (route) => {
-      const u = new URL(route.request().url()), off = Number(u.searchParams.get('offset')), lim = Number(u.searchParams.get('limit'));
-      logCalls.page.push(off);
-      if (u.searchParams.get('id') !== 'q1' || !(lim > 0)) { route.fulfill({ status: 400, json: { error: 'bad page request' } }); return; }
-      route.fulfill({ json: { offset: off, total: LOGS.length, lines: LOGS.slice(off, off + lim).map((text, k) => ({ n: off + k + 1, text })) } });
-    });
-    const LOGID = '20261106120000ABCDEF0123';
-    await ev(({ id, ctx }) => import('/js/ext/logs.js').then((m) => m.openLogPane(id, { ctx })), { id: LOGID, ctx: CTX });
-    await until(() => document.querySelectorAll('.lg-pane .lg-line').length === 100, '日志窗格第一页 100 行');
-    const L = (n) => `.lg-pane .lg-line[data-n="${n}"]`;
-    // FT145-03: the zoned time gets a hint on hover; the text is unchanged.
-    await page.hover(`${L(7)} .zoned-time`);
-    const hint = await ev((sel) => { const z = document.querySelector(sel + ' .zoned-time'); return { title: z.title, text: document.querySelector(sel + ' .tx').textContent }; }, L(7));
-    ok(/11-06 01:45/.test(hint.title) && hint.text === LOGS[6], '日志窗格行里的 …Z 时间悬停换算成 +8，行文字不变', hint);
-    // A line's menu: copy it; 作为 JSON 查看 only where the line holds JSON.
-    await page.click(L(2), { button: 'right' });
-    ok(!(await ev(() => [...document.querySelectorAll('.menu [role="menuitem"]')].some((b) => b.dataset.itemLabel === '作为 JSON 查看'))), '没有 JSON 的行不出现「作为 JSON 查看」');
-    await (await menuItem('复制这一行')).click();
-    await until((want) => window.__copied.at(-1) === want, '「复制这一行」复制整行原文', LOGS[1]);
-    await page.focus(L(7));
-    await page.keyboard.press('Shift+F10');
-    await (await menuItem('作为 JSON 查看')).click();
-    await until(() => !!document.querySelector('.dialog.dv-dialog .dv-tree'), '日志行的 JSON 打开');
-    const lj = await ev(() => ({ keys: [...document.querySelectorAll('.dv-row[aria-level="2"] .dv-k')].map((k) => k.textContent), zoned: !!document.querySelector('.dv-row .dv-string .zoned-time') }));
-    ok(lj.keys.join() === 'code,data' && lj.zoned, '取行里第一段 JSON（resp，不是 req），JSON 字符串里的时间也有悬停', lj);
-    await page.keyboard.press('Escape');
-    await until(() => !document.querySelector('.dv-dialog'), '日志行 JSON 关闭');
-    // 在查看器中打开: the pages read so far, with their line numbers; no new query.
-    await page.click('.lg-pane .lg-foot button:has-text("下一页")');
-    await until(() => !!document.querySelector('.lg-pane .lg-line[data-n="150"]'), '翻到第二页');
-    await page.click('.lg-pane button:has-text("在查看器中打开")');
-    await until(() => document.querySelectorAll('.dv-dialog .dv-line').length === 150, '查看器里是已读到的 150 行');
-    const lv = await ev(() => ({ title: document.querySelector('.dv-dialog h2').textContent, first: document.querySelector('.dv-line .dv-ln').textContent,
-      last: [...document.querySelectorAll('.dv-line .dv-ln')].at(-1).textContent, zoned: document.querySelectorAll('.dv-line .zoned-time').length }));
-    ok(lv.title === `日志 ${LOGID}` && lv.first === '1' && lv.last === '150' && lv.zoned === 6, '标题是 LogID，行号与窗格一致，时间有悬停', lv);
-    await page.click('.dv-dialog .dv-lv.lv-error');
-    await until(() => document.querySelector('.dv-text .dv-count').textContent === '5 / 150 行', '查看器里按 ERROR 筛出 5 行');
-    ok(logCalls.query === 1 && JSON.stringify(logCalls.page) === '[0,100]', '打开查看器不再查询、不多读页', logCalls);
-    await shot('logid-viewer');
+    // The standalone viewer keeps the original line numbers and raw times.
+    await until(() => !document.querySelector('.dv-dialog'), '关闭记录视图');
+    await ev(() => import('/js/data-viewer.js').then((m) => {
+      m.viewText('INFO at 2026-11-05T17:45:00Z\nERROR timeout');
+    }));
+    await until(() => document.querySelectorAll('.dv-dialog .dv-line').length === 2, '查看两条日志');
+    ok(await ev(() => document.querySelector('.dv-line').textContent.includes('2026-11-05T17:45:00Z')), '原始时间不改写');
     await page.keyboard.press('Escape');
     // Over TIME_HINT_LINES the text view leaves lines plain (no scan per line).
     await until(() => !document.querySelector('.dv-dialog'), '查看器关闭（日志）');

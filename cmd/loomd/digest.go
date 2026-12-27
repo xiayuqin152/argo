@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"loom/internal/auth"
 	"loom/internal/digest"
 	"loom/internal/gitx"
 	"loom/internal/notify"
@@ -94,14 +94,18 @@ func newDigest(f *features) (*digest.Service, error) {
 			}
 			return nil
 		},
-		ValidBranch: func(repo, branch string) error {
-			if _, err := gitx.Run(context.Background(), repo, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", branch+"^{commit}"); err != nil {
-				return fmt.Errorf("仓库里没有分支 %s", branch)
-			}
-			return nil
-		},
-		TestHook: os.Getenv("LOOM_DIGEST_TEST_HOOK") == "1",
+		ValidBranch: validDigestBranch,
+		TestHook:    os.Getenv("LOOM_DIGEST_TEST_HOOK") == "1",
 	})
+}
+
+func validDigestBranch(repo, branch string) error {
+	ctx := context.Background()
+	resolved := digest.ResolveBranchRef(ctx, repo, branch)
+	if _, err := gitx.Run(ctx, repo, nil, "rev-parse", "--verify", "--quiet", "--end-of-options", resolved+"^{commit}"); err != nil {
+		return fmt.Errorf("仓库里没有分支 %s", branch)
+	}
+	return nil
 }
 
 // digestUsage is the review's usage: the whole machine, or, for a review
@@ -172,6 +176,12 @@ func digestCommand(args []string) error {
 	if *yesterday && *days > 0 {
 		return usageError(errors.New("--yesterday 和 --days 只能选一个"))
 	}
+	if *days > 31 {
+		return usageError(errors.New("--days 必须在 1–31 之间"))
+	}
+	if err := requireOperatorCLIWithTargets("argo digest", true, "每日复盘聚合全机跨工作区数据，仅允许用户交互终端直接执行", *tokenFile); err != nil {
+		return err
+	}
 	loc, err := serverZone(*port, *tokenFile)
 	if err != nil {
 		return err
@@ -183,9 +193,6 @@ func digestCommand(args []string) error {
 		query.Set("from", w.From.Format(time.RFC3339))
 		query.Set("to", w.To.Format(time.RFC3339))
 	} else if *days > 0 {
-		if *days > 31 {
-			return usageError(errors.New("--days 必须在 1–31 之间"))
-		}
 		w := digest.Days(now, loc, *days)
 		query.Set("from", w.From.Format(time.RFC3339))
 		query.Set("to", w.To.Format(time.RFC3339))
@@ -236,6 +243,15 @@ func digestSend(args []string) error {
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo digest send [--target ID] [--yesterday|--days N]"))
 	}
+	if *yesterday && *days > 0 {
+		return usageError(errors.New("--yesterday 和 --days 只能选一个"))
+	}
+	if *days > 31 {
+		return usageError(errors.New("--days 必须在 1–31 之间"))
+	}
+	if err := requireOperatorCLIWithTargets("argo digest send", true, "外发每日复盘通知属于 write-global，仅允许用户交互终端直接执行", *tokenFile); err != nil {
+		return err
+	}
 	loc, err := serverZone(*port, *tokenFile)
 	if err != nil {
 		return err
@@ -249,9 +265,6 @@ func digestSend(args []string) error {
 		w := digest.Yesterday(now, loc)
 		body["from"], body["to"] = w.From.Format(time.RFC3339), w.To.Format(time.RFC3339)
 	} else if *days > 0 {
-		if *days > 31 {
-			return usageError(errors.New("--days 必须在 1–31 之间"))
-		}
 		w := digest.Days(now, loc, *days)
 		body["from"], body["to"] = w.From.Format(time.RFC3339), w.To.Format(time.RFC3339)
 	}
@@ -322,20 +335,20 @@ func serverZone(port int, tokenFile string) (*time.Location, error) {
 
 func digestRequest(port int, tokenFile, method, path string, query url.Values, body []byte) ([]byte, error) {
 	if port == 0 {
-		_, p := readPID()
-		port = p
-	}
-	if port == 0 {
-		return nil, errors.New("argo serve 未运行；先启动 argo serve")
+		p, file, err := runningServeTarget()
+		if err != nil {
+			return nil, err
+		}
+		port, tokenFile = p, cmp.Or(tokenFile, file)
 	}
 	if tokenFile == "" {
-		p, err := defaultTokenPath()
+		p, err := identityPath("token")
 		if err != nil {
 			return nil, err
 		}
 		tokenFile = p
 	}
-	token, err := auth.LoadToken(tokenFile)
+	token, err := readServeToken(tokenFile)
 	if err != nil {
 		return nil, err
 	}

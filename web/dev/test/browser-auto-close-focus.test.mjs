@@ -52,6 +52,7 @@ function fixture({ split = false } = {}) {
   const callbacks = new Map();
   let nextFrame = 0;
   Object.assign(f.env, {
+    pendingNewTab: null,
     T: () => f.layout, sameLogicalFocusTarget,
     requestAnimationFrame: callback => { callbacks.set(++nextFrame, callback); return nextFrame; },
     cancelAnimationFrame: id => callbacks.delete(id),

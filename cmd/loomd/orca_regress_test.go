@@ -262,7 +262,7 @@ func TestRegressOR6UpgradeKeepsTerminals(t *testing.T) {
 	// The upgrade: a new build replaces the binary by rename (v1.10 version
 	// directories + symlink switch are renames too), then stop + start.
 	next := e.bin + ".next"
-	build := exec.Command(goTool(t), "build", "-ldflags", "-X loom/internal/server.Version=regress-next", "-o", next, ".")
+	build := exec.Command(goTool(t), "build", "-tags=argo_test_bin", "-ldflags", "-X loom/internal/server.Version=regress-next", "-o", next, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}

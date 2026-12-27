@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -69,15 +70,30 @@ func (s *Server) updateAutoManageSettings(w http.ResponseWriter, r *http.Request
 		fail(w, err)
 		return
 	}
-	if err := ptyd.RefreshAutoAliases(); err != nil {
-		log.Printf("auto-manage: refresh shell aliases: %v", err)
-	}
+	s.StartAutoAliases()
 	v, err := autoManageSettingsAnswer()
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, v)
+}
+
+// StartAutoAliases keeps startup and settings responses independent of slow
+// probes. Only a complete catalog can apply hide-only shell overrides.
+func (s *Server) StartAutoAliases() {
+	s.goBG(func() {
+		// An older startup scan must not overwrite a later profile edit.
+		s.aliasRefreshMu.Lock()
+		defer s.aliasRefreshMu.Unlock()
+		profiles, err := s.launchProfiles(s.launchContext())
+		if err == nil {
+			err = ptyd.RefreshAutoAliases(profiles)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("auto-manage: refresh shell aliases: %v", err)
+		}
+	})
 }
 
 type promoteRequest struct {
@@ -139,6 +155,7 @@ type pendingPromoteEntry struct {
 var (
 	pendingPromotesMu sync.Mutex
 	pendingPromotes   = map[pendingPromoteKey]*pendingPromoteEntry{}
+	inFlightPromotes  = map[*Server]int{}
 )
 
 func registerPendingPromote(s *Server, entry *pendingPromoteEntry) {
@@ -179,25 +196,48 @@ func expirePendingPromote(key pendingPromoteKey, entry *pendingPromoteEntry) {
 		if dir, err := store.Dir(entry.manifest.ID); err == nil {
 			_ = os.RemoveAll(dir)
 		}
+		if key.srv != nil && key.srv.StopAgentIDE != nil {
+			key.srv.StopAgentIDE(entry.manifest.ID)
+		}
 		if key.srv != nil && key.srv.OnAgentTerminalClosed != nil {
 			key.srv.OnAgentTerminalClosed(entry.ws, entry.manifest.ID)
 		}
 	}
 }
 
-func consumePendingPromote(s *Server, run, launch, termID string, peer int) (*pendingPromoteEntry, string) {
+func (s *Server) HasPendingPromotes() bool {
+	if s == nil {
+		return false
+	}
+	pendingPromotesMu.Lock()
+	defer pendingPromotesMu.Unlock()
+	if inFlightPromotes[s] > 0 {
+		return true
+	}
+	for key := range pendingPromotes {
+		if key.srv == s {
+			return true
+		}
+	}
+	return false
+}
+
+func consumePendingPromote(s *Server, run, launch, termID string, peer int) (*pendingPromoteEntry, func(), string) {
 	key := pendingPromoteKey{srv: s, run: run, launch: launch}
 	pendingPromotesMu.Lock()
 	entry, ok := pendingPromotes[key]
 	if !ok {
 		pendingPromotesMu.Unlock()
-		return nil, "no_pending_promotion"
+		return nil, nil, "no_pending_promotion"
 	}
 	if termID != entry.termID || peer != entry.peerPID || entry.peerStart == "" || procid.Start(peer) != entry.peerStart {
 		pendingPromotesMu.Unlock()
-		return nil, "promote_attach_mismatch"
+		return nil, nil, "promote_attach_mismatch"
 	}
 	delete(pendingPromotes, key)
+	if s != nil {
+		inFlightPromotes[s]++
+	}
 	t := entry.timer
 	entry.timer = nil
 	stop := entry.stopCtx
@@ -209,7 +249,22 @@ func consumePendingPromote(s *Server, run, launch, termID string, peer int) (*pe
 	if stop != nil {
 		stop()
 	}
-	return entry, ""
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if s == nil {
+				return
+			}
+			pendingPromotesMu.Lock()
+			if inFlightPromotes[s] <= 1 {
+				delete(inFlightPromotes, s)
+			} else {
+				inFlightPromotes[s]--
+			}
+			pendingPromotesMu.Unlock()
+		})
+	}
+	return entry, release, ""
 }
 
 type promoteAttachRequest struct {
@@ -303,6 +358,9 @@ func (s *Server) handlePromote(ctx context.Context, req control.Request) (any, e
 		if dir, err := store.Dir(m.ID); err == nil {
 			_ = os.RemoveAll(dir)
 		}
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(m.ID)
+		}
 		if s.OnAgentTerminalClosed != nil {
 			s.OnAgentTerminalClosed(eval.term.WS, m.ID)
 		}
@@ -369,8 +427,8 @@ func (s *Server) handlePromote(ctx context.Context, req control.Request) (any, e
 	}
 
 	var command []string
-	if eval.profile.Alias || p.Alias {
-		inner := providers.LoginShellCommand(append([]string{eval.profile.Command}, mergedArgs...))
+	if eval.profile.Alias {
+		inner := providers.LoginShellCommandIn(eval.effectiveCWD, append([]string{eval.profile.Command}, mergedArgs...), providers.AgentHomeEnvironment(nil, m)...)
 		command = append([]string{exe, "_agent", m.ID, "--"}, inner...)
 	} else {
 		command = append([]string{exe, "_agent", m.ID, "--", eval.cli}, mergedArgs...)
@@ -429,22 +487,48 @@ func (s *Server) handlePromoteAttach(ctx context.Context, req control.Request) (
 	if s.PTY == nil {
 		return nil, &control.Error{Msg: "终端服务不可用", Code: control.CodeFailed}
 	}
-	entry, reason := consumePendingPromote(s, p.Run, p.Launch, req.Terminal, req.Peer)
+	entry, releasePromote, reason := consumePendingPromote(s, p.Run, p.Launch, req.Terminal, req.Peer)
 	if reason != "" {
 		return nil, &control.Error{Msg: "原位托管绑定已失效或身份不匹配（" + reason + "）", Code: control.CodeFailed}
 	}
+	defer releasePromote()
 
 	defer s.ends.lockRun(entry.manifest.ID)()
-	if _, err := s.PTY.AttachAgentContext(ctx, entry.termID, ptyd.AttachAgentSpec{
+	spec := ptyd.AttachAgentSpec{
 		Agent:     entry.meta,
 		Run:       entry.manifest.ID,
 		Launch:    entry.manifest.LaunchID,
 		PID:       entry.peerPID,
 		Start:     entry.peerStart,
 		AutoTitle: entry.autoTitle,
-	}); err != nil {
+	}
+	_, err := s.PTY.AttachAgentContext(ctx, entry.termID, spec)
+	if err != nil && (errors.Is(err, ptyd.ErrUnavailable) || errors.Is(err, ptyd.ErrNoAnswer)) {
+		waited := s.PTY.WaitHandoff(ctx, 1500*time.Millisecond)
+		delays := []time.Duration{150 * time.Millisecond, 200 * time.Millisecond, 250 * time.Millisecond}
+		if waited {
+			delays = append([]time.Duration{0}, delays...)
+		}
+		for _, delay := range delays {
+			if delay > 0 {
+				if s.sleepContext(ctx, delay) != nil {
+					break
+				}
+			} else if ctx.Err() != nil || (s.ctx != nil && s.ctx.Err() != nil) {
+				break
+			}
+			if _, err = s.PTY.AttachAgentContext(ctx, entry.termID, spec); err == nil || (!errors.Is(err, ptyd.ErrUnavailable) && !errors.Is(err, ptyd.ErrNoAnswer)) {
+				break
+			}
+		}
+	}
+	if err != nil {
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(entry.manifest.ID)
+		}
 		return nil, &control.Error{Msg: "原位托管绑定失败：" + err.Error(), Code: control.CodeFailed}
 	}
+	s.terminalObservations.startManagedSession(entry.termID)
 
 	if s.OnAgentLaunch != nil {
 		run := entry.manifest.ID
@@ -643,14 +727,17 @@ func resolveAutoManageProfile(cmd, userPath string, hasPath bool, shellCWD strin
 	}
 	userCLI := ""
 	if !isAlias {
-		userCLI = resolveExecutableInPath(cmd, userPath, shellCWD)
+		userCLI = providers.ExecutableInPath(cmd, userPath, shellCWD)
 	}
 	catalog, err := providers.CachedCatalog()
 	if err == nil {
 		for _, info := range catalog {
+			if info.Alias != isAlias {
+				continue
+			}
 			match := info.Command == cmd
-			if !match && !info.Alias && info.Command != "" {
-				match = filepath.Base(info.Command) == cmd && userCLI != "" && filepath.Clean(userCLI) == filepath.Clean(info.Command)
+			if !match && !info.Alias && (filepath.Base(info.Command) == cmd || slices.Contains(info.Links, cmd)) {
+				match = sameFile(userCLI, info.Path)
 			}
 			if !match {
 				continue
@@ -662,7 +749,7 @@ func resolveAutoManageProfile(cmd, userPath string, hasPath bool, shellCWD strin
 				return model.Profile{}, "", "unsupported_engine"
 			}
 			prof := info.Profile
-			if prof.Alias || isAlias {
+			if isAlias {
 				return prof, prof.Command, ""
 			}
 			cli := userCLI
@@ -679,6 +766,9 @@ func resolveAutoManageProfile(cmd, userPath string, hasPath bool, shellCWD strin
 		}
 	}
 
+	if isAlias {
+		return model.Profile{}, "", "unknown_command"
+	}
 	// Fallback for built-in claude/codex when activated in the user's live
 	// shell PATH (e.g. nvm/direnv) after daemon boot.
 	var name, engine string
@@ -707,45 +797,8 @@ func resolveAutoManageProfile(cmd, userPath string, hasPath bool, shellCWD strin
 	}, cli, ""
 }
 
-func resolveExecutableInPath(cmd, pathEnv, shellCWD string) string {
-	if cmd == "" || pathEnv == "" {
-		return ""
-	}
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" {
-			if shellCWD == "" {
-				continue
-			}
-			dir = shellCWD
-		} else if !filepath.IsAbs(dir) {
-			if shellCWD == "" {
-				continue
-			}
-			dir = filepath.Join(shellCWD, dir)
-		}
-		cand := filepath.Clean(filepath.Join(dir, cmd))
-		st, err := os.Stat(cand)
-		if err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
-			return cand
-		}
-	}
-	return ""
-}
-
 func resolveAutoManageHome(p model.Profile, envHints map[string]string) string {
-	var overrideKey string
-	switch p.Engine {
-	case "claude":
-		overrideKey = "CLAUDE_CONFIG_DIR"
-	case "codex":
-		overrideKey = "CODEX_HOME"
-	}
-	if overrideKey != "" && envHints != nil {
-		if v := strings.TrimSpace(envHints[overrideKey]); v != "" && filepath.IsAbs(v) && strings.IndexByte(v, 0) < 0 {
-			return filepath.Clean(v)
-		}
-	}
-	home, _ := providers.EffectiveHome(p)
+	home, _ := providers.EffectiveHome(p, promoteHomeEnv(envHints))
 	return home
 }
 
@@ -759,9 +812,14 @@ func buildPromoteHintEnv(envHints map[string]string, shellCWD string) []string {
 	} else {
 		env = hostenv.ToolPathEnv(env)
 	}
+	return append(env, promoteHomeEnv(envHints)...)
+}
+
+func promoteHomeEnv(envHints map[string]string) []string {
+	var env []string
 	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME"} {
 		if v := envHints[key]; v != "" && filepath.IsAbs(v) && strings.IndexByte(v, 0) < 0 {
-			env = append(env, key+"="+filepath.Clean(v))
+			env = append(env, key+"="+v)
 		}
 	}
 	return env

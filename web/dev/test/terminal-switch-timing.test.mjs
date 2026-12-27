@@ -102,7 +102,7 @@ test('production activate starts before DOM reveal and does not restart on the f
     pendingNewTab: null, space: () => ({ tabEls: views }), saveUiNow() {}, renderTabs() {},
     bgPump() {}, requestAnimationFrame() {},
   };
-  const activate = vm.runInNewContext(`${section('noteTabSwitch')}\n${section('activate')}\nactivate`, environment);
+  const activate = vm.runInNewContext(`${section('noteTabSwitch')}\n${section('refitRevealedTab')}\n${section('activate')}\nactivate`, environment);
   activate('b');
   const first = c.timings.read(scope);
   assert.equal(first.requestedAt, 100); assert.equal(first.revealMs, 5);
@@ -125,7 +125,7 @@ test('production context reveal retains its origin through the first tab render'
   const root = { value: true, get hidden() { return this.value; }, set hidden(v) { if (this.value && !v) c.at(105); this.value = v; } };
   const space = { el: root, tabEls: new Map([['b', panel]]) };
   const pane = { key: 'terminal:t1', el: { parentNode: panel, classList: { toggle() {} } } };
-  const methods = vm.runInNewContext(`${section('noteTabSwitch')}\n${section('showContext')}\n${section('renderTab')}\n({showContext, renderTab})`, {
+  const methods = vm.runInNewContext(`${section('noteTabSwitch')}\n${section('showContext')}\n${section('refitRevealedTab')}\n${section('renderTab')}\n({showContext, renderTab})`, {
     switchTimings: c.timings, activeHostID: () => 'self', app: { wsId: 'w1' }, document: { visibilityState: 'visible' },
     workspaceState: 'ready', ctxUi: () => state, cur: () => 'ctx', spaces: new Map([['ctx', space]]), space: () => space,
     tabsEl: null, emptyCtxEl: null, pendingNewTab: null, renderContext() {},

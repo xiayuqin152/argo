@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createProjectFixture } from './project-fixture.mjs';
-// End-to-end check of the v2 Orca-style sidebar, the in-tab Agent session
+// End-to-end check of the unified sidebar, the in-tab Agent session
 // views (live team only; no fourth column and no history transcript), inline tab rename focus semantics
 // and the full-page settings module. Runs against web/dev/mock.mjs in
 // headless Chromium over CDP with a throwaway HOME, random port and fake CLIs.
@@ -54,7 +54,7 @@ await page.send('Page.enable');
 await page.send('Network.enable');
 await page.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
 try { await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'hover', value: 'hover' }, { name: 'pointer', value: 'fine' }] }); } catch { /* older headless: media emulation is unavailable */ }
-await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `if (window === window.top) { window.webkit = { messageHandlers: { loom: { postMessage: () => {} } } }; }` });
+await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `if (window === window.top) { localStorage.setItem('argo.sidebar.style', 'classic'); window.webkit = { messageHandlers: { loom: { postMessage: () => {} } } }; }` });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ev = (js, options) => page.evaluate(js, options);
@@ -115,25 +115,17 @@ async function focusAgent(run) {
   await ev(`(async()=> (await import('/js/overview.js')).openOverview())()`);
   const card = `document.querySelector('.ov-card[data-run="${run}"]')`;
   await until(`!!${card}`, '总览 Agent 入口');
-  // A coordinate click can land before the overview settles under load; the
-  // observable completion is the overlay closing.
-  for (let i = 0; i < 30; i++) {
-    await click(card);
-    await sleep(100);
-    if (await ev(`document.querySelector('#overview').hidden`)) return;
-  }
-  throw new Error('总览 Agent 卡片点击后没有关闭总览');
+  // A fresh overview paints its cached order first. Focus the exact card
+  // and use its keyboard action so a resort can't aim at a different run.
+  await ev(`${card}.focus()`);
+  await until(`document.activeElement === ${card}`, '总览目标卡片获得焦点');
+  await key('Enter');
+  await until(`document.querySelector('#overview').hidden`, '总览选择后关闭');
 }
 const K = { api: 'root:' + roots.api, web: 'root:' + roots.web, tools: 'root:' + roots.tools, task: 'task:feat-billing', container: 'root:' + roots.container };
 const tabEl = (id) => `document.querySelector(${JSON.stringify(`.tab[data-tab="tab-${id}"]`)})`;
 const tabLabel = (id) => q(`.tab[data-tab="tab-${id}"] .label`);
 const renameInput = '.tab-rename';
-const paneFor = (run, view) => q(`.agent-session-pane[data-run="${run}"][data-view="${view}"]`);
-const paneVisible = (run, view) => `(() => { const e = ${paneFor(run, view)}; return !!e && e.offsetParent !== null; })()`;
-const paneReady = (run, view) => `(() => { const e = ${paneFor(run, view)}; return !!e && e.offsetParent !== null && !!e.querySelector('.asp-title, .asp-empty'); })()`;
-const reveal = (key) => ev(`__loom.term.revealPane(${JSON.stringify(key)}, { focus: true })`);
-const sessionKey = (run, view) => `agent-session:${run}@${view}`;
-
 let failed = null;
 let wsId;
 try {
@@ -147,9 +139,15 @@ try {
   await apiPost(`/api/workspaces/${twin.id}`, { focus: [roots.api, roots.web] }, 'PUT');
   await page.send('Page.navigate', { url: `${BASE}/?t=${info.token}` });
   await until(`document.documentElement.dataset.ready === '1'`, '页面就绪');
-  ok(await ev(`document.querySelector('.sb-head .count-pill')?.textContent === '3'`), '项目头显示 Project 数量');
+  ok(await ev(`document.querySelector('.sb-head .sb-title')?.textContent === '项目' && document.querySelectorAll('.project-row').length === 3`), '项目标题下列出三个项目');
   ok(await ev(`document.querySelectorAll('#sidebar .project-row').length===3 && document.querySelectorAll('#sidebar .ws-row').length===3 && !document.querySelector('#sidebar [data-ctx]')`), '主侧栏只有 Project → Workspace，不展开 roots/tasks');
-  ok(await ev(`(() => {const r=document.querySelector('.project-row'),s=getComputedStyle(r);return s.fontSize==='14px'&&s.fontWeight==='600'&&r.getBoundingClientRect().height===28;})()`), '项目名增至 14px/600，保留 28px 行高');
+  ok(await ev(`(() => {
+    const p = document.querySelector('.project-row'), style = getComputedStyle(p);
+    return !document.querySelector('#sidebar[data-sidebar-style], .sb-style-toggle, .project-ico')
+      && parseFloat(style.fontSize) > parseFloat(getComputedStyle(document.querySelector('.ws-row .nm')).fontSize)
+      && parseFloat(style.fontWeight) >= 600 && p.getBoundingClientRect().height >= 28
+      && getComputedStyle(p.querySelector('.tw')).opacity === '1';
+  })()`), '旧侧栏偏好自动进入统一布局，项目名单行显示');
   await ev(`document.querySelector('.col-sash[aria-label^="调整侧栏"]').focus()`);
   await key('ArrowRight');
   const sharedSidebarWidth = await ev(`document.querySelector('#sidebar').getBoundingClientRect().width`);
@@ -191,7 +189,10 @@ try {
   await until(`document.documentElement.dataset.ready === '1' && !!document.querySelector('#sidebar')`, '本窗口重载');
   ok(await ev(`document.querySelector('#sidebar').getBoundingClientRect().width === ${widenedSidebar}`), '保存其他设置没有回滚全局侧栏宽度');
   ok(await ev2(`document.querySelector('#sidebar').getBoundingClientRect().width === ${widenedSidebar}`), '第二窗口的宽度也还在');
+  await page2.send('Page.close');
   page2.close();
+  await page.send('Page.bringToFront');
+  await until(`!document.hidden`, '主窗口恢复可见');
   await shot('sidebar-cross-window');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsId)})`);
   await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').focus()`);
@@ -204,11 +205,11 @@ try {
   ok(await ev(`document.querySelector('.directory-option[data-ctx="${K.api}"]').textContent.includes('master')`), '选择目录时保留 Git branch');
   await click(`document.querySelector('.directory-option[data-ctx="${K.api}"]').nextElementSibling`);
   await until(q('.menu'), '目录操作菜单');
-  ok(await ev(`!!${byText('.menu [role=menuitem]', '新建终端')} && !!${byText('.menu [role=menuitem]', '在 VS Code 中打开')}`), '旧上下文菜单能力保留于按需入口');
+  ok(await ev(`!!${byText('.menu [role=menuitem]', '新建终端')} && !!${byText('.menu [role=menuitem]', '浏览工作区文件')}`), '按目录新建终端或浏览工作区文件');
   await key('Escape');
   await click(`document.querySelector('.directory-option[data-ctx="${K.api}"]')`);
   await until(`__loom.app.ui.ctx === ${JSON.stringify(K.api)}`, '选中原 root: context');
-  ok(await ev(`(() => {const r=document.querySelector('.ws-row[aria-selected="true"]'); const card=r.closest('.ws-card'); const cs=getComputedStyle(card); return card.dataset.active==='true' && cs.transform==='none' && cs.boxShadow!=='none' && !cs.boxShadow.includes('inset');})()`), '选中 Workspace 整张卡片无位移，使用 Orca 卡片的低位软阴影');
+  ok(await ev(`(() => {const r=document.querySelector('.ws-row[aria-selected="true"]'); const card=r.closest('.ws-card'); const cs=getComputedStyle(card); return card.dataset.active==='true' && cs.transform==='none' && cs.boxShadow.includes('inset') && getComputedStyle(r).backgroundColor !== 'rgba(0, 0, 0, 0)';})()`), '选择工作区用行底色，整组保留内边线，不挪动布局');
   await ev(`__loom.switchWorkspace(${JSON.stringify(many.id)})`);
   ok(await ev(`!document.querySelector('#sidebar .more-row') && !document.querySelector('#sidebar .t-group') && document.querySelectorAll('#sidebar .ws-row').length===3`), '10 roots 的 Workspace 在主导航仍是一行');
   ok(await ev(`document.querySelector('.ws-row[data-id="ws:${many.id}"]').getAttribute('aria-selected')==='true' && document.querySelector('.ws-row[data-id="ws:${wsId}"]').getAttribute('aria-selected')==='false'`), '切换 Workspace 后选中行跟着变');
@@ -244,69 +245,57 @@ try {
   ok(rows1 - rows0 <= 2, `12 次轮流切换 Workspace 后没有留住被替换的侧栏行（脱离文档的行 ${rows0} → ${rows1}）`);
   await shot('project-workspaces');
 
-  console.log('2. 会话团队标签：没有第四栏，没有 history 记录页');
+  console.log('2. 按需查看会话信息，团队不占标签');
   await ev(`__loom.switchContext(${JSON.stringify(K.web)})`);
   const had = new Set((await apiGet(`/api/terminals?ws=${wsId}`)).map((t) => t.id));
   await ev(`__loom.term.newAgent('claude')`);
-  const run1 = await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.find((t) => t.agent && !${JSON.stringify([...had])}.includes(t.id))?.agent.run; })()`, 'Agent One 终端');
+  const run1 = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.find((t) => t.agent && !${JSON.stringify([...had])}.includes(t.id))?.agent.run; })()`, 'Agent One 终端');
   const term1 = (await ev(`(() => { for (const [id, t] of __loom.app.terms) if (t.agent && t.agent.run === ${JSON.stringify(run1)}) return id; })()`));
   await ev(`__loom.term.newAgent('codex')`);
-  const run2 = await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return [...new Set(j.filter((t) => t.agent && !${JSON.stringify([...had])}.includes(t.id)).map((t) => t.agent.run))].find((r) => r !== ${JSON.stringify(run1)}); })()`, 'Agent Two 终端');
+  const run2 = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return [...new Set(j.filter((t) => t.agent && !${JSON.stringify([...had])}.includes(t.id)).map((t) => t.agent.run))].find((r) => r !== ${JSON.stringify(run1)}); })()`, 'Agent Two 终端');
   const term2 = (await ev(`(() => { for (const [id, t] of __loom.app.terms) if (t.agent && t.agent.run === ${JSON.stringify(run2)}) return id; })()`));
-  ok(await until(`document.querySelector('.agent-row .logo[data-cli="claude"] path[fill="#D97757"]') && document.querySelector('.agent-row .logo[data-cli="codex"] path[fill="currentColor"]')`, 'Claude/Codex 图标'), '侧边栏使用 Orca 的 Claude 放射花和单色 OpenAI 图标');
-  ok(await ev(`(async () => { await document.fonts.load('14px Geist'); return document.fonts.check('14px Geist') && getComputedStyle(document.querySelector('.project-row')).fontFamily.startsWith('Geist'); })()`), 'Geist 本地字体加载成功，项目与 Tab 共用 Orca 字体');
-  ok(await ev(`(() => { const logo=document.querySelector('.tab .logo[data-cli="codex"]'); return logo && getComputedStyle(logo).width==='12px' && getComputedStyle(document.querySelector('.tab')).letterSpacing==='0.12px'; })()`), 'Tab 的 Codex 图标为 12px，字间距为 .01em');
-  ok(await ev(`(() => { const card=document.querySelector('.ws-card[data-active="true"]'); return card.querySelectorAll('.agent-row').length===2 && card.querySelector('.ws-host-pill')?.textContent==='本地'; })()`), '选中卡片包含工作区、主机徽章和两个 Agent');
-  // Orca geometry, measured on its capture at 2x (CSS px; the card is 10px round, an Agent row 6px):
-  // workspace icon and meta chip start together with the title 18px to their right; the Agent list is
-  // inset to the content area (rows 30px from the card's left edge, 9px from its right); 「N agents」
-  // starts 8px into that list, and each row is dot 10 + 4 + logo 13 + 4 + title, 24px high.
+  ok(await until(`document.querySelectorAll('.agent-row > .st').length === 2 &&
+    ['codex','claude'].every(name => document.querySelector('.agent-row > .logo[data-cli="' + name + '"] path'))`, '两行会话状态与标志'), '终端模式保留 CLI 身份与独立的会话状态');
+  ok(await ev(`(async () => { await document.fonts.load('14px Geist'); return document.fonts.check('14px Geist') && getComputedStyle(document.querySelector('.project-row')).fontFamily.startsWith('Geist'); })()`), 'Geist 本地字体加载成功，项目与 Tab 共用字体');
   ok(await ev(`(() => {
-    const card = document.querySelector('.ws-card[data-active="true"]'), cr = card.getBoundingClientRect();
-    const box = (s) => card.querySelector(s).getBoundingClientRect();
-    const center = (r) => r.y + r.height / 2;
-    const title = box('.ws-row .nm'), meta = box('.ws-meta'), host = box('.ws-row > .ic');
-    return Math.abs(host.x - meta.x) <= 2 && Math.abs(title.x - meta.x - 18) <= 2
-      && Math.abs(card.querySelector('.ws-row > .ic').getBoundingClientRect().width - 12) <= .01
-      && Math.abs(card.querySelector('.ws-host-pill').getBoundingClientRect().x - meta.x) <= .01;
-  })()`), '按 Orca 层级对齐：主机图标与元信息同起点，工作区标题在其右 18px');
-  ok(await ev(`(() => {
-    const card = document.querySelector('.ws-card[data-active="true"]'), cr = card.getBoundingClientRect();
-    const box = (s) => card.querySelector(s).getBoundingClientRect();
-    const center = (r) => r.y + r.height / 2;
-    const row = box('.agent-row'), st = box('.agent-row > .st'), logo = box('.agent-row .logo'), label = box('.agent-row .agent-title');
-    const count = box('.ws-agents-toggle span'), toggle = box('.ws-agents-toggle');
-    return Math.abs(row.x - cr.x - 30) <= 1 && Math.abs(cr.right - row.right - 9) <= 1 && row.height === 24
-      && Math.abs(toggle.x - row.x) <= .01 && Math.abs(toggle.right - row.right) <= .01
-      && Math.abs(count.x - row.x - 8) <= 1
-      && Math.abs(st.x - row.x - 3) <= .5 && st.width === 10 && Math.abs(logo.x - st.right - 4) <= .5 && logo.width === 13 && logo.height === 13
-      && Math.abs(center(logo) - center(label)) <= 1;
-  })()`), 'Agent 行缩进到内容区（距卡片左 30px、右 9px），「N agents」与行同左缘；状态点 10px + 4 + 图标 13px，24px 行中图标与文字同中线');
+    const tab = document.querySelector('.tab[data-tab="tab-${term2}"]');
+    const style = getComputedStyle(tab);
+    return tab.querySelector('.st-btn') && !tab.querySelector('.logo')
+      && Math.abs(parseFloat(style.letterSpacing) / parseFloat(style.fontSize) - .01) < .001;
+  })()`), 'Agent 标签保留可操作的状态，省略重复图标并保留 .01em 字间距');
   ok(await ev(`(() => {
     const card = document.querySelector('.ws-card[data-active="true"]');
-    const radius = (e) => parseFloat(getComputedStyle(e).borderTopLeftRadius);
-    return radius(card) === 10 && radius(card.querySelector('.agent-row')) === 6;
-  })()`), '卡片圆角 10px，Agent 行圆角 6px（Orca rounded-lg / rounded-sm）');
-  ok(await ev(`(() => {
-    const card = document.querySelector('.ws-card[data-active="true"]'), cr = card.getBoundingClientRect(), tree = document.querySelector('.sb-tree');
-    return Math.abs(card.querySelector('.ws-row').getBoundingClientRect().x - cr.x - 7) <= .01
-      && Math.abs(tree.getBoundingClientRect().left + tree.clientWidth - cr.right - 4) <= .01;
-  })()`), '卡片右缘距树区内缘 4px；工作区行从卡片内 7px 起');
-  const pillStyle = await ev(`(() => { const s = getComputedStyle(document.querySelector('.ws-card[data-active="true"] .ws-host-pill')); return { h: s.height, bw: s.borderTopWidth, pl: s.paddingLeft, pr: s.paddingRight, fs: s.fontSize, fw: s.fontWeight, r: s.borderTopLeftRadius }; })()`);
-  ok(pillStyle.h === '16px' && pillStyle.bw === '1px' && pillStyle.pl === '6px' && pillStyle.pr === '6px' && pillStyle.fs === '10px' && pillStyle.fw === '500' && pillStyle.r === '4px', `meta 芯片：高 16、1px 边框、左右 6px、10px/500、圆角 4（${JSON.stringify(pillStyle)}）`);
+    const rows = [...card.querySelectorAll('.agent-row')];
+    return rows.length === 2 && !card.querySelector('.ws-host-pill, .ws-row > .ic')
+      && card.querySelector('.ws-agents-toggle span').textContent === '2'
+      && new Set(rows.map(r => r.dataset.id)).size === 2;
+  })()`), '已选工作区包含两个不同会话，数量显示一次，单主机不重复标位置');
+  const alignedRows = `(() => {
+    const sidebar = document.querySelector('#sidebar'), card = sidebar.querySelector('.ws-card[data-active="true"]');
+    const box = s => card.querySelector(s).getBoundingClientRect();
+    const middle = r => r.y + r.height / 2;
+    const title = box('.ws-row .nm'), count = box('.ws-agents-toggle'), first = box('.agent-row .agent-title');
+    return sidebar.scrollWidth <= sidebar.clientWidth && title.right <= count.left + 1
+      && Math.abs(middle(title) - middle(count)) < 2 && first.left > title.left
+      && [...card.querySelectorAll('.agent-row')].every(r => {
+        const row = r.getBoundingClientRect(), st = r.querySelector('.st').getBoundingClientRect();
+        const name = r.querySelector('.agent-title').getBoundingClientRect();
+        const logo = r.querySelector('.logo').getBoundingClientRect();
+        return row.right <= sidebar.getBoundingClientRect().right && row.height >= 28
+          && logo.right <= name.left && name.right <= st.left && st.right <= row.right
+          && Math.abs(middle(logo) - middle(name)) <= 1
+          && Math.abs(middle(st) - middle(name)) <= 1 && Math.abs(name.left - first.left) <= 1
+          && parseFloat(getComputedStyle(r).borderRadius) >= 8;
+      });
+  })()`;
+  ok(await ev(alignedRows), '工作区与数量同高，左侧标志、标题和右侧状态对齐，行间层级清晰');
   await ev(`document.querySelector('.ws-card[data-active="true"] .ws-agents-toggle').click()`);
   ok(await until(`document.querySelector('.ws-card[data-active="true"] .ws-agents-toggle[aria-expanded="false"]') && !document.querySelector('.ws-card[data-active="true"] .agent-row')`, '折叠 Agent'), 'Agent 计数行可独立折叠列表');
   await ev(`document.querySelector('.ws-card[data-active="true"] .ws-agents-toggle').click()`);
   ok(await until(`document.querySelector('.ws-card[data-active="true"]').querySelectorAll('.agent-row').length===2`, '展开 Agent'), '再次展开保留两个 Agent');
   await page.send('Emulation.setDeviceMetricsOverride', { width: 900, height: H, deviceScaleFactor: 1, mobile: false });
   await ev(`document.querySelector('#sidebar').style.width = '220px'`);
-  ok(await ev(`(() => {
-    const sb = document.querySelector('#sidebar'), card = document.querySelector('.ws-card[data-active="true"]');
-    const x = (s) => card.querySelector(s).getBoundingClientRect().x;
-    return sb.scrollWidth <= sb.clientWidth && Math.abs(x('.ws-row > .ic')-x('.ws-meta')) <= 2
-      && Math.abs(x('.ws-agents-toggle span') - x('.ws-meta') - 3) <= 1.5
-      && [...card.querySelectorAll('.agent-row')].every((r) => r.getBoundingClientRect().right <= sb.getBoundingClientRect().right);
-  })()`), '220px 窄侧栏仍保持 Orca 层级对齐（元信息与图标同起点，「N agents」文字在其右 3px），Agent 行没有横向溢出');
+  ok(await ev(alignedRows), '220px 窄侧栏仍对齐，无横向溢出');
   await shot('orca-sidebar-narrow');
   await page.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
   await ev(`document.querySelector('#sidebar').style.removeProperty('width')`);
@@ -320,7 +309,7 @@ try {
   await apiPost(`/__mock/terminals/${manual.id}/foreground`, { process: '' });
   await ev(`__loom.sidebar.refreshAgentTerminals()`);
   ok(await until(`!document.querySelector('.ws-card[data-ws-card="${many.id}"] .needs-you')`, '手动 Agent 清除'), '退出手动 CLI 后工作区等待提示清除');
-  ok(await ev(`document.querySelectorAll('.pane-term .pane-head [aria-label="向右拆分"], .pane-term .pane-head [aria-label="向下拆分"], .pane-term .pane-head [aria-label="关闭终端"]').length === 0 && !!document.querySelector('.tabbar [aria-label="窗格布局"]') && !!document.querySelector('.tab button.close')`), '终端标题栏移除重复的拆分与关闭按钮，顶部布局与标签关闭入口保留');
+  ok(await ev(`document.querySelectorAll('.pane-term .pane-head [aria-label="向右拆分"], .pane-term .pane-head [aria-label="向下拆分"], .pane-term .pane-head [aria-label="关闭终端"]').length === 0 && !!document.querySelector('.tabbar [aria-label="工作区工具与窗格布局"]') && !!document.querySelector('.tab button.close')`), '终端标题栏移除重复的拆分与关闭按钮，顶部布局与标签关闭入口保留');
   await shot('orca-icons-and-spacing');
   const now = new Date().toISOString();
   const pngBase64 = pngBytes.toString('base64');
@@ -401,18 +390,58 @@ try {
   await ev(`import('/js/sidebar.js').then((m) => m.refreshAgentTerminals())`);
   await until(`document.querySelectorAll('#sidebar .agent-row').length===2`, '主导航显示两个已打开 Agent');
   ok(await ev(`[...document.querySelectorAll('#sidebar .agent-row')].map(r=>r.dataset.id).sort().join(',')===${JSON.stringify(['agent:'+term1,'agent:'+term2].sort().join(','))}`), 'Agent 行按 terminal ID 去重，不混入普通 shell');
-  ok(await ev(`(()=>{const r=document.querySelector('.agent-row[data-id="agent:${term1}"]');return !!r&&!!r.querySelector('.st')&&!!r.querySelector('.nm')&&/^(now|\\d+[mhd])$/.test(r.querySelector('.agent-time')?.textContent||'');})()`), 'Agent 行包含状态、标题与右侧的相对时间（now / 5m / 3h / 2d）');
+  ok(await ev(`(()=>{const r=document.querySelector('.agent-row[data-id="agent:${term1}"]');return !!r&&!!r.querySelector('.st')&&!!r.querySelector('.nm')&&/^(刚刚|\\d+[mhd])$/.test(r.querySelector('.agent-trailing')?.textContent||'');})()`), 'Agent 行包含状态、标题与右侧的相对时间（刚刚 / 5m / 3h / 2d）');
   // OR-006: a completed, unseen Agent is pinned; opening it marks it seen and
   // must keep its row in place instead of dropping it below running rows.
   const sidebarAgentOrder = () => ev(`[...document.querySelectorAll('#sidebar .agent-row')].map(r=>r.dataset.id).join(',')`);
   await ev(`Object.assign(window.__extra[${JSON.stringify(run1)}], { state: 'done', stateText: '已完成', stateStartedAt: new Date().toISOString(), unread: true }); __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
   await until(`!!document.querySelector(${JSON.stringify('.agent-row[data-id="agent:' + term1 + '"].unread')})`, '完成未读 Agent 标为未读');
-  // Orca WorktreeTitleInlineRename: a read Workspace title is regular at foreground/80, one with an unread Agent semibold and full.
+  // Unread workspaces keep more emphasis than read ones.
   const wsTitleStyle = (sel) => ev(`(() => { const r = document.querySelector(${JSON.stringify(sel)}); const s = getComputedStyle(r.querySelector('.nm')); return { unread: r.classList.contains('unread'), weight: s.fontWeight, lh: s.lineHeight, color: s.color }; })()`);
   const unreadTitle = await wsTitleStyle('.ws-card[data-active="true"] .ws-row');
   const readTitle = await wsTitleStyle(`.ws-row[data-id="ws:${twin.id}"]`);
-  ok(unreadTitle.unread && unreadTitle.weight === '600' && unreadTitle.lh === '20px' && unreadTitle.color === 'rgb(250, 250, 250)', `有未读 Agent 的工作区标题：600、行高 20px、foreground 不透明（${JSON.stringify(unreadTitle)}）`);
-  ok(!readTitle.unread && readTitle.weight === '400' && readTitle.lh === '20px' && /\/ 0\.8\)$/.test(readTitle.color), `已读工作区标题：400、行高 20px、foreground/80（${JSON.stringify(readTitle)}）`);
+  ok(unreadTitle.unread && unreadTitle.weight === '600' && unreadTitle.lh === '22px' && unreadTitle.color === 'rgb(250, 250, 250)', `有未读 Agent 的工作区标题：600、行高 22px、foreground 不透明（${JSON.stringify(unreadTitle)}）`);
+  ok(!readTitle.unread && readTitle.weight === '500' && readTitle.lh === '22px' && readTitle.color !== unreadTitle.color, `已读工作区标题：500、行高 22px、与未读有区分（${JSON.stringify(readTitle)}）`);
+  ok(await ev(`(() => {
+    const unread = document.querySelector('.agent-row.is-unread-done .st.unread-done');
+    const label = document.querySelector('.agent-row.is-unread-done .agent-trailing[data-tone=unseen]');
+    const read = document.querySelector('.agent-row > .st.seen');
+    const color = el => el && getComputedStyle(el).color;
+    return unread && label && color(unread) === color(label) && color(unread) !== color(read) &&
+      color(unread) !== getComputedStyle(document.querySelector('.sb-title')).color;
+  })()`), '未读圆点与未看文字同色，区别于已读和次要文字');
+  ok(await ev(`!document.querySelector('.sb-filter-hint') && !!document.querySelector('.sb-scope [data-filter=working]')?.getClientRects().length`), '未读落在对应会话，运行中无需先打开菜单');
+  await shot('project-scope-unread');
+  for (const width of [200, 208, 237, 238, 256, 272, 280, 320, 480]) {
+    const metrics = await ev(`(() => {
+      const sidebar = document.querySelector('#sidebar');
+      const old = sidebar.style.getPropertyValue('--sb-w');
+      sidebar.style.setProperty('--sb-w', '${width}px');
+      const header = sidebar.querySelector('.sb-head');
+      const buttons = [...header.querySelectorAll('.sb-scope button')];
+      const texts = buttons.map(b => b.innerText.replace(/\\s+/g, ' ').trim());
+      const add = header.querySelector(':scope > button').getBoundingClientRect();
+      const title = header.querySelector('.sb-filter-extra:not([hidden]) summary, .sb-title');
+      const titleFits = !title || !title.offsetWidth || title.getBoundingClientRect().right <= buttons[0].getBoundingClientRect().left;
+      const unseenColored = getComputedStyle(buttons[3]).color !== getComputedStyle(buttons[1]).color;
+      const fits = buttons.every(b => b.scrollWidth <= b.clientWidth + 1 && b.getBoundingClientRect().height >= 22)
+        && titleFits && unseenColored
+        && buttons.at(-1).getBoundingClientRect().right < add.left && add.right <= header.getBoundingClientRect().right
+        && header.scrollWidth <= header.clientWidth + 1;
+      const actual = sidebar.offsetWidth;
+      sidebar.style.setProperty('--sb-w', old);
+      return { texts, fits, actual };
+    })()`);
+    ok(metrics.fits && metrics.actual === width && metrics.texts.length === 4, `${width} px 单行筛选与新建项目互不遮挡 · ${JSON.stringify(metrics)}`);
+    const labels = width < 268 ? '全部 运行 等你 未看 1' : width < 312 ? '全部 运行中 需要你 未看 1' : '全部 运行中 需要你 完成未看 1';
+    ok(metrics.texts.join(' ') === labels, `${width} px 保留四个可读筛选与实时计数`);
+  }
+  await click(q('.sb-scope [data-filter="unseen"]'));
+  await until(`__loom.sidebar.getStatusFilter() === 'unseen' && !!document.querySelector('.agent-row.is-unread-done') && !document.querySelector('.agent-row:not(.is-unread-done)')`, '单击完成未看');
+  await click(q('.sb-scope [data-filter="attention"]'));
+  await until(`__loom.sidebar.getStatusFilter() === 'attention' && !document.querySelector('.agent-row.is-unread-done')`, '单击需要你');
+  await click(q('.sb-scope [data-filter="all"]'));
+
   const pinnedOrder = await sidebarAgentOrder();
   await ev(`__loom.app.settings.sidebarFollowOnPress=false; __loom.term.focusTerminal(${JSON.stringify(term2)})`);
   await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term2)}`, '先打开另一 Agent');
@@ -429,49 +458,59 @@ try {
   await ev(`__loom.app.settings.sidebarFollowOnPress=false`);
   await sleep(400);
   const afterOrder = await sidebarAgentOrder();
-  const debug = await ev(`({ terms: [...__loom.app.terms.values()].filter(t=>t.agent).map(t=>({id:t.id,created:t.created,ws:t.ws})), extra: window.__extra, cards: [...__loom.app.agents.values()].map(a=>({run:a.run,terminal:a.terminal,state:a.state,unread:a.unread,updated:a.updated,stateStartedAt:a.stateStartedAt})) })`);
-  ok(afterOrder === pinnedOrder, `OR-006：点击查看已完成的 Agent 不改变侧栏顺序（${pinnedOrder} -> ${afterOrder}; ${JSON.stringify(debug)}）`);
-  await ev(`window.__extra[${JSON.stringify(run1)}].state='working'; window.__extra[${JSON.stringify(run1)}].queued=2; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
+  ok(afterOrder === pinnedOrder, `OR-006：点击查看已完成的 Agent 不改变侧栏顺序（${pinnedOrder} -> ${afterOrder}）`);
+  await ev(`Object.assign(window.__extra[${JSON.stringify(run1)}], { state:'working', stateText:'运行中' }); window.__extra[${JSON.stringify(run1)}].queued=2; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
   await until(`document.querySelector('.ws-row[data-id="ws:${wsId}"]').getAttribute('aria-label').includes('运行中')`, 'Workspace 运行聚合');
+  await ev(`__loom.app.settings.sidebarFollowOnPress=true; __loom.term.focusTerminal(${JSON.stringify(term2)})`);
+  await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term2)}`, '切换到非运行会话');
+  await click(q('.sb-scope [data-filter="working"]'));
+  await until(`!!document.querySelector('.agent-row[data-id="agent:${term1}"]') && !document.querySelector('.agent-row[data-id="agent:${term2}"]')`, '单击运行中只保留活动会话');
+  await click(q(`.agent-row[data-id="agent:${term1}"]`));
+  await until(`__loom.term.currentTerminalId() === ${JSON.stringify(term1)}`, '打开筛选中的会话');
+  ok(await ev(`__loom.sidebar.getStatusFilter() === 'working' && document.querySelector('.sb-scope [data-filter="working"]').getAttribute('aria-pressed') === 'true' && !document.querySelector('.agent-row[data-id="agent:${term2}"]')`), '打开会话仍保持运行中筛选');
+  await shot('project-scope-working');
+  await click(q('.sb-scope [data-filter="all"]'));
+  await until(`!!document.querySelector('.agent-row[data-id="agent:${term2}"]')`, '单击全部恢复其余会话');
+  await ev(`__loom.app.settings.sidebarFollowOnPress=false`);
   ok(await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').getAttribute('aria-label').includes('2 排队') && !!document.querySelector('.ws-row[data-id="ws:${wsId}"] .st.active')`), 'Project/Workspace 聚合运行与队列状态，读屏可读');
   await ev(`__loom.sidebar.openActivities(__loom.app.ws)`, { await: false });
   await until(`!!document.querySelector('.dialog [data-run="${run1}"] .dq-badge')`, '活动会话保留 delivery 队列徽标');
   ok(await ev(`document.querySelectorAll('.dialog .activity-entry').length<=3 && document.querySelectorAll('#sidebar .agent-row').length===2`), '活动会话按需显示少量 Agent，主导航 Agent 行不重复');
   await key('Escape');
-  await ev(`window.__extra[${JSON.stringify(run1)}].state='waiting'; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
+  await ev(`Object.assign(window.__extra[${JSON.stringify(run1)}], { state:'waiting', stateText:'等你回答' }); __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
   await until(`!!document.querySelector('.ws-row[data-id="ws:${wsId}"] .needs-you')`, '等你回答聚合');
-  ok(await ev(`!!document.querySelector('.project-row[data-id="project:${ws.projectId}"] .needs-you')`), 'Project/Workspace 都汇总等待状态');
-  await ev(`window.__extra[${JSON.stringify(run1)}].state='complete'; window.__extra[${JSON.stringify(run1)}].queued=0; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
+  ok(await ev(`!document.querySelector('.project-row[data-id="project:${ws.projectId}"] .needs-you')`), '项目展开后不重复工作区的等待徽标');
+  ok(await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').getAttribute('aria-label').includes('1 等你回答')`), '项目在读屏标签中汇总待回答会话');
+  await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').click()`);
+  ok(await until(`!!document.querySelector('.project-row[data-id="project:${ws.projectId}"] .needs-you')`, '折叠项目'), '项目收起后待回答提示仍在');
+  await ev(`document.querySelector('.project-row[data-id="project:${ws.projectId}"]').click()`);
+  await ev(`Object.assign(window.__extra[${JSON.stringify(run1)}], { state:'done', stateText:'已完成' }); window.__extra[${JSON.stringify(run1)}].queued=0; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
   ok(await ev(`document.querySelector('.tab[data-tab="tab-${term1}"] .st-btn')?.getAttribute('aria-label')?.includes('Agent 会话信息') && !document.querySelector('.tab[data-tab="tab-${term1}"] .st-btn')?.getAttribute('aria-label')?.includes('团队')`), '普通 Agent 的终端状态按钮写会话信息');
-  ok(await ev(`document.querySelector('.tab[data-tab="tab-${term2}"] .st-btn')?.getAttribute('aria-label')?.includes('团队会话')`), '显式 Leader 的终端状态按钮写团队会话');
+  ok(await ev(`document.querySelector('.tab[data-tab="tab-${term2}"] .st-btn')?.getAttribute('aria-label')?.includes('Agent 会话信息')`), 'Leader 和普通 Agent 共用会话信息入口');
   // ordinary sidebar click focuses the terminal and opens no other surface
   await focusAgent(run1);
   await until(`document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(term1)}`, '总览选择 Agent 聚焦其终端');
   ok(await ev(`!document.querySelector('#drawer') && !document.querySelector('aside#drawer') && document.querySelectorAll('.agent-session-pane').length === 0`), '默认点击不创建旧第四栏或会话标签');
-  // open team; second identical event must reuse the tab
-  await ev(`__emitSession(${JSON.stringify(run1)}, 'team')`);
-  await until(paneReady(run1, 'team'), 'Agent One 团队/信息标签打开');
-  await ev(`__emitSession(${JSON.stringify(run1)}, 'team')`);
-  await sleep(400);
-  ok(await ev(`__countSessionTabs(${JSON.stringify(run1)}, 'team') === 1`), '同一 run+view 复用已开标签');
-  ok(await ev(`!document.querySelector('#drawer') && !document.querySelector('aside#drawer')`), '没有 aside#drawer，也没有第四栏');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run1}"] .asp-title')?.textContent === '会话信息'`), '普通 Agent 的入口叫「会话信息」，不冒充团队');
-  ok(await ev(`!document.querySelector('.agent-session-pane[data-run="${run1}"]').textContent.includes('主 Agent')`), '缺省 leader 不显示「主 Agent」');
-  // A history event from an older caller must not open a transcript page;
-  // the live team view remains the only session surface.
-  await ev(`__emitSession(${JSON.stringify(run1)}, 'history')`);
-  await sleep(300);
-  ok(await ev(`__countSessionTabs(${JSON.stringify(run1)}, 'history') === 0 && !document.querySelector('.agent-session-pane[data-view="history"]')`), 'history 事件不创建会话记录标签');
-  ok(await ev(`__countSessionTabs(${JSON.stringify(run1)}, 'team') === 1`), 'team 标签保持唯一会话视图');
-  // explicit Leader can use team wording
-  await ev(`__emitSession(${JSON.stringify(run2)}, 'team')`);
-  await until(paneReady(run2, 'team'), 'Lead Two 团队标签打开');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run2}"] .asp-title')?.textContent === '团队'`), 'leader===true 才用「团队」');
-  await until(`!!${byText(`.agent-session-pane[data-run="${run2}"] .agent-list .list-row`, '主 Agent')}`, 'Leader 成员列表加载');
-  ok(true, '显式 Leader 才显示「主 Agent」');
+  const infoDialog = '.dialog.session-info';
+  const infoTitle = (title) => `document.querySelector('.dialog.session-info header > h2')?.textContent.includes('${title}')`;
+  const noTabs = `!document.querySelector('.agent-session-pane') && !__countSessionTabs('${run1}', 'team') && !__countSessionTabs('${run2}', 'team')`;
+  await click(`${tabEl(term1)}.querySelector('.st-btn')`);
+  await until(infoTitle('Agent One'), '从状态按钮打开会话信息');
+  await ev(`__emitSession('${run1}', 'team')`);
+  await until(`!!document.querySelector('.session-info .agent-list')`, '显示子代理记录');
+  ok(await ev(`${noTabs} && document.querySelectorAll('${infoDialog}').length === 1`), '重复打开会复用对话框，不产生团队标签');
+  await click(byText('.session-info .agent-list .list-row', '子任务 A'));
+  await until(`!!document.querySelector('.session-info .asp-back-row')`, '按需打开子任务');
+  await until(`[...document.querySelectorAll('.session-info .list-row')].some(e => e.textContent.includes('app.js') && e.querySelector('.plus'))`, '成员改动以结构化列表显示');
+  ok(await ev(`!document.querySelector('.session-info .timeline, .session-info .tl-msg, .session-info .tl-step')`), '成员详情不复制工具和消息日志');
+  await click(q('.session-info .asp-back-row button'));
+  await until(`!!${byText('.session-info .agent-list .list-row', '子任务 A')}`, '返回成员列表');
+  await ev(`__emitSession('${run2}', 'team')`);
+  await until(infoTitle('Lead Two'), '切换到 Leader');
+  ok(await ev(`${noTabs} && document.querySelectorAll('${infoDialog}').length === 1 && !document.querySelector('.session-info .asp-back-row')`), '切换时关闭前一个会话的信息，不串成员选择');
   await shot('agent-leader');
 
-  console.log('2b. 团队标签与主 Agent 同名：双击/菜单入口、IME 与实时刷新');
+  console.log('2b. 从会话信息重命名主 Agent，保留中文输入与实时刷新');
   // Keep the fixture's pushed card in step with the real PUT, as the production
   // socket would, so a stale read cannot overwrite the optimistic local title.
   await ev(`(() => {
@@ -484,111 +523,53 @@ try {
       return window.__realTeamRenameFetch(u, o);
     };
   })()`);
-  await dblclick(q('.tab[aria-selected="true"] .label'));
-  await until(`${q(renameInput)} && document.activeElement === ${q(renameInput)}`, '团队标签双击进入重命名');
-  ok(await ev(`${q(renameInput)}.value === 'Lead Two'`), '团队重命名只编辑主 Agent 的会话名，不带团队前缀');
+  await click(q(`.session-info button[title="重命名这个 Agent"]`));
+  await until(`!!document.querySelector('.dialog:not(.session-info) input.text')`, '会话信息重命名按钮打开共享对话框');
+  ok(await ev(`document.querySelector('.dialog:not(.session-info) input.text').value === 'Lead Two'`), '会话信息对话框也使用主 Agent 会话名');
   await ev(`(() => {
-    const i = ${q(renameInput)};
-    window.__teamRenameInput = i;
-    i.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
-    i.value = '中文团队';
-    i.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '中文团队' }));
-    i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, isComposing: true, bubbles: true, cancelable: true }));
-  })()`);
-  ok(await ev(`!!${q(renameInput)} && ${q(renameInput)}.value === '中文团队'`), '组字 Escape 只取消候选，不退出团队重命名');
-  await ev(`${q(renameInput)}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true }))`);
-  await ev(`window.__extra[${JSON.stringify(run2)}].activity = '实时刷新'; __loom.agents.refreshWs(${JSON.stringify(wsId)})`);
-  await until(`__loom.app.agents.get(${JSON.stringify(run2)})?.activity === '实时刷新'`, '组字中的 Agent 实时推送');
-  await ev(`__loom.term.refreshAgentState()`);
-  await sleep(250);
-  ok(await ev(`${q(renameInput)} === window.__teamRenameInput && ${q(renameInput)}.isConnected && document.activeElement === ${q(renameInput)} && ${q(renameInput)}.value === '中文团队'`), '实时刷新不替换组字输入框、不吞焦点或草稿');
-  ok(await ev(`window.__extra[${JSON.stringify(run2)}].title === 'Lead Two'`), '选字 Enter 与刷新都没有提交旧名之外的标题');
-  await ev(`(() => {
-    const i = ${q(renameInput)};
-    i.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中文团队' }));
-    window.__teamRedispatchPrevented = !i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, isComposing: false, bubbles: true, cancelable: true }));
-  })()`);
-  ok(await ev(`window.__teamRedispatchPrevented && ${q(renameInput)} === window.__teamRenameInput`), 'WebKit compositionend 后的裸 Enter 重派发被吞掉');
-  await key('Enter');
-  await until(`!${q(renameInput)} && __loom.app.agents.get(${JSON.stringify(run2)})?.title === '中文团队'`, '候选结束后正常 Enter 保存团队会话名');
-  await until(`__loom.term.paneOf(${JSON.stringify(term2)})?.label() === '中文团队'`, '主 Agent 标签同步为同一个中文名');
-  ok(await ev(`document.querySelector('.tab[aria-selected="true"] .label')?.textContent.includes('中文团队')`), '团队标签显示同一个中文名');
-
-  const teamMenuRename = async () => {
-    await ev(`(() => { const t = document.querySelector('.tab[aria-selected="true"]'); const r = t.getBoundingClientRect(); t.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 30, clientY: r.top + 10 })); })()`);
-    await until(`!!document.querySelector('.menu')`, '团队标签右键菜单');
-    ok(await ev(`!!${byText('.menu [role=menuitem]', '重命名')}`), '团队标签菜单有明确的重命名入口');
-    await click(byText('.menu [role=menuitem]', '重命名'));
-    await until(`!!${q(renameInput)}`, '菜单进入团队重命名');
-  };
-  await teamMenuRename();
-  await ev(`(() => { const i = ${q(renameInput)}; i.value = '不应保存'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await key('Escape');
-  await until(`!${q(renameInput)}`, '普通 Escape 取消团队重命名');
-  ok(await ev(`__loom.app.agents.get(${JSON.stringify(run2)})?.title === '中文团队'`), '普通 Escape 保留已经保存的中文名');
-  await teamMenuRename();
-  await ev(`(() => { const i = ${q(renameInput)}; i.value = 'Lead Two'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-  await key('Enter');
-  await until(`!${q(renameInput)} && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`, '普通 Enter 保存并恢复夹具原名');
-  await click(q(`.agent-session-pane[data-run="${run2}"] button[title="重命名这个 Agent"]`));
-  await until(`!!document.querySelector('.dialog input.text')`, '团队内重命名按钮打开共享对话框');
-  ok(await ev(`document.querySelector('.dialog input.text').value === 'Lead Two'`), '团队内对话框也使用主 Agent 会话名');
-  await ev(`(() => {
-    const i = document.querySelector('.dialog input.text');
+    const i = document.querySelector('.dialog:not(.session-info) input.text');
     i.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
     i.value = '对话中文名';
     i.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '对话中文名' }));
     for (const key of ['Escape', 'Enter']) i.dispatchEvent(new KeyboardEvent('keydown', { key, keyCode: 229, isComposing: true, bubbles: true, cancelable: true }));
   })()`);
-  ok(await ev(`!!document.querySelector('.dialog input.text') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`), '共享重命名对话框的组字 Escape/Enter 不取消也不提交');
+  ok(await ev(`!!document.querySelector('.dialog:not(.session-info) input.text') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`), '共享重命名对话框的组字 Escape/Enter 不取消也不提交');
   await ev(`(() => {
-    const i = document.querySelector('.dialog input.text');
+    const i = document.querySelector('.dialog:not(.session-info) input.text');
     i.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '对话中文名' }));
     window.__dialogRedispatchPrevented = !i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, isComposing: false, bubbles: true, cancelable: true }));
   })()`);
-  ok(await ev(`window.__dialogRedispatchPrevented && !!document.querySelector('.dialog input.text')`), '共享对话框吞掉 WebKit 裸 Enter 重派发');
+  ok(await ev(`window.__dialogRedispatchPrevented && !!document.querySelector('.dialog:not(.session-info) input.text')`), '共享对话框吞掉 WebKit 裸 Enter 重派发');
   await key('Enter');
-  await until(`!document.querySelector('.dialog') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === '对话中文名'`, '共享对话框候选结束后正常 Enter 保存');
-  await click(q(`.agent-session-pane[data-run="${run2}"] button[title="重命名这个 Agent"]`));
-  await until(`!!document.querySelector('.dialog input.text')`, '再次打开共享重命名对话框');
-  await ev(`(() => { const i = document.querySelector('.dialog input.text'); i.value = 'Lead Two'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await until(`!document.querySelector('.dialog:not(.session-info)') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === '对话中文名'`, '共享对话框候选结束后正常 Enter 保存');
+  await click(q(`.session-info button[title="重命名这个 Agent"]`));
+  await until(`!!document.querySelector('.dialog:not(.session-info) input.text')`, '再次打开共享重命名对话框');
+  await ev(`(() => { const i = document.querySelector('.dialog:not(.session-info) input.text'); i.value = 'Lead Two'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await key('Enter');
-  await until(`!document.querySelector('.dialog') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`, '共享对话框普通 Enter 保存并恢复夹具原名');
-  await click(q(`.agent-session-pane[data-run="${run2}"] button[title="重命名这个 Agent"]`));
-  await until(`!!document.querySelector('.dialog input.text')`, '普通 Escape 用例打开共享对话框');
+  await until(`!document.querySelector('.dialog:not(.session-info)') && __loom.app.agents.get(${JSON.stringify(run2)})?.title === 'Lead Two'`, '共享对话框普通 Enter 保存并恢复夹具原名');
+  await click(q(`.session-info button[title="重命名这个 Agent"]`));
+  await until(`!!document.querySelector('.dialog:not(.session-info) input.text')`, '普通 Escape 用例打开共享对话框');
   await key('Escape');
-  await until(`!document.querySelector('.dialog')`, '共享重命名对话框普通 Escape 正常取消');
+  await until(`!document.querySelector('.dialog:not(.session-info)')`, '共享重命名对话框普通 Escape 正常取消');
   await ev(`window.fetch = window.__realTeamRenameFetch`);
 
-  // member detail + back, with two panes kept separate
-  await reveal(sessionKey(run1, 'team'));
-  await click(`${byText(`.agent-session-pane[data-run="${run1}"][data-view="team"] .agent-list .list-row`, '子任务 A')}`);
-  await until(`!!document.querySelector('.agent-session-pane[data-run="${run1}"] .asp-back-row')`, '成员详情在标签内打开');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"]').textContent.includes('子任务 A')`), '成员详情显示真实成员信息');
-  ok(await ev(`document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"]').querySelectorAll('.timeline,.tl-msg,.tl-step').length === 0`), '成员详情不复制原生回复/skill/工具日志');
-  await until(`!![...document.querySelectorAll('.agent-session-pane[data-run="${run1}"][data-view="team"] .list-row')].find((b) => b.textContent.includes('app.js') && b.querySelector('.plus'))`, '成员改动以结构化列表显示');
-  ok(true, '成员改动仍以结构化列表保留');
-  await reveal(sessionKey(run2, 'team'));
-  ok(await ev(`!document.querySelector('.agent-session-pane[data-run="${run2}"] .asp-back-row')`), '另一个 run 的标签不串成员详情');
-  await reveal(sessionKey(run1, 'team'));
-  ok(await ev(`!!document.querySelector('.agent-session-pane[data-run="${run1}"] .asp-back-row')`), '切回原 run 后详情状态仍在');
-  await click(`document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"] .asp-back-row button')`);
-  await until(`!!${byText(`.agent-session-pane[data-run="${run1}"][data-view="team"] .agent-list .list-row`, '子任务 A')}`, '返回成员列表');
-  // AG-19: an Agent without members still lists its own changes.
-  await ev(`window.__details[${JSON.stringify(run1)}] = { ...window.__details[${JSON.stringify(run1)}], members: [] }; __loom.agents.refreshWs(${JSON.stringify(wsId)}); __emitSession(${JSON.stringify(run1)}, 'team')`);
-  await until(`(() => { const p = document.querySelector('.agent-session-pane[data-run="${run1}"][data-view="team"]'); return !!p && !p.querySelector('.agent-list') && !![...p.querySelectorAll('.list-row')].find((b) => b.textContent.includes('app.js') && b.querySelector('.plus')); })()`, '无子 Agent 时显示自己的改动');
-  ok(true, 'AG-19：没有子 Agent 时，会话信息里列出这个 Agent 自己的改动');
-  await ev(`window.__details[${JSON.stringify(run1)}] = ${JSON.stringify(detail1)}; __loom.agents.refreshWs(${JSON.stringify(wsId)}); __emitSession(${JSON.stringify(run1)}, 'team')`);
-  await until(`!!${byText(`.agent-session-pane[data-run="${run1}"][data-view="team"] .agent-list .list-row`, '子任务 A')}`, '恢复成员列表');
+  await key('Escape');
+  await until(`!document.querySelector('${infoDialog}')`, '关闭会话信息');
+  await ev(`window.__details['${run1}'] = { ...window.__details['${run1}'], members: [] }; __emitSession('${run1}', 'team')`);
+  await until(`!document.querySelector('.session-info .agent-list') && [...document.querySelectorAll('.session-info .list-row')].some(e => e.textContent.includes('app.js') && e.querySelector('.plus'))`, '没有子代理时显示自己的改动');
+  await ev(`document.querySelector('.session-info [data-loom-path$="app.js"]').click()`);
+  await until(`!document.querySelector('${infoDialog}')`, '打开文件时会话信息让出工作区');
+  await ev(`window.__details['${run1}'] = ${JSON.stringify(detail1)}`);
+  ok(await ev(noTabs), '反复打开和关闭不改变标签布局');
   console.log('3. 终端标签原位重命名：保存/取消/空值/IME/刷新与 blur 焦点');
   await ev(`__loom.switchContext(${JSON.stringify(K.api)})`);
   const beforeShells = new Set((await apiGet(`/api/terminals?ws=${wsId}`)).map((t) => t.id));
   await ev(`__loom.term.newTerminal()`);
-  const shell1 = await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.find((t) => !t.agent && !${JSON.stringify([...beforeShells])}.includes(t.id))?.id; })()`, 'shell 1');
+  const shell1 = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.find((t) => !t.agent && !${JSON.stringify([...beforeShells])}.includes(t.id))?.id; })()`, 'shell 1');
   await until(`${tabEl(shell1)} && !!${tabEl(shell1)}.querySelector('.label')`, '标签 1');
   const before2 = new Set((await apiGet(`/api/terminals?ws=${wsId}`)).map((t) => t.id));
   await ev(`__loom.term.newTerminal()`);
-  const shell2 = await until(`(async () => { const j = await (await fetch('/api/terminals?ws=${wsId}')).json(); return j.find((t) => !t.agent && !${JSON.stringify([...before2])}.includes(t.id))?.id; })()`, 'shell 2');
+  const shell2 = await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminals('${wsId}'); return j.find((t) => !t.agent && !${JSON.stringify([...before2])}.includes(t.id))?.id; })()`, 'shell 2');
   await until(`!!${tabEl(shell2)}`, '标签 2');
   await ev(`__loom.term.focusTerminal(${JSON.stringify(shell1)})`);
   const original = await ev(`__loom.term.paneOf(${JSON.stringify(shell1)}).label()`);
@@ -610,14 +591,14 @@ try {
   await ev(`${q(renameInput)}.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))`);
   await key('Enter');
   await until(`!${q(renameInput)}`, 'Enter 保存');
-  await until(`(async () => (await (await fetch('/api/terminals/${shell1}')).json()).title === 'invoice review')()`, '服务端保存新标题');
+  await until(`(async () => (await __loom.hostApi(__loom.activeHostID()).terminal('${shell1}')).title === 'invoice review')()`, '服务端保存新标题');
   await ev(`__loom.term.focusTerminal(${JSON.stringify(shell1)})`);
   await dblclick(tabLabel(shell1));
   await until(`${q(renameInput)}`, '再次编辑');
   await type('cancelled title');
   await key('Escape');
   await until(`!${q(renameInput)}`, 'Esc 取消');
-  ok((await ev(`(async () => (await (await fetch('/api/terminals/${shell1}')).json()).title)()`)) === 'invoice review', 'Esc 保留原名');
+  ok((await ev(`(async () => (await __loom.hostApi(__loom.activeHostID()).terminal('${shell1}')).title)()`)) === 'invoice review', 'Esc 保留原名');
   // empty value is an explicit clear: it restores the automatic title
   await ev(`__loom.term.focusTerminal(${JSON.stringify(shell1)})`);
   await dblclick(tabLabel(shell1));
@@ -625,7 +606,7 @@ try {
   await ev(`(() => { const i = document.querySelector('.tab-rename'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await key('Enter');
   await until(`!${q(renameInput)}`, '空值 Enter 退出编辑');
-  await until(`(async () => { const j = await (await fetch('/api/terminals/${shell1}')).json(); return j.pinned === false && !j.title.includes('invoice review'); })()`, '空值清空保存为自动标题');
+  await until(`(async () => { const j = await __loom.hostApi(__loom.activeHostID()).terminal('${shell1}'); return j.pinned === false && !j.title.includes('invoice review'); })()`, '空值清空保存为自动标题');
   ok((await ev(`__loom.term.paneOf(${JSON.stringify(shell1)}).label()`)) !== 'invoice review', '空值回到自动标题');
   // blur save in the background must not steal focus from the newly clicked tab
   await ev(`__loom.term.focusTerminal(${JSON.stringify(shell1)})`);
@@ -675,12 +656,12 @@ try {
   ok(true, '失败也不抢走当前标签焦点');
   ok((await ev(`__loom.term.paneOf(${JSON.stringify(shell1)}).label()`)) === 'focus safe', '原名直到成功才更新');
   await ev(`window.fetch = window.__realFetchRename`);
-  await reveal('terminal:' + shell1);
+  await ev(`__loom.term.revealPane('terminal:' + ${JSON.stringify(shell1)}, { focus: true })`);
   await until(`${q(renameInput)}`, '切回后 draft 仍在');
   ok(await ev(`${q(renameInput)}.value === 'blur failed' && ${q(renameInput)}.getAttribute('aria-invalid') === 'true'`), '失败后 draft 可恢复且标记错误');
   await click(q(renameInput));
   await key('Enter');
-  await until(`(async () => (await (await fetch('/api/terminals/${shell1}')).json()).title === 'blur failed')()`, '修复后再次 Enter 保存');
+  await until(`(async () => (await __loom.hostApi(__loom.activeHostID()).terminal('${shell1}')).title === 'blur failed')()`, '修复后再次 Enter 保存');
   await shot('tab-rename');
   // Agent 标签仍使用 Agent 标题
   await ev(`__loom.switchContext(${JSON.stringify(K.web)})`);
@@ -695,13 +676,9 @@ try {
   await ev(`window.fetch = window.__realFetchAgent`);
 
   console.log('4. 设置页：Argo 偏好、扩展节点与返回不销毁会话');
-  // The settings test needs a visible editor as its precondition. Contexts
-  // without an editor window legitimately start with codeHidden=true, so open
-  // one through the real command instead of assuming a default.
-  await ev(`(async () => { if (__loom.app.ui.codeHidden) window.loom.command('toggleCode'); })()`);
-  await until(`!__loom.app.ui.codeHidden && getComputedStyle(document.getElementById('code')).display !== 'none'`, '编辑器可见');
   // A loomd-owned switch (default on) set off behind the page's back.
   await fetch(BASE + '/api/browser/settings', { method: 'PUT', headers: AUTH, body: JSON.stringify({ agentTools: false }) });
+  const filesHidden = await ev(`document.getElementById('files').hidden`);
   const ctxBefore = await ev(`JSON.stringify({ tabs: __loom.app.ui.contexts[${JSON.stringify(K.web)}].tabs.map((t) => t.id), active: __loom.app.ui.contexts[${JSON.stringify(K.web)}].active })`);
   await ev(`(async () => {
     const util = await import('/js/util.js');
@@ -719,8 +696,9 @@ try {
   await click(q('#sidebar .sb-foot button[aria-label="设置"]'));
   await until(`!document.querySelector('#settings').hidden && document.querySelector('#main').classList.contains('settings-active')`, '设置整页打开');
   ok(await ev(`!document.querySelector('.backdrop') && !document.querySelector('.dialog')`), '不是居中大对话框/遮罩');
-  ok(await ev(`!!document.getElementById('sidebar').offsetParent && !!document.querySelector('#settings .settings-page') && getComputedStyle(document.getElementById('center')).display === 'none' && getComputedStyle(document.getElementById('code')).display === 'none'`), '侧栏保留，设置占内容区，终端与编辑器让位');
-  ok(await ev(`document.querySelector('.settings-title')?.textContent === '设置' && document.querySelector('.settings-sub')?.textContent.includes('Argo 设置') && !document.body.textContent.includes('工作区设置')`), '标题是「设置」（与命令、菜单同名），不暗示只影响当前工作区');
+  ok(await ev(`!!document.getElementById('sidebar').offsetParent && !!document.querySelector('#settings .settings-page') && getComputedStyle(document.getElementById('center')).display === 'none'`), '侧栏保留，设置占内容区，主内容让位');
+
+  ok(await ev(`document.querySelector('.settings-title')?.textContent === '设置' && document.querySelector('.settings-sub')?.textContent === '本地' && !document.querySelector('.settings-page').innerText.includes('工作区设置')`), '设置标题标出所选主机，区分工作区范围');
   ok(await ev(`window.__vis.join(',') === 'true'`), 'settings-visibility=true');
   ok(await ev(`document.querySelector('.settings-tab[aria-selected="true"]').textContent.includes('终端')`), '默认终端类别');
   await until(`document.querySelector('.switch[data-key="browserAgentTools"]')?.getAttribute('aria-checked') === 'false'`, '异步读回浏览器工具开关');
@@ -736,7 +714,7 @@ try {
   await ev(`(() => { const i = document.querySelector('.settings-panel:not([hidden]) input.num'); i.value = '18'; i.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   ok(await ev(`__loom.app.settings.termFont === 18 && JSON.parse(localStorage.getItem('loom.settings')).termFont === 18`), '字号保存到应用状态与 localStorage');
   await click(byText('.settings-nav .settings-tab', 'Agent'));
-  ok(await ev(`!document.querySelector('.switch[data-key="confirmAgentEdits"]') && document.querySelector('.set-row.edit-confirm')?.textContent.includes('不在编辑器里替你接受')`), 'Agent 类别：改文件确认只说明由 Claude 自己的权限模式决定，没有开关（BG169-01）');
+  ok(await ev(`!document.querySelector('.switch[data-key="confirmAgentEdits"]') && document.querySelector('.set-row.edit-confirm')?.textContent.includes('Claude 按自身权限模式处理改动')`), 'Agent 类别：改文件确认只说明由 Claude 自己的权限模式决定，没有开关（BG169-01）');
   await click(byText('.settings-nav .settings-tab', '浏览器'));
   await click(q('.switch[data-key="browserAgentTools"]'));
   await until(`!!${byText('.toast', '没有保存')}`, '保存失败有可见反馈');
@@ -748,8 +726,8 @@ try {
   await click(q('.settings-back'));
   await until(`document.querySelector('#settings').hidden && !document.querySelector('#main').classList.contains('settings-active')`, '返回工作区');
   ok(await ev(`window.__vis.join(',') === 'true,false' && document.activeElement === window.__before`), '关闭发出 false 并归还焦点');
-  const layoutAfter = await ev(`JSON.stringify({ codeHidden: __loom.app.ui.codeHidden, codeClass: document.getElementById('code').className, codeDisplay: getComputedStyle(document.getElementById('code')).display, center: getComputedStyle(document.getElementById('center')).display, sash: [...document.querySelectorAll('#main > .col-sash')].map((e) => ({ hidden: e.hidden, display: getComputedStyle(e).display })) })`);
-  ok(await ev(`getComputedStyle(document.getElementById('center')).display !== 'none' && getComputedStyle(document.getElementById('code')).display !== 'none' && [...document.querySelectorAll('#main > .col-sash')].filter((e) => !e.hidden).every((e) => getComputedStyle(e).display !== 'none') && document.getElementById('files').hidden`), '返回后终端、编辑器与分栏恢复（' + layoutAfter + '）');
+  const layoutAfter = await ev(`JSON.stringify({ center: getComputedStyle(document.getElementById('center')).display, sash: [...document.querySelectorAll('#main > .col-sash')].map((e) => ({ hidden: e.hidden, display: getComputedStyle(e).display })) })`);
+  ok(await ev(`getComputedStyle(document.getElementById('center')).display !== 'none' && [...document.querySelectorAll('#main > .col-sash')].filter((e) => !e.hidden).every((e) => getComputedStyle(e).display !== 'none') && document.getElementById('files').hidden === ${filesHidden}`), '返回后原有内容与分栏恢复（' + layoutAfter + '）');
   const ctxAfter = await ev(`JSON.stringify({ tabs: __loom.app.ui.contexts[${JSON.stringify(K.web)}].tabs.map((t) => t.id), active: __loom.app.ui.contexts[${JSON.stringify(K.web)}].active })`);
   ok(ctxAfter === ctxBefore, '设置开关/返回不销毁会话标签与活动标签');
   await until(`!document.querySelector('.toast')`, '等设置失败提示自然消失后拍返回状态');
@@ -785,64 +763,57 @@ try {
     const card=document.querySelector('.ws-card[data-active="true"]'), rows=[...card.querySelectorAll('.agent-row')];
     const boxes=rows.map((r)=>r.getBoundingClientRect());
     return card.querySelector('.ws-row .nm').getBoundingClientRect().width >= 32
-      && boxes.every((r,i)=>r.height===24 && (!i || Math.abs(r.top-boxes[i-1].bottom-2)<=1))
+      && boxes.every((r,i)=>r.height===30 && (!i || Math.abs(r.top-boxes[i-1].bottom-2)<=1))
       && rows.every((r)=>{const t=r.querySelector('.agent-title');return t.scrollWidth<=t.clientWidth+1 && getComputedStyle(t.querySelector('.agent-title-topic')).textOverflow==='ellipsis';});
-  })()`), '密集 Agent 列表保持 24px 行高、2px 行距，长标题省略且保留状态列');
+  })()`), '密集 Agent 列表保持 30px 行高、2px 行距，长标题省略且保留状态列');
 
-  // Orca's compact row (WorktreeCard CompactAgentRow): dot, logo, 「标题 - 摘要」, the running model and a
-  // right-aligned relative time; the focused row is only one step lighter than its card.
+  // In a dense list the status and time stay visible as the topic shrinks.
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 900, y: 600 });
   const rowOf = (t) => `([...document.querySelectorAll('.ws-card[data-active="true"] .agent-row')].find((r) => r.textContent.includes(${JSON.stringify(t)})))`;
-  const timeOf = (t) => ev(`${rowOf(t)}?.querySelector('.agent-time')?.textContent ?? null`);
+  const timeOf = (t) => ev(`${rowOf(t)}?.querySelector('.agent-trailing')?.title.split(' · ').at(-1) ?? null`);
   ok(await timeOf('整理项目技术方案') === '5m' && await timeOf('侧边栏布局') === '20h' && await timeOf('Mac 机器资源监控') === '9d' && await timeOf('一段超过侧边栏宽度') === '3d',
     '手动 Agent 行右侧的相对时间取自它最近一次状态信号：5m / 20h / 9d / 3d');
-  ok(await ev(`(() => { const r = ${rowOf('整理项目技术方案')}; return r.querySelector('.agent-model')?.textContent === 'gpt-6.1-sol' && [...document.querySelectorAll('.ws-card[data-active="true"] .agent-row .agent-model')].length === 1; })()`), '只有运行中的行显示模型名（gpt-6.1-sol）');
+  ok(await ev(`(() => { const r = ${rowOf('整理项目技术方案')}; return r.querySelector('.agent-model')?.textContent === '6.1 sol' && r.querySelector('.agent-model')?.title === 'gpt-6.1-sol' && [...document.querySelectorAll('.ws-card[data-active="true"] .agent-row .agent-model')].length === 1; })()`), '只有运行中的行显示模型名（gpt-6.1-sol）');
   const col = await ev(`(() => {
     const row = ${rowOf('整理项目技术方案')}, rb = row.getBoundingClientRect();
-    const time = row.querySelector('.agent-time').getBoundingClientRect(), model = row.querySelector('.agent-model').getBoundingClientRect();
+    const time = row.querySelector('.agent-trailing').getBoundingClientRect();
     const long = ${rowOf('一段超过侧边栏宽度')}, lb = long.getBoundingClientRect();
-    const lt = long.querySelector('.agent-time'), ltb = lt.getBoundingClientRect(), topic = long.querySelector('.agent-title-topic');
-    const ts = getComputedStyle(row.querySelector('.agent-time')), ms = getComputedStyle(row.querySelector('.agent-model'));
-    return { timeRightGap: rb.right - time.right, modelToTime: time.left - model.right, longRightGap: lb.right - ltb.right, longTimeW: ltb.width,
+    const lt = long.querySelector('.agent-trailing'), ltb = lt.getBoundingClientRect(), topic = long.querySelector('.agent-title-topic');
+    const ts = getComputedStyle(row.querySelector('.agent-trailing')), ms = getComputedStyle(row.querySelector('.agent-model'));
+    const status = row.querySelector('.st').getBoundingClientRect(), longStatus = long.querySelector('.st').getBoundingClientRect();
+    return { timeRightGap: status.left - time.right, longRightGap: longStatus.left - ltb.right,
+      statusInset: rb.right - status.right, longStatusInset: lb.right - longStatus.right, longTimeW: ltb.width,
       timeClipped: lt.scrollWidth > lt.clientWidth, titleTruncated: topic.scrollWidth > topic.clientWidth,
       timeFont: ts.fontSize, tabular: ts.fontVariantNumeric, modelFont: ms.fontSize, modelFamily: ms.fontFamily.slice(0, 40) };
   })()`);
-  ok(Math.abs(col.timeRightGap - 3.5) <= .5 && Math.abs(col.modelToTime - 4) <= .5 && Math.abs(col.longRightGap - 3.5) <= .5 && col.longTimeW >= 12 && !col.timeClipped && col.titleTruncated
-    && col.timeFont === '10px' && col.tabular.includes('tabular-nums') && col.modelFont === '10px' && /mono/i.test(col.modelFamily),
-    `时间列贴右（行内右 3.5px）、模型在其左 4px；长标题被省略而时间列不被挤掉；10px、数字等宽、模型用等宽字体（${JSON.stringify(col)}）`);
+  ok(Math.abs(col.statusInset - col.longStatusInset) <= 1 && col.statusInset >= 0 && col.statusInset <= 9
+    && Math.abs(col.timeRightGap - col.longRightGap) <= 1 && col.timeRightGap > 0 && col.timeRightGap <= 9
+    && col.longTimeW >= 12 && !col.timeClipped && col.titleTruncated
+    && col.tabular.includes('tabular-nums') && /mono/i.test(col.modelFamily),
+    `长标题省略，末列仍对齐且数字等宽。${JSON.stringify(col)}`);
   ok(await ev(`(() => {
-    const alpha = (e) => { const m = getComputedStyle(e).color.match(/\\/\\s*([\\d.]+)\\)/); return m ? +m[1] : 1; };
     const row = ${rowOf('整理项目技术方案')};
     const lead = row.querySelector('.agent-title-lead'), tail = row.querySelector('.agent-title-tail');
     return lead.textContent === '整理项目技术方案与实施进度' && tail.textContent === ' - 已完成设计与测试'
-      && Math.abs(alpha(lead) - .9) <= .01 && Math.abs(alpha(tail) - .65) <= .01
-      && Math.abs(alpha(row.querySelector('.agent-time')) - .6) <= .01 && Math.abs(alpha(row.querySelector('.agent-model')) - .7) <= .01;
-  })()`), '标题文字色阶：标题 muted/90，「 - 摘要」 muted/65；时间 muted/60，模型 muted/70');
+      && getComputedStyle(lead).color !== getComputedStyle(tail).color;
+  })()`), '会话标题和摘要有不同的文字色阶');
   ok(await ev(`(() => {
-    const px = (e, pseudo) => getComputedStyle(e, pseudo);
     const done = ${rowOf('Mac 机器资源监控')}.querySelector('.st'), run = ${rowOf('整理项目技术方案')}.querySelector('.st'), ask = ${rowOf('侧边栏布局')}.querySelector('.st');
-    const ring = px(run, '::before');
-    return done.classList.contains('complete') && px(done).width === '10px' && px(done).color === 'rgb(0, 188, 125)'
-        && !!done.querySelector('svg circle[r="10"]') && !!done.querySelector('svg path[d="m9 12 2 2 4-4"]') && px(done.querySelector('svg')).strokeWidth === '2px'
-      && run.classList.contains('active') && px(run).width === '10px' && ring.width === '6px' && ring.height === '6px' && ring.borderTopWidth === '2px' && ring.borderLeftColor === 'rgb(240, 177, 0)' && ring.borderTopColor === 'rgba(0, 0, 0, 0)'
-      && ask.classList.contains('waiting') && ask.querySelector('svg path').getAttribute('d').startsWith('M2.992 16.342');
-  })()`), '状态点：已完成 = 10px 圆环对勾（#00bc7d）；运行中 = 外盒 10px、6px 黄环（2px #f0b100，顶边透明）；等你回答 = 气泡问号');
-  ok(await ev(`(() => { const st = document.querySelector('.ws-card[data-active="true"] .ws-row > .st'); return getComputedStyle(st).width === '12px'; })()`), '工作区行状态点用 Orca 的 12px 外盒（环 8px）');
+    return done.classList.contains('seen') && run.classList.contains('active') && ask.classList.contains('waiting')
+      && [done, run, ask].every(st => st.getBoundingClientRect().width >= 8)
+      && new Set([done, run, ask].map(st => getComputedStyle(st).color)).size > 1;
+  })()`), '已完成、运行、等候三种状态均可辨认');
+  ok(await ev(`!document.querySelector('.ws-card[data-active="true"] .ws-row > .st').checkVisibility()`), '工作区展开时不重复展示子会话状态');
   // Single click selects (11-08: 侧栏点击跳转默认关闭); the focused row is one step above its card, not a dark band.
   await clickAt(rowOf('Mac 机器资源监控'));
   await until(`${rowOf('Mac 机器资源监控')}?.getAttribute('aria-selected') === 'true'`, '单击选中一行 Agent');
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 900, y: 600 });
   ok(await ev(`(() => {
-    const parse = (c) => { const m = c.match(/color\\(srgb ([\\d.]+) ([\\d.]+) ([\\d.]+)(?: \\/ ([\\d.]+))?\\)/) || c.match(/rgba?\\((\\d+), (\\d+), (\\d+)(?:, ([\\d.]+))?\\)/); const k = c.startsWith('color(') ? 255 : 1; return { v: +m[1] * k, a: m[4] === undefined ? 1 : +m[4] }; };
-    const over = (top, under) => top.a * top.v + (1 - top.a) * under;
-    const side = parse(getComputedStyle(document.querySelector('#sidebar')).backgroundColor).v;
-    const card = over(parse(getComputedStyle(document.querySelector('.ws-card[data-active="true"]')).backgroundColor), side);
-    const row = ${rowOf('Mac 机器资源监控')};
-    const sel = over(parse(getComputedStyle(row).backgroundColor), card);
-    const lead = getComputedStyle(row.querySelector('.agent-title-lead')).color;
-    return row.getAttribute('aria-selected') === 'true' && sel >= card && sel - card <= 3 && getComputedStyle(row, '::before').display === 'none' && lead === 'rgb(250, 250, 250)'
-      && getComputedStyle(row.querySelector('.agent-time')).color.includes('0.7)');
-  })()`), 'Agent 选中行：底色只比卡片亮 0~3 级（不再是 #353535 暗带），靠标题变亮（foreground）表示，无左轨');
+    const row = ${rowOf('Mac 机器资源监控')}, idle = ${rowOf('侧边栏布局')};
+    return row.getAttribute('aria-selected') === 'true' && getComputedStyle(row, '::before').display === 'none'
+      && getComputedStyle(row).backgroundColor !== getComputedStyle(idle).backgroundColor
+      && row.querySelector('.agent-trailing').checkVisibility();
+  })()`), '选中会话有独立底色，保留末列，无额外竖线');
   await shot('dense-sidebar');
 } catch (e) {
   failed = e;

@@ -1372,6 +1372,13 @@ func TestUnmanagedFingerprintTracksUnreadWaitingIDsAndAskQuestionID(t *testing.T
 			t.Fatal("fingerprintUnmanaged ignored Ask.QuestionID change")
 		}
 	})
+	t.Run("askPlainText flip", func(t *testing.T) {
+		u := *base
+		u.Ask = &unmanagedAsk{QuestionID: "q1", Kind: "question", Text: "Continue?", PlainText: true}
+		if fingerprintUnmanaged("ws1", &u) == fp0 {
+			t.Fatal("fingerprintUnmanaged ignored Ask.PlainText change")
+		}
+	})
 }
 
 func TestTerminalSeenPublishesAgentEvents(t *testing.T) {

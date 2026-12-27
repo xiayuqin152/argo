@@ -73,7 +73,7 @@ function fixture({ deferFrames = false } = {}) {
     cliLogo: () => null, cliLabel: x => x, timeTag: () => null,
     toast() {}, toastError() {}, confirmDialog: async () => true,
     closePane() {}, visiblePane: () => onScreen && !document.hidden,
-    renderMarkdown: text => [text], createPaneCloseButton: () => null,
+    renderMarkdown: text => [text], renderPersonaRelay: text => h('aside.chat-relay', text), createPaneCloseButton: () => null,
     openExternal() {}, openAnswer() {}, checkAnswerSource() {}, copyLater: async () => {},
     activeHostID: () => host, launchNativeSession: async () => 'done',
     sessionCliChoice: () => ({ placeholder: '', options: [{ value: 'fake', label: 'Fake' }] }),
@@ -114,6 +114,27 @@ function fixture({ deferFrames = false } = {}) {
 }
 
 const messages = pane => pane.listEl.children.map(node => node.textContent);
+
+test('Persona relay delivery is unique across pages and independent of identical owner text', async () => {
+  const f = fixture(), pane = f.create();
+  const part = (id, start) => {
+    const p = page(['hello'], start, start + 10);
+    p.items.push({ type: 'event', name: 'persona_relay', id, role: 'system', text: 'hello' });
+    return p;
+  };
+  await f.answer(0, part('a', 10));
+  pane.more('before');
+  await f.answer(1, part('a', 0));
+  pane.more('after');
+  await f.answer(2, part('b', 20));
+  const nodes = () => pane.listEl.children;
+  assert.equal(nodes().filter(it => it.dataset.role === 'user').length, 3);
+  assert.equal(nodes().filter(it => it.selector === 'aside.chat-relay').length, 2);
+  pane.load();
+  await f.answer(3, part('a', 0));
+  assert.equal(nodes().length, 2, 'a new reading window includes the relay again');
+  pane.dispose();
+});
 
 test('a native revision appends once at EOF without moving the reader or duplicating a revision', async () => {
   const f = fixture(), pane = f.create();

@@ -5,11 +5,13 @@
 // message queue (delivered when the Agent is idle, never mid-turn).
 // Data: kit of GET /api/agents/{run}?kit=1, loaded with the session view.
 import { h, bus } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
+import { app, focusRef, stillFocused } from './state.js';
 import { toast, toastError } from './ui.js';
 import { viewText } from './data-viewer.js';
 import { drawerSections, contextOfRun } from './agents.js';
+import * as agentsMod from './agents.js';
 import { openSettings } from './settings.js';
 import { deliver } from './delivery.js';
 import { shortPath } from './terminals.js';
@@ -30,7 +32,7 @@ function toolsGroup(kit, a) {
       parts.push(h('span.kit-tool', { dataset: { tool: t.name, state: t.state }, title: s.note || undefined },
         `${s.label} ${s.text}${s.extra}`));
       if (s.off && !s.settingOn) {
-        parts.push(h('button.btn.sm.kit-enable', { type: 'button', title: `打开设置 › ${s.label}`, onclick: () => openSettings(TOOL_SETTINGS[t.name]) }, '在设置中开启'));
+        parts.push(h('button.btn.sm.kit-enable', { type: 'button', title: `打开设置 › ${s.label}`, onclick: () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); openSettings(TOOL_SETTINGS[t.name]); } }, '在设置中开启'));
       }
       // FT52-02: started before the switch went on; the same restart as 「重启（接着当前会话）」.
       if (s.off && s.settingOn && a && !restartLink) {
@@ -46,7 +48,7 @@ function toolsGroup(kit, a) {
   if (perm) rows.push(row('权限', h('span.kit-perm', { title: perm.title }, perm.text)));
   if (kit.lead) {
     rows.push(row('提示词', h('span.kit-tools', h('span.kit-lead', { title: '启动时 Argo 加给主 Agent 的提示词；之后改设置不影响这个 Agent' }, kitLeadText(kit.lead)),
-      h('button.btn.sm.kit-lead-open', { type: 'button', title: '打开 设置 › Agent › 主 Agent 提示词', onclick: () => openSettings('agent') }, '查看/编辑'))));
+      h('button.btn.sm.kit-lead-open', { type: 'button', title: '打开 设置 › Agent › 主 Agent 提示词', onclick: () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); openSettings('agent'); } }, '查看/编辑'))));
   }
   if (kit.error) rows.push(row('记录', h('span.err-text', { role: 'status' }, '读取失败：' + kit.error)));
   if (!rows.length) return null;
@@ -55,15 +57,16 @@ function toolsGroup(kit, a) {
 
 function rulesGroup(a, kit) {
   if (!kit.rules?.length) return null;
+  const hostID = a?.hostID || activeHostID();
   const box = h('div.kit-rules', h('div.sec', '规则文件', h('span.count-pill', String(kit.rules.length))));
   const list = h('div.kit-rule-list', { role: 'list', 'aria-label': '规则文件' });
   for (const r of kit.rules) {
     const mark = ruleMark(r);
     const name = shortPath(r.path);
     const inside = inWorkspace(app.ws?.roots, r.path);
-    const open = inside ? () => bus.emit('open-path', { ctx: contextOfRun(a.run), path: r.path }) : () => previewRule(a.run, r.path, name);
+    const open = inside ? () => { if (typeof agentsMod.closeDrawer === 'function') agentsMod.closeDrawer(false); bus.emit('open-path', { ctx: contextOfRun(a.run), path: r.path }); } : () => previewRule(a.run, r.path, name, hostID, box);
     list.append(h('div.list-row.kit-rule', {
-      role: 'listitem', tabindex: '0', title: `${r.path}\n${inside ? '点击在 VS Code 中打开' : '不在工作区内：点击只读预览'}`,
+      role: 'listitem', tabindex: '0', title: `${r.path}\n${inside ? '在代码区打开' : '不在工作区内：点击只读预览'}`,
       'aria-label': `${inside ? '打开' : '预览'}规则文件 ${name}${mark ? '，' + mark.text : ''}`,
       dataset: { path: r.path, changed: r.changed ? '1' : '', missing: r.missing ? '1' : '' },
       onclick: open,
@@ -72,7 +75,7 @@ function rulesGroup(a, kit) {
       mark ? h('span.kit-stale', { title: mark.title }, mark.text) : null,
       r.changed ? h('button.btn.sm.kit-reread', {
         type: 'button', title: '把「已更新，请重新读取」排进它的消息队列：空闲时发出，不打断正在做的事',
-        onclick: (e) => { e.stopPropagation(); void deliver({ run: a.run, text: rereadMessage(r.path), submit: true, source: 'rules', focus: false }); },
+        onclick: (e) => { e.stopPropagation(); void deliver({ run: a.run, hostID, text: rereadMessage(r.path), submit: true, source: 'rules', focus: false }); },
       }, '让它重读') : null));
   }
   box.append(list);
@@ -81,9 +84,11 @@ function rulesGroup(a, kit) {
 
 // A rule file outside the workspace: the editor cannot open it, so its text
 // is shown read-only (loomd serves only files of this run's rule list).
-async function previewRule(run, path, name) {
+async function previewRule(run, path, name, hostID = activeHostID(), anchor = null) {
+  const scope = focusRef();
   let f;
-  try { f = await api.agentRuleFile(run, path); } catch (e) { toastError('读取规则文件失败：', e); return; }
+  try { f = await apiFor(hostID).agentRuleFile(run, path); } catch (e) { if (stillFocused(scope) && anchor?.isConnected !== false) toastError('读取规则文件失败：', e); return; }
+  if (!stillFocused(scope) || anchor?.isConnected === false) return;
   viewText(f.text, { title: name, sub: ['只读 · 不在工作区内', f.truncated ? '文件较大，只显示前 1 MB' : ''].filter(Boolean).join(' · ') });
 }
 

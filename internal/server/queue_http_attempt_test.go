@@ -374,14 +374,12 @@ func queueHTTPBoundary(t *testing.T, stage string, distinct bool, mode string) {
 	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Done })
 	stubScreen(t, idleScreen, nil)
 	if stage == "paste-held" {
-		old := resumeScreen
-		t.Cleanup(func() { resumeScreen = old })
-		resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+		t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 			if injected.Load() {
 				return permissionScreen, nil
 			}
 			return idleScreen, nil
-		}
+		}))
 	}
 	const text = "synthetic HTTP same-attempt persistence input"
 	body := map[string]any{"text": text, "submit": true, "source": "ios", "when": "auto", "target": identity}
@@ -719,17 +717,15 @@ func TestQueueHTTPAttemptPreservesNoteOnSteerPastedAndUnknown(t *testing.T) {
 	// response and cache-cleared duplicate replay.
 	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": session})
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var dialogSince atomic.Pointer[time.Time]
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if since := dialogSince.Load(); since != nil {
 			if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(*since) {
 				return permissionScreen, nil
 			}
 		}
 		return promptScreen, nil
-	}
+	}))
 	now := time.Now()
 	dialogSince.Store(&now)
 	pastedAttempt := func(r *http.Request) { r.Header.Set(attemptHeader, "pasted-note-preserved-attempt") }

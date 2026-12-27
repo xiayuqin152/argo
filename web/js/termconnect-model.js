@@ -15,8 +15,8 @@
 //   - none within BG_INPUT_QUIET_MS of the user's last keystroke;
 //   - none within BG_OUTPUT_QUIET_MS of the last byte a visible terminal got,
 //     except that a visible terminal which never goes quiet (a working agent
-//     redraws its spinner all the time) may hold the queue for at most
-//     BG_MAX_DEFER_MS in a row. Replaying one hidden screen costs a few 12 ms
+//     redraws its spinner all the time) shares the output hold across the
+//     queued terminals. Replaying one hidden screen costs a few 12 ms
 //     parser slices, far less than the eight simultaneous replays this
 //     replaces, while an unbounded hold would leave every hidden tab to
 //     connect only when the user opens it;
@@ -46,8 +46,11 @@ export function nextBackground({ now, queued, inflight, visiblePending, lastInpu
   const sinceInput = now - lastInputAt;
   if (sinceInput < BG_INPUT_QUIET_MS) return { start: false, wait: BG_INPUT_QUIET_MS - sinceInput, deferFrom: now };
   const sinceOutput = now - lastOutputAt;
-  if (sinceOutput < BG_OUTPUT_QUIET_MS && held < BG_MAX_DEFER_MS) {
-    return { start: false, wait: Math.min(BG_OUTPUT_QUIET_MS - sinceOutput, BG_MAX_DEFER_MS - held), deferFrom };
+  // A busy stream used to impose the entire two seconds on every tab.
+  // Space replays by at least a quiet window, even for a very long queue.
+  const outputHold = Math.max(BG_OUTPUT_QUIET_MS, Math.ceil(BG_MAX_DEFER_MS / queued));
+  if (sinceOutput < BG_OUTPUT_QUIET_MS && held < outputHold) {
+    return { start: false, wait: Math.min(BG_OUTPUT_QUIET_MS - sinceOutput, outputHold - held), deferFrom };
   }
   return { start: true, wait: 0, deferFrom: now };
 }

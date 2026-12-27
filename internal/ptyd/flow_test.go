@@ -2,7 +2,9 @@ package ptyd
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"math/rand"
 	"net"
 	"os"
@@ -11,9 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"loom/internal/herdrcore"
+	"loom/internal/procid"
+	"loom/internal/testisolate"
 )
 
 // tap reads a stream in the background, keeping the events, the output
@@ -220,7 +227,12 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	c, _ := startDaemon(t)
 	cwd := shortTemp(t)
 	marker := filepath.Join(cwd, "done")
-	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", "stty -echo; read go; head -c " + strconv.Itoa(ReplaySize*2) + " /dev/zero | tr '\\0' y; touch done; sleep 60"}})
+	// The first burst must fill the flow window and block the writer. Split
+	// the remaining output into bounded bursts so herdr-core does not replace
+	// a slow reader's backlog with a single screen redraw under -race.
+	flood := "stty -echo; read go; i=0; while [ $i -lt 8 ]; do head -c " +
+		strconv.Itoa(ReplaySize/4) + " /dev/zero | tr '\\0' y; i=$((i+1)); sleep 0.04; done; touch done; sleep 60"
+	info, err := c.Create(CreateSpec{CWD: cwd, Command: []string{"/bin/sh", "-c", flood}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,9 +242,11 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	}
 	defer s.Close()
 	tp := newTap(s, false)
-	time.Sleep(200 * time.Millisecond)
+	tp.wait(t, "initial snapshot", 5*time.Second, func() bool { return tp.count("snapshot") > 0 })
 	start := time.Now()
-	c.Input(info.ID, []byte("go\n"))
+	if err := c.Input(info.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(2 * time.Second)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("the program was not held back")
@@ -268,23 +282,16 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observer attach: %v", err)
 		}
-		var off int64
-		for {
-			_, ev, rerr := obs.Next()
-			if rerr != nil {
-				break
-			}
-			if ev != nil && ev.Type == "snapshot" {
-				off = ev.Offset
-				break
-			}
-		}
+		_, snapshot, err := obs.Next()
 		obs.Close()
-		if off > n {
+		if err != nil || snapshot == nil || snapshot.Type != "snapshot" || snapshot.End == nil {
+			t.Fatalf("observer snapshot: %+v, %v", snapshot, err)
+		}
+		if snapshot.Offset > n {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("ptyd replay never wrapped past client cursor %d (offset=%d)", n, off)
+			t.Fatalf("ptyd replay never wrapped past client cursor %d (offset=%d end=%d)", n, snapshot.Offset, *snapshot.End)
 		}
 	}
 	// Acknowledging again: a gap and the tail, on the same connection.
@@ -295,6 +302,709 @@ func TestUnacknowledgedClientPausesThePTYAtMostFlowStall(t *testing.T) {
 	// of the flood after the marker file appears, emitting a second gap
 	// before the next 10 ms poll; requiring >= 1 gap matches TestFloodSlowClients.
 	tp.wait(t, "gap after acknowledging", 5*time.Second, func() bool { return tp.count("gap") >= 1 })
+}
+
+// A finite burst slightly over flowHigh followed by idle stdin wait must not
+// deadlock the PTY in TCOOFF when readLoop is already blocked in sess.Read
+// before writeClient pauses output: the pause timer must stall the
+// unacknowledged client and issue TCOON after flowStall.
+func TestFiniteBurstThenIdleUnpausesAfterFlowStall(t *testing.T) {
+	t.Parallel()
+	c, _ := startDaemon(t)
+	cwd := shortTemp(t)
+	marker := filepath.Join(cwd, "done")
+	burst := flowHigh + 16<<10
+	info, err := c.Create(CreateSpec{
+		CWD: cwd,
+		Command: []string{
+			"/bin/sh", "-c",
+			"stty -echo; read go; head -c " + strconv.Itoa(burst) + " /dev/zero | tr '\\0' z; read line; echo GOT:$line; touch done; sleep 60",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.AttachWith(info.ID, AttachOptions{Flow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tp := newTap(s, false)
+	time.Sleep(200 * time.Millisecond)
+
+	start := time.Now()
+	if err := c.Input(info.ID, []byte("go\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the unacknowledged client receives at least flowHigh bytes
+	// and blocks, triggering syncOutputPaused() -> TCOOFF.
+	tp.wait(t, "unacked burst reached flowHigh", 5*time.Second, func() bool {
+		return tp.total >= int64(flowHigh)
+	})
+	// Allow readLoop to finish draining the finite burst and sit idle in
+	// sess.Read while outputPaused is true (TCOOFF).
+	time.Sleep(300 * time.Millisecond)
+	tp.mu.Lock()
+	got := tp.total
+	tp.mu.Unlock()
+	if got > int64(flowHigh+frameMax) {
+		t.Fatalf("%d bytes sent without acknowledgement", got)
+	}
+
+	// Send stdin while the sole flow client stays open and unacknowledged.
+	if err := c.Input(info.ID, []byte("hello\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("program was not held back by TCOOFF before flowStall")
+	}
+
+	// After flowStall, output must unpause automatically (TCOON) so the program
+	// processes "hello\n", writes GOT:hello, and creates the done marker without
+	// closing the stalled client.
+	deadline := start.Add(flowStall + 4*time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("PTY stayed deadlocked in TCOOFF for %v after finite burst + stdin", time.Since(start))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if d := time.Since(start); d < flowStall-time.Second {
+		t.Fatalf("resumed too early after %v (want >= %v)", d, flowStall-time.Second)
+	}
+	// Confirm the output written after TCOON reached ptyd's replay while the
+	// stalled client remained attached and unacknowledged.
+	obs, _, err := c.Attach(info.ID)
+	if err != nil {
+		t.Fatalf("observer attach: %v", err)
+	}
+	defer obs.Close()
+	readUntil(t, obs, "GOT:hello")
+}
+
+type pauseRecordSession struct {
+	pipeSession
+	mu      sync.Mutex
+	events  []bool
+	onPause func(bool)
+}
+
+func (p *pauseRecordSession) SetOutputPaused(paused bool) {
+	p.mu.Lock()
+	p.events = append(p.events, paused)
+	cb := p.onPause
+	p.mu.Unlock()
+	if cb != nil {
+		cb(paused)
+	}
+}
+
+func (p *pauseRecordSession) snapshot() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]bool(nil), p.events...)
+}
+
+func TestPauseTimerGenerationAndCleanup(t *testing.T) {
+	t.Parallel()
+	newFixture := func() (*terminal, *client, *pauseRecordSession) {
+		sess := &pauseRecordSession{}
+		c := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term := &terminal{
+			sess:    sess,
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{c: {}},
+			meta:    Info{Alive: true},
+		}
+		term.cond = sync.NewCond(&term.mu)
+		return term, c, sess
+	}
+
+	// 1. Pause -> stale gen ignored -> current gen stalls client and wakes reader.
+	term, c, sess := newFixture()
+	term.syncOutputPaused()
+	term.pauseMu.Lock()
+	gen1 := term.pauseGen
+	timer1 := term.pauseTimer
+	term.pauseMu.Unlock()
+	if !term.outputPaused.Load() || gen1 != 1 || timer1 == nil {
+		t.Fatalf("initial pause: paused=%v gen=%d timer=%v", term.outputPaused.Load(), gen1, timer1)
+	}
+	// Idempotent sync while already paused keeps the same generation.
+	term.syncOutputPaused()
+	term.pauseMu.Lock()
+	if term.pauseGen != gen1 {
+		t.Fatalf("idempotent sync bumped pauseGen to %d", term.pauseGen)
+	}
+	term.pauseMu.Unlock()
+
+	// Ack unblocks client and clears pauseTimer.
+	term.ack(c, flowHigh)
+	term.pauseMu.Lock()
+	if term.outputPaused.Load() || term.pauseTimer != nil {
+		t.Fatalf("after ack: paused=%v timer=%v", term.outputPaused.Load(), term.pauseTimer)
+	}
+	term.pauseMu.Unlock()
+
+	// Re-block and start generation 2; firing stale gen1 must be a no-op.
+	term.mu.Lock()
+	c.blocked = true
+	c.unacked = flowHigh
+	readerNotify := term.ensureReaderNotifyLocked()
+	term.readerWaiting = true
+	term.mu.Unlock()
+	term.syncOutputPaused()
+	term.pauseMu.Lock()
+	gen2 := term.pauseGen
+	term.pauseMu.Unlock()
+	if gen2 != 2 {
+		t.Fatalf("second pause gen=%d, want 2", gen2)
+	}
+
+	term.stallPausedClients(gen1)
+	term.mu.Lock()
+	stalledAfterOld := c.stalled
+	term.mu.Unlock()
+	if !term.outputPaused.Load() || stalledAfterOld {
+		t.Fatalf("stale gen1 mutated active gen2: paused=%v stalled=%v", term.outputPaused.Load(), stalledAfterOld)
+	}
+
+	// Firing current gen2 stalls client, wakes waiting reader, clears timer, unpauses.
+	term.stallPausedClients(gen2)
+	term.mu.Lock()
+	stalledAfterCur := c.stalled
+	term.mu.Unlock()
+	term.pauseMu.Lock()
+	timerAfterCur := term.pauseTimer
+	term.pauseMu.Unlock()
+	if term.outputPaused.Load() || !stalledAfterCur || timerAfterCur != nil {
+		t.Fatalf("after gen2 stall: paused=%v stalled=%v timer=%v", term.outputPaused.Load(), stalledAfterCur, timerAfterCur)
+	}
+	select {
+	case <-readerNotify:
+	default:
+		t.Fatal("stallPausedClients did not wake waiting reader")
+	}
+	if got := sess.snapshot(); len(got) != 4 || !got[0] || got[1] || !got[2] || got[3] {
+		t.Fatalf("SetOutputPaused sequence = %v, want [true false true false]", got)
+	}
+
+	// 2. Cleanup paths (detach, finishOutput, close) stop pauseTimer and prevent re-arming.
+	for _, tc := range []struct {
+		name    string
+		cleanup func(term *terminal, c *client)
+	}{
+		{"detach", func(term *terminal, c *client) { term.detach(c) }},
+		{"finishOutput", func(term *terminal, _ *client) { term.finishOutput(io.EOF) }},
+		{"close", func(term *terminal, _ *client) { term.close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term, c, sess := newFixture()
+			term.syncOutputPaused()
+			if !term.outputPaused.Load() {
+				t.Fatal("expected outputPaused before cleanup")
+			}
+			tc.cleanup(term, c)
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			if term.outputPaused.Load() || timer != nil {
+				t.Fatalf("%s left pause active: paused=%v timer=%v", tc.name, term.outputPaused.Load(), timer)
+			}
+			// Subsequent sync must not re-arm the pause timer.
+			term.syncOutputPaused()
+			term.pauseMu.Lock()
+			timer = term.pauseTimer
+			term.pauseMu.Unlock()
+			if term.outputPaused.Load() || timer != nil {
+				t.Fatalf("%s allowed re-arming pause timer: paused=%v timer=%v", tc.name, term.outputPaused.Load(), timer)
+			}
+			if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+				t.Fatalf("%s SetOutputPaused sequence = %v, want [true false]", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestPauseTimerSyncOutputPausedLinearized(t *testing.T) {
+	t.Parallel()
+
+	t.Run("attach observes outputPaused stored under mu before SetOutputPaused completes", func(t *testing.T) {
+		pauseEntered := make(chan struct{})
+		releasePause := make(chan struct{})
+		var pauseOnce sync.Once
+		var pausedDuringCallback bool
+		sess := &pauseRecordSession{}
+		c1 := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term := &terminal{
+			sess:    sess,
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{c1: {}},
+			meta:    Info{ID: "synthetic-term", Alive: true, Cols: 80, Rows: 24},
+		}
+		term.cond = sync.NewCond(&term.mu)
+		defer term.close()
+		sess.onPause = func(paused bool) {
+			if paused {
+				pauseOnce.Do(func() {
+					term.mu.Lock()
+					pausedDuringCallback = term.outputPaused.Load()
+					term.mu.Unlock()
+					close(pauseEntered)
+					<-releasePause
+				})
+			}
+		}
+
+		syncDone := make(chan struct{})
+		go func() {
+			defer close(syncDone)
+			term.syncOutputPaused()
+		}()
+		<-pauseEntered
+		if !pausedDuringCallback {
+			close(releasePause)
+			t.Fatal("outputPaused was not true under term.mu when SetOutputPaused(true) ran")
+		}
+
+		s := &Server{terms: map[string]*terminal{"synthetic-term": term}}
+		serverConn, viewerConn := net.Pipe()
+		deadline := time.Now().Add(5 * time.Second)
+		serverConn.SetDeadline(deadline)
+		viewerConn.SetDeadline(deadline)
+		attachDone := make(chan struct{})
+		since := int64(0)
+		go func() {
+			defer close(attachDone)
+			s.attach(serverConn, Request{ID: "synthetic-term", Flow: true, Since: &since})
+		}()
+		defer func() {
+			viewerConn.Close()
+			serverConn.Close()
+			select {
+			case <-attachDone:
+			case <-time.After(5 * time.Second):
+				t.Error("attach did not exit after closing fixture pipe")
+			}
+		}()
+
+		// Wait until attach has added the new active flow client under term.mu
+		// and observed outputPaused == true before blocking on pauseMu.
+		for waitDeadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			term.mu.Lock()
+			nClients := len(term.clients)
+			term.mu.Unlock()
+			if nClients == 2 {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				close(releasePause)
+				t.Fatal("attach did not register second client under term.mu")
+			}
+		}
+
+		close(releasePause)
+		<-syncDone
+
+		var resp Response
+		if err := readJSON(viewerConn, &resp); err != nil || !resp.OK {
+			t.Fatalf("attach response: %+v, %v", resp, err)
+		}
+		var snap Event
+		if err := readJSON(viewerConn, &snap); err != nil || snap.Type != "snapshot" {
+			t.Fatalf("attach snapshot: %+v, %v", snap, err)
+		}
+
+		term.pauseMu.Lock()
+		timer := term.pauseTimer
+		term.pauseMu.Unlock()
+		if term.outputPaused.Load() || timer != nil {
+			t.Fatalf("output remained paused after concurrent attach: paused=%v timer=%v", term.outputPaused.Load(), timer)
+		}
+		if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("SetOutputPaused sequence = %v, want [true false]", got)
+		}
+	})
+
+	t.Run("stallPausedClients stores false under mu before SetOutputPaused", func(t *testing.T) {
+		sess := &pauseRecordSession{}
+		c1 := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term := &terminal{
+			sess:    sess,
+			replay:  newRing(ReplaySize),
+			vt:      newVT(),
+			clients: map[*client]struct{}{c1: {}},
+			meta:    Info{ID: "synthetic-stall", Alive: true, Cols: 80, Rows: 24},
+		}
+		term.cond = sync.NewCond(&term.mu)
+		defer term.close()
+
+		term.syncOutputPaused()
+		term.pauseMu.Lock()
+		gen := term.pauseGen
+		term.pauseMu.Unlock()
+
+		pausedUnderMu := true
+		sess.onPause = func(paused bool) {
+			if !paused {
+				term.mu.Lock()
+				pausedUnderMu = term.outputPaused.Load()
+				term.mu.Unlock()
+			}
+		}
+
+		term.stallPausedClients(gen)
+		if pausedUnderMu {
+			t.Fatal("stallPausedClients left outputPaused true under term.mu when SetOutputPaused(false) ran")
+		}
+		term.mu.Lock()
+		stalled := c1.stalled
+		term.mu.Unlock()
+		term.pauseMu.Lock()
+		timer := term.pauseTimer
+		term.pauseMu.Unlock()
+		if !stalled || term.outputPaused.Load() || timer != nil {
+			t.Fatalf("after stallPausedClients: stalled=%v paused=%v timer=%v", stalled, term.outputPaused.Load(), timer)
+		}
+		if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("SetOutputPaused sequence = %v, want [true false]", got)
+		}
+	})
+
+	t.Run("concurrent syncOutputPaused and attach never leave PTY paused", func(t *testing.T) {
+		const iters = 200
+		for i := 0; i < iters; i++ {
+			sess := &pauseRecordSession{}
+			c1 := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+			term := &terminal{
+				sess:    sess,
+				replay:  newRing(ReplaySize),
+				vt:      newVT(),
+				clients: map[*client]struct{}{c1: {}},
+				meta:    Info{ID: "synthetic-race", Alive: true, Cols: 80, Rows: 24},
+			}
+			term.cond = sync.NewCond(&term.mu)
+			s := &Server{terms: map[string]*terminal{"synthetic-race": term}}
+
+			serverConn, viewerConn := net.Pipe()
+			deadline := time.Now().Add(5 * time.Second)
+			serverConn.SetDeadline(deadline)
+			viewerConn.SetDeadline(deadline)
+			since := int64(0)
+
+			start := make(chan struct{})
+			syncDone := make(chan struct{})
+			attachDone := make(chan struct{})
+			go func() {
+				defer close(syncDone)
+				<-start
+				term.syncOutputPaused()
+			}()
+			go func() {
+				defer close(attachDone)
+				<-start
+				s.attach(serverConn, Request{ID: "synthetic-race", Flow: true, Since: &since})
+			}()
+			close(start)
+
+			var resp Response
+			if err := readJSON(viewerConn, &resp); err != nil || !resp.OK {
+				term.close()
+				viewerConn.Close()
+				serverConn.Close()
+				<-syncDone
+				<-attachDone
+				t.Fatalf("iter %d attach response: %+v, %v", i, resp, err)
+			}
+			var snap Event
+			if err := readJSON(viewerConn, &snap); err != nil || snap.Type != "snapshot" {
+				term.close()
+				viewerConn.Close()
+				serverConn.Close()
+				<-syncDone
+				<-attachDone
+				t.Fatalf("iter %d attach snapshot: %+v, %v", i, snap, err)
+			}
+			<-syncDone
+
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			paused := term.outputPaused.Load()
+			events := sess.snapshot()
+
+			term.close()
+			viewerConn.Close()
+			serverConn.Close()
+			<-attachDone
+
+			if paused || timer != nil || (len(events) > 0 && events[len(events)-1]) {
+				t.Fatalf("iter %d left PTY paused after concurrent attach: paused=%v timer=%v events=%v", i, paused, timer, events)
+			}
+		}
+	})
+}
+
+type hangupPauseSession struct {
+	pauseRecordSession
+	exitCh    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *hangupPauseSession) Read([]byte) (int, error) {
+	<-s.exitCh
+	return 0, io.EOF
+}
+
+func (s *hangupPauseSession) Wait() int {
+	<-s.exitCh
+	return 0
+}
+
+func (s *hangupPauseSession) Hangup(int, <-chan struct{}, <-chan struct{}) <-chan struct{} {
+	s.closeOnce.Do(func() { close(s.exitCh) })
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func (s *hangupPauseSession) Close() error {
+	s.closeOnce.Do(func() { close(s.exitCh) })
+	return nil
+}
+
+func TestHangupWakesFlowPausedHCSessionTerminal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hcSession wakes readLoop and finishes remove promptly", func(t *testing.T) {
+		t.Parallel()
+
+		child := exec.Command("/bin/sh", "-c", "exec sleep 60")
+		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if child.Process != nil {
+				_ = syscall.Kill(-child.Process.Pid, syscall.SIGKILL)
+			}
+		})
+
+		pid := child.Process.Pid
+		ht := herdrcore.Terminal{
+			Address:   "t-flow-kill",
+			PID:       &pid,
+			State:     "live",
+			CreatedMs: 99,
+			Cols:      80,
+			Rows:      24,
+			Labels:    buildHCLabels("inst-flow", sessionStartSpec{ID: "t-flow-kill"}),
+		}
+		peer := hcRPCScript{
+			"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: ht}),
+			"terminal.get":    hcReply(ht),
+			"terminal.read":   hcReply(herdrcore.ReadResult{}),
+			"terminal.kill":   hcReply(ht),
+			"terminal.rm":     hcReply(herdrcore.RemoveResult{Removed: ht.Address}),
+			"doc.get":         hcReply(herdrcore.DocGetResult{}),
+			"doc.set":         hcReply(herdrcore.DocSetResult{Version: 1}),
+		}.peer(t)
+		peer.peers = make(chan net.Conn, 4)
+
+		b, _ := newHCPipeBackend(t, peer.dial(t))
+		t.Cleanup(b.CloseDetach)
+		s, err := b.attachSession(t.Context(), b.fc, &ht, 80, 24, hcResume, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		conn := peer.nextPeer(t)
+
+		term := newTestTerminal(nil, Info{
+			ID:       "t-flow-kill",
+			Alive:    true,
+			External: false,
+			PID:      pid,
+			Cols:     80,
+			Rows:     24,
+		}, ReplaySize)
+		term.sess = s
+		term.shellStart = procid.Start(pid)
+		term.readDone = make(chan struct{})
+		term.exited = make(chan struct{})
+		term.killDone = make(chan struct{})
+		s.BindTerminal(term)
+
+		removedCh := make(chan Event, 8)
+		srv := &Server{
+			terms: map[string]*terminal{term.meta.ID: term},
+			subs:  map[chan Event]net.Conn{removedCh: nil},
+		}
+		term.server = srv
+
+		// When SIGHUP ends the child, herdr-core delivers FrameClose on channel 1.
+		childErrCh := make(chan error, 1)
+		go func() {
+			err := child.Wait()
+			sendTestHC(t, conn, 1, herdrcore.FrameClose, `{"exit_code":129}`)
+			childErrCh <- err
+		}()
+
+		// Attach a blocked flow client so readLoop pauses output and parks in waitReaders().
+		blockedClient := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term.clients[blockedClient] = struct{}{}
+
+		go term.readLoop()
+		go term.waitLoop()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			term.mu.Lock()
+			waiting := term.readerWaiting
+			term.mu.Unlock()
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			s.pauseMu.Lock()
+			hcPaused := s.outputPaused
+			s.pauseMu.Unlock()
+			if waiting && term.outputPaused.Load() && timer != nil && hcPaused {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("readLoop did not park paused: waiting=%v termPaused=%v timer=%v hcPaused=%v",
+					waiting, term.outputPaused.Load(), timer != nil, hcPaused)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		killAt := time.Now()
+		if err := srv.remove(term); err != nil {
+			t.Fatalf("srv.remove: %v", err)
+		}
+
+		gotRemoved := false
+		waitDeadline := time.After(500 * time.Millisecond)
+		for !gotRemoved {
+			select {
+			case ev := <-removedCh:
+				if ev.Type == "removed" && ev.ID == term.meta.ID {
+					gotRemoved = true
+				}
+			case <-waitDeadline:
+				t.Fatalf("flow-paused hcSession remove stalled past 500ms (elapsed=%v)", time.Since(killAt))
+			}
+		}
+		if elapsed := time.Since(killAt); elapsed >= 500*time.Millisecond {
+			t.Fatalf("remove elapsed = %v, want < 500ms", elapsed)
+		}
+
+		select {
+		case <-term.readDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("readLoop did not exit promptly after hangup")
+		}
+
+		term.pauseMu.Lock()
+		timerAfter := term.pauseTimer
+		term.pauseMu.Unlock()
+		s.pauseMu.Lock()
+		hcPausedAfter := s.outputPaused
+		s.pauseMu.Unlock()
+		if term.outputPaused.Load() || timerAfter != nil || hcPausedAfter {
+			t.Fatalf("pause state not cleared after hangup: termPaused=%v timer=%v hcPaused=%v",
+				term.outputPaused.Load(), timerAfter != nil, hcPausedAfter)
+		}
+
+		if err := <-childErrCh; err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
+					t.Fatalf("child required SIGKILL instead of clean SIGHUP: %v", err)
+				}
+			}
+		}
+	})
+
+	t.Run("pauseRecordSession records clean [true false] on hangup", func(t *testing.T) {
+		t.Parallel()
+
+		sess := &hangupPauseSession{exitCh: make(chan struct{})}
+		term := newTestTerminal(nil, Info{ID: "t-flow-rec", Alive: true, Cols: 80, Rows: 24}, ReplaySize)
+		term.sess = sess
+		term.readDone = make(chan struct{})
+		term.exited = make(chan struct{})
+		term.killDone = make(chan struct{})
+
+		removedCh := make(chan Event, 8)
+		srv := &Server{
+			terms: map[string]*terminal{term.meta.ID: term},
+			subs:  map[chan Event]net.Conn{removedCh: nil},
+		}
+		term.server = srv
+
+		blockedClient := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term.clients[blockedClient] = struct{}{}
+
+		go term.readLoop()
+		go term.waitLoop()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			term.mu.Lock()
+			waiting := term.readerWaiting
+			term.mu.Unlock()
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			if waiting && term.outputPaused.Load() && timer != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("readLoop did not park paused: waiting=%v paused=%v timer=%v",
+					waiting, term.outputPaused.Load(), timer != nil)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		killAt := time.Now()
+		if err := srv.remove(term); err != nil {
+			t.Fatalf("srv.remove: %v", err)
+		}
+
+		gotRemoved := false
+		waitDeadline := time.After(500 * time.Millisecond)
+		for !gotRemoved {
+			select {
+			case ev := <-removedCh:
+				if ev.Type == "removed" && ev.ID == term.meta.ID {
+					gotRemoved = true
+				}
+			case <-waitDeadline:
+				t.Fatalf("flow-paused remove stalled past 500ms (elapsed=%v)", time.Since(killAt))
+			}
+		}
+		select {
+		case <-term.readDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("readLoop did not finish after hangup")
+		}
+
+		term.pauseMu.Lock()
+		timerAfter := term.pauseTimer
+		term.pauseMu.Unlock()
+		if term.outputPaused.Load() || timerAfter != nil {
+			t.Fatalf("pause state not cleared: paused=%v timer=%v", term.outputPaused.Load(), timerAfter != nil)
+		}
+		if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("SetOutputPaused sequence = %v, want [true false]", got)
+		}
+	})
 }
 
 // Output written in many small pieces arrives merged.
@@ -341,7 +1051,7 @@ printf 'main-screen-line\n'
 read a
 printf '\033[?1049h\033[?2004h\033[?1h\033[?1000h\033[?1006h\033[?25l'
 L=$(printf '中文\033[31mred\033[0m😀 %0500d' 0)
-yes "$L" | head -n ` + strconv.Itoa(ReplaySize/400+1000) + `
+yes "$L" | head -n `+strconv.Itoa(ReplaySize/400+1000)+`
 printf 'VIM-SCREEN-READY\n'
 read b
 printf '\033[?1049l\033[?2004l\033[?1l\033[?1000l\033[?1006l\033[?25h'
@@ -1137,13 +1847,15 @@ func TestBashShellIntegration(t *testing.T) {
 
 func TestZshIntegrationEnvironment(t *testing.T) {
 	t.Parallel()
-	argv, env := integrateShell("/state/shell", []string{"/usr/bin/zsh", "-l"}, []string{"HOME=/home/u", "PATH=/bin"})
-	if strings.Join(argv, " ") != "/usr/bin/zsh -l" || lookupEnv(env, "ZDOTDIR") != "/state/shell/zsh" || lookupEnv(env, "LOOM_USER_ZDOTDIR") != "/home/u" {
+	argv, env := integrateShell("/state/shell", []string{"/usr/bin/zsh", "-l"}, []string{"HOME=/home/u", "PATH=/bin", "LOOM_USER_ZDOTDIR=stale"})
+	if strings.Join(argv, " ") != "/usr/bin/zsh -l" || lookupEnv(env, "ZDOTDIR") != "/state/shell/zsh" || strings.Contains(strings.Join(env, "\n"), "LOOM_USER_ZDOTDIR=") {
 		t.Fatalf("%v %v", argv, env)
 	}
-	_, env = integrateShell("/state/shell", []string{"/bin/zsh", "-l"}, []string{"HOME=/home/u", "ZDOTDIR=/home/u/.zsh"})
-	if lookupEnv(env, "LOOM_USER_ZDOTDIR") != "/home/u/.zsh" {
-		t.Fatal(env)
+	for _, value := range []string{"/home/u/.zsh", ""} {
+		_, env = integrateShell("/state/shell", []string{"/bin/zsh", "-l"}, []string{"ZDOTDIR=old", "ZDOTDIR=" + value})
+		if len(env) != 2 || env[0] != "LOOM_USER_ZDOTDIR="+value || env[1] != "ZDOTDIR=/state/shell/zsh" {
+			t.Fatal(env)
+		}
 	}
 	if argv, _ := integrateShell("/s", []string{"/bin/fish", "-l"}, nil); strings.Join(argv, " ") != "/bin/fish -l" {
 		t.Fatal(argv)
@@ -1152,14 +1864,100 @@ func TestZshIntegrationEnvironment(t *testing.T) {
 	if !strings.Contains(files["zsh/.zshrc"], "add-zsh-hook precmd __loom_precmd") || !strings.Contains(files["zsh/.zlogin"], "ZDOTDIR=$LOOM_USER_ZDOTDIR") {
 		t.Fatal("zsh files")
 	}
-	if zsh, err := exec.LookPath("zsh"); err == nil {
+	if zsh, err := lookupTestShell("zsh"); err == nil {
+		home := t.TempDir()
 		for name, content := range files {
 			if strings.HasPrefix(name, "zsh/") {
-				if out, err := exec.Command(zsh, "-n", "-c", content).CombinedOutput(); err != nil {
+				cmd := exec.Command(zsh, "-d", "-n", "-c", content)
+				cmd.Env = []string{"HOME=" + home, "PATH=" + testisolate.Path()}
+				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("%s: %v %s", name, err, out)
 				}
 			}
 		}
+	}
+}
+
+func lookupTestShell(shell string) (string, error) {
+	if zsh := os.Getenv("LOOM_TEST_ZSH"); shell == "zsh" && zsh != "" {
+		return zsh, nil
+	}
+	return exec.LookPath(shell)
+}
+
+func TestZshIntegrationStartupFiles(t *testing.T) {
+	t.Parallel()
+	zsh, err := lookupTestShell("zsh")
+	if err != nil {
+		t.Skip("zsh is unavailable")
+	}
+	dir := filepath.Join(t.TempDir(), "shell")
+	if err := writeShellFiles(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	// Use the real zsh autoloader with a private function that records both
+	// hook registrations, even on a minimal zsh without its function library.
+	if err := os.WriteFile(filepath.Join(dir, "add-zsh-hook"), []byte(`printf 'hook=%s:%s\n' "$1" "$2"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, dotDir, zshenv string
+		inherited, clear     bool
+	}{
+		{
+			name:   "zshenv selects a directory",
+			dotDir: ".config/zsh",
+			zshenv: `export ZDOTDIR="${ZDOTDIR:-$HOME/.config/zsh}"` + "\n",
+		},
+		{name: "ZDOTDIR stays unset"},
+		{name: "ZDOTDIR is inherited", dotDir: ".custom zsh", inherited: true},
+		{name: "profile clears ZDOTDIR", dotDir: ".custom zsh", inherited: true, clear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			userDir := filepath.Join(home, tc.dotDir)
+			if err := os.MkdirAll(userDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{"HOME=" + home, "PATH=" + testisolate.Path(), "TERM=dumb", "FPATH=" + dir}
+			zshenvDir, initial := home, "<unset>"
+			if tc.inherited {
+				zshenvDir, initial = userDir, userDir
+				env = append(env, "ZDOTDIR="+userDir)
+			}
+			writeStartup := func(dir, file, body string) {
+				t.Helper()
+				body = `printf '%s=%s\n' ` + file + ` "${ZDOTDIR-<unset>}"` + "\n" + body
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeStartup(zshenvDir, ".zshenv", tc.zshenv)
+			want := ".zshenv=" + initial + "\n"
+			final := "<unset>"
+			if tc.dotDir != "" {
+				final = userDir
+			}
+			for _, file := range []string{".zprofile", ".zshrc", ".zlogin"} {
+				want += file + "=" + final + "\n"
+				if tc.clear && file == ".zprofile" {
+					writeStartup(userDir, file, "unset ZDOTDIR\n")
+					userDir, final = home, "<unset>"
+				} else {
+					writeStartup(userDir, file, "")
+				}
+				if file == ".zshrc" {
+					want += "hook=precmd:__loom_precmd\nhook=preexec:__loom_preexec\n"
+				}
+			}
+			want += "final=" + final + " saved=0\n"
+			argv, env := integrateShell(dir, []string{zsh, "-d", "-l", "-i", "-c", `printf 'final=%s saved=%s\n' "${ZDOTDIR-<unset>}" "${+LOOM_USER_ZDOTDIR}"`}, env)
+			cmd := exec.Command(argv[0], argv[1:]...)
+			cmd.Env, cmd.Dir = env, home
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != want {
+				t.Fatalf("zsh startup: %v\ngot:\n%swant:\n%s", err, out, want)
+			}
+		})
 	}
 }
 
@@ -1284,6 +2082,62 @@ func TestWriteClientSkipsCoalesceWhenEventsQueuedAndStillCoalescesPlainChunks(t 
 	if string(data) != "ab" {
 		t.Fatalf("event-free small chunks did not coalesce: got %q, want %q", data, "ab")
 	}
+}
+
+func TestWriteClientKeepsInFlightFrameAcrossReplayWrap(t *testing.T) {
+	term := &terminal{
+		replay:  newRing(frameMax),
+		vt:      newVT(),
+		clients: make(map[*client]struct{}),
+		meta:    Info{Alive: true},
+	}
+	slow := attachOutputEndClient(t, term, false, nil)
+	fast := attachOutputEndClient(t, term, false, nil)
+	produce := func(data []byte) {
+		term.mu.Lock()
+		term.replay.Write(data)
+		term.vt.Feed(data)
+		term.vt.Prune(term.replay.Start())
+		term.notifyAllLocked()
+		term.mu.Unlock()
+	}
+	checkFrame := func(c outputEndClient, want []byte) {
+		t.Helper()
+		if data, ev := c.next(t); ev != nil || !bytes.Equal(data, want) {
+			t.Fatalf("frame differs from expected output: bytes=%d want=%d event=%+v", len(data), len(want), ev)
+		}
+	}
+
+	first := bytes.Repeat([]byte("a"), frameMax)
+	produce(first)
+	// Read just the header, leaving the slow writer blocked in the frame write.
+	var header [frameHeaderSize]byte
+	if _, err := io.ReadFull(slow.stream.conn, header[:]); err != nil {
+		t.Fatal(err)
+	}
+	if header[0] != FrameData || binary.BigEndian.Uint32(header[1:]) != frameMax {
+		t.Fatalf("first frame header: %x", header)
+	}
+	checkFrame(fast, first)
+
+	// The original bytes have left the ring and the fast client can keep writing.
+	second := bytes.Repeat([]byte("b"), frameMax)
+	produce(second)
+	checkFrame(fast, second)
+	got := make([]byte, frameMax)
+	if _, err := io.ReadFull(slow.stream.conn, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, first) {
+		t.Fatal("the blocked write changed after replay wrapped")
+	}
+	checkFrame(slow, second)
+
+	// Both frames use the same buffer size class and the tail is one byte shorter.
+	tail := bytes.Repeat([]byte("c"), frameMax-1)
+	produce(tail)
+	checkFrame(fast, tail)
+	checkFrame(slow, tail)
 }
 
 func TestVTGeometryReplay(t *testing.T) {
@@ -1475,16 +2329,16 @@ func TestShellIntegrationKeepsToolDirs(t *testing.T) {
 	os.WriteFile(filepath.Join(local, "argo-tool"), []byte("#!/bin/sh\n"), 0700)
 	os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PATH=/usr/bin:/bin\n"), 0600)
 	os.WriteFile(filepath.Join(home, ".zshrc"), []byte("PATH=/usr/bin:/bin\n"), 0600)
-	if err := writeShellFiles(dir); err != nil {
+	if err := writeShellFiles(dir, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, shell := range []string{"bash", "zsh"} {
-		bin, err := exec.LookPath(shell)
+		bin, err := lookupTestShell(shell)
 		if err != nil {
 			t.Logf("no %s", shell)
 			continue
 		}
-		argv, env := integrateShell(dir, []string{bin, "-l"}, []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TERM=dumb"})
+		argv, env := integrateShell(dir, []string{bin, "-l"}, []string{"HOME=" + home, "PATH=" + testisolate.Path(), "TERM=dumb"})
 		cmd := exec.Command(argv[0], append(argv[1:], "-c", `printf '<%s>' "$(command -v argo-tool)"`)...)
 		cmd.Env, cmd.Dir = env, home
 		out, _ := cmd.Output()
@@ -1492,4 +2346,291 @@ func TestShellIntegrationKeepsToolDirs(t *testing.T) {
 			t.Errorf("%s: %q, want %s", shell, out, want)
 		}
 	}
+}
+
+func TestWriteClientPrunesStaleEventsAfterGapSnapshot(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pruneEventsLocked_unit", func(t *testing.T) {
+		t.Parallel()
+
+		// Empty slice is a no-op.
+		empty := &client{}
+		empty.pruneEventsLocked(100)
+		if len(empty.events) != 0 {
+			t.Fatalf("empty prune produced %+v", empty.events)
+		}
+
+		exitCode := 0
+		endOff := int64(100)
+		pinned := false
+		c := &client{
+			events: []queuedEvent{
+				{off: 10, ev: Event{Type: "resize", Cols: 90, Rows: 26}},
+				{off: 20, ev: Event{Type: "block", Block: &Block{Seq: 1}}},
+				{off: 30, ev: Event{Type: "title", Title: "title-1"}},
+				{off: 40, ev: Event{Type: "viewer-request", Viewer: &ViewerReady{Connection: "old-1"}}},
+				{off: 50, ev: Event{Type: "agent-attached", Run: "r1"}},
+				{off: 60, ev: Event{Type: "title", Title: "title-2"}},
+				{off: 70, ev: Event{Type: "resize", Cols: 100, Rows: 30}},
+				{off: 80, ev: Event{Type: "block", Block: &Block{Seq: 2}}},
+				{off: 85, ev: Event{Type: "viewer-started", At: time.Unix(1000, 0).UTC()}},
+				{off: 90, ev: Event{Type: "title", Title: "title-3"}},
+				{off: 95, ev: Event{Type: "agent-released", Run: "r1", Pinned: &pinned}},
+				{off: 100, ev: Event{Type: "resize", Cols: 110, Rows: 35}},
+				{off: 100, ev: Event{Type: "block", Block: &Block{Seq: 3}}},
+				{off: 100, ev: Event{Type: "viewer-request", Viewer: &ViewerReady{Connection: "old-2"}}},
+				{off: 100, ev: Event{Type: "exit", Code: &exitCode}},
+				{off: 100, ev: Event{Type: "output-end", End: &endOff}},
+				{off: 100, ev: Event{Type: "output-error", Reason: "read-failed"}},
+				{off: 101, ev: Event{Type: "resize", Cols: 120, Rows: 40}},
+				{off: 102, ev: Event{Type: "block", Block: &Block{Seq: 4}}},
+				{off: 103, ev: Event{Type: "viewer-request", Viewer: &ViewerReady{Connection: "future"}}},
+				{off: 104, ev: Event{Type: "title", Title: "title-after"}},
+			},
+		}
+		origCap := len(c.events)
+		backing := c.events[:origCap]
+
+		c.pruneEventsLocked(100)
+
+		type wantEntry struct {
+			off   int64
+			kind  string
+			title string
+		}
+		want := []wantEntry{
+			{50, "agent-attached", ""},
+			{85, "viewer-started", ""},
+			{90, "title", "title-3"},
+			{95, "agent-released", ""},
+			{100, "exit", ""},
+			{100, "output-end", ""},
+			{100, "output-error", ""},
+			{101, "resize", ""},
+			{102, "block", ""},
+			{103, "viewer-request", ""},
+			{104, "title", "title-after"},
+		}
+		if len(c.events) != len(want) {
+			t.Fatalf("pruned len = %d, want %d: %+v", len(c.events), len(want), c.events)
+		}
+		for i, w := range want {
+			got := c.events[i]
+			if got.off != w.off || got.ev.Type != w.kind || got.ev.Title != w.title {
+				t.Fatalf("events[%d] = {off:%d type:%q title:%q}, want %+v", i, got.off, got.ev.Type, got.ev.Title, w)
+			}
+		}
+		for i := len(c.events); i < origCap; i++ {
+			if backing[i].off != 0 || backing[i].ev.Type != "" || backing[i].ev.Block != nil || backing[i].ev.Viewer != nil {
+				t.Fatalf("vacated tail slot %d was not cleared: %+v", i, backing[i])
+			}
+		}
+	})
+
+	t.Run("blocked_client_gap_drops_stale_events_and_keeps_latest_title_and_lifecycle", func(t *testing.T) {
+		t.Parallel()
+
+		ringSize := 2 * checkpointEvery
+		term := newTestTerminal(nil, Info{ID: "id", Alive: true, Cols: 80, Rows: 24}, ringSize)
+		term.viewer = &viewerLaunch{run: "run-1", launch: "launch-1", waiting: true}
+		cl := attachOutputEndClient(t, term, true, nil)
+
+		feedLocked := func(chunk []byte) {
+			now := time.Now()
+			term.replay.Write(chunk)
+			term.vt.Feed(chunk)
+			start := term.replay.Start()
+			term.vt.Prune(start)
+			term.applyMarksAtLocked(term.vt.marks, now)
+			term.blocks.prune(start)
+			if term.vt.hasTitle {
+				term.queueAtLocked(term.vt.titleEnd, Event{Type: "title", Title: term.vt.title})
+			}
+		}
+
+		// Hold the client blocked at pos=0 so all following output and events
+		// accumulate until the replay ring wraps past pos=0.
+		term.mu.Lock()
+		cl.c.blocked = true
+		cl.c.unacked = flowHigh
+
+		// Pre-gap output, resize, command block (will be evicted), titles,
+		// stale viewer-request, and a pre-gap lifecycle event.
+		feedLocked([]byte("pre-gap-output\r\n"))
+		term.meta.Cols, term.meta.Rows = 90, 26
+		term.vt.Resize(90, 26)
+		term.queueLocked(Event{Type: "resize", Cols: 90, Rows: 26})
+		feedLocked([]byte("\x1b]133;A\x07\x1b]133;C\x07old-cmd\r\n\x1b]133;D;0\x07"))
+		term.queueLocked(Event{Type: "title", Title: "pre-title-1"})
+		term.queueLocked(Event{Type: "title", Title: "pre-title-2"})
+		cl.c.queueLocked(term.replay.End(), Event{
+			Type:   "viewer-request",
+			Viewer: &ViewerReady{Run: "run-1", Launch: "launch-1", Connection: "stale-token"},
+		})
+		term.queueLocked(Event{Type: "agent-attached", ID: "id", Run: "run-1"})
+
+		// Wrap the replay ring so client pos=0 falls strictly behind replay.Start()
+		// and block 1 is evicted while a fresh safe checkpoint exists inside replay.
+		pad := bytes.Repeat([]byte("x"), checkpointEvery/2)
+		for i := 0; i < 6; i++ {
+			feedLocked(pad)
+		}
+		if term.replay.Start() == 0 {
+			term.mu.Unlock()
+			t.Fatal("fixture did not wrap the replay ring")
+		}
+
+		// In-replay events (off > replay.Start() and <= snapEnd):
+		// resize + block are already covered by snapshot Sizes & Blocks,
+		// multiple titles collapse to the single latest, and lifecycle events stay intact.
+		feedLocked([]byte("in-replay-begin\r\n"))
+		term.meta.Cols, term.meta.Rows = 110, 34
+		term.vt.Resize(110, 34)
+		term.queueLocked(Event{Type: "resize", Cols: 110, Rows: 34})
+		feedLocked([]byte("\x1b]133;A\x07\x1b]133;C\x07fresh-cmd\r\n\x1b]133;D;0\x07"))
+		term.queueLocked(Event{Type: "title", Title: "in-replay-title-1"})
+		term.queueLocked(Event{Type: "title", Title: "latest-title"})
+		term.queueLocked(Event{Type: "viewer-started", At: time.Unix(2000, 0).UTC()})
+		term.outputDone = true
+		term.recordExitLocked(0)
+		wantEnd := term.replay.End()
+		term.mu.Unlock()
+
+		// Unblock the client so writeClient takes the gap + snapshot path.
+		if err := cl.stream.Ack(flowHigh); err != nil {
+			t.Fatal(err)
+		}
+
+		gap := cl.event(t, "gap")
+		if gap.Dropped <= 0 {
+			t.Fatalf("gap.Dropped = %d, want > 0", gap.Dropped)
+		}
+		snap := cl.event(t, "snapshot")
+		if snap.End == nil || *snap.End != wantEnd {
+			t.Fatalf("snapshot End = %v, want %d", snap.End, wantEnd)
+		}
+		if snap.Cols != 90 || snap.Rows != 26 {
+			t.Fatalf("snapshot base size = %dx%d, want 90x26", snap.Cols, snap.Rows)
+		}
+		foundInReplayResize := false
+		for _, sz := range snap.Sizes {
+			if sz.Cols == 110 && sz.Rows == 34 {
+				foundInReplayResize = true
+			}
+		}
+		if !foundInReplayResize {
+			t.Fatalf("snapshot Sizes = %+v, missing in-replay 110x34 resize", snap.Sizes)
+		}
+		if len(snap.Blocks) == 0 {
+			t.Fatalf("snapshot Blocks empty, want in-replay block")
+		}
+		for _, b := range snap.Blocks {
+			if b.Seq == 1 {
+				t.Fatalf("evicted pre-gap block 1 leaked into snapshot Blocks: %+v", snap.Blocks)
+			}
+		}
+
+		// Drain all frames through output-end and inspect every post-snapshot event.
+		var postEvents []Event
+		var replayBytes []byte
+		for {
+			data, ev := cl.next(t)
+			if len(data) > 0 {
+				replayBytes = append(replayBytes, data...)
+				continue
+			}
+			postEvents = append(postEvents, *ev)
+			if ev.Type == "output-end" {
+				break
+			}
+		}
+
+		if !bytes.Contains(replayBytes, []byte("in-replay-begin")) || !bytes.Contains(replayBytes, []byte("fresh-cmd")) {
+			t.Fatalf("replay bytes missing expected in-replay output: %q", clip(replayBytes))
+		}
+
+		var titles []string
+		var hasAttached, hasViewerStarted, hasExit, hasOutputEnd bool
+		for _, ev := range postEvents {
+			switch ev.Type {
+			case "resize", "block", "viewer-request":
+				t.Fatalf("stale/superseded %q event leaked after gap snapshot: %+v (all=%+v)", ev.Type, ev, postEvents)
+			case "title":
+				titles = append(titles, ev.Title)
+			case "agent-attached":
+				hasAttached = true
+			case "viewer-started":
+				hasViewerStarted = true
+			case "exit":
+				if ev.Code == nil || *ev.Code != 0 {
+					t.Fatalf("unexpected exit event: %+v", ev)
+				}
+				hasExit = true
+			case "output-end":
+				if ev.End == nil || *ev.End != wantEnd {
+					t.Fatalf("unexpected output-end event: %+v", ev)
+				}
+				hasOutputEnd = true
+			}
+		}
+		if len(titles) != 1 || titles[0] != "latest-title" {
+			t.Fatalf("titles after gap snapshot = %q, want [latest-title]", titles)
+		}
+		if !hasAttached || !hasViewerStarted || !hasExit || !hasOutputEnd {
+			t.Fatalf("missing lifecycle events after gap snapshot: attached=%v viewerStarted=%v exit=%v outputEnd=%v (all=%+v)",
+				hasAttached, hasViewerStarted, hasExit, hasOutputEnd, postEvents)
+		}
+	})
+
+	t.Run("live_viewer_gap_drops_stale_viewer_request_and_keeps_fresh_snapshot_token", func(t *testing.T) {
+		t.Parallel()
+
+		ringSize := 2 * checkpointEvery
+		term := newTestTerminal(nil, Info{ID: "id", Alive: true, Cols: 80, Rows: 24}, ringSize)
+		term.viewer = &viewerLaunch{run: "run-live", launch: "launch-live", waiting: true}
+		cl := attachOutputEndClient(t, term, true, nil)
+
+		term.mu.Lock()
+		cl.c.blocked = true
+		cl.c.unacked = flowHigh
+		// Write output past c.pos (0) before queueing viewer-request so the
+		// event stays held behind the blocked client's cursor until gap/resync.
+		term.replay.Write([]byte("pre-live\r\n"))
+		term.vt.Feed([]byte("pre-live\r\n"))
+		cl.c.queueLocked(term.replay.End(), Event{
+			Type:   "viewer-request",
+			Viewer: &ViewerReady{Run: "run-live", Launch: "launch-live", Connection: "stale-live-token"},
+		})
+		pad := bytes.Repeat([]byte("y"), checkpointEvery/2)
+		for i := 0; i < 6; i++ {
+			term.replay.Write(pad)
+			term.vt.Feed(pad)
+			term.vt.Prune(term.replay.Start())
+		}
+		term.queueLocked(Event{Type: "title", Title: "after-wrap-marker"})
+		term.mu.Unlock()
+
+		if err := cl.stream.Ack(flowHigh); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = cl.event(t, "gap")
+		snap := cl.event(t, "snapshot")
+		if snap.Viewer == nil || snap.Viewer.Connection == "" || snap.Viewer.Connection == "stale-live-token" {
+			t.Fatalf("gap snapshot Viewer = %+v, want fresh connection token", snap.Viewer)
+		}
+		for {
+			data, ev := cl.next(t)
+			if len(data) > 0 {
+				continue
+			}
+			if ev.Type == "viewer-request" {
+				t.Fatalf("stale viewer-request leaked after gap snapshot: %+v", ev)
+			}
+			if ev.Type == "title" && ev.Title == "after-wrap-marker" {
+				break
+			}
+		}
+	})
 }

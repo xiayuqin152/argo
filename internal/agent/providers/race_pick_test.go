@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -716,5 +717,217 @@ func TestRacePickRefusesLoserOrWinnerWithCheckingSuccessor(t *testing.T) {
 	}
 	if _, err := os.Stat(beta.Path); err != nil {
 		t.Fatalf("beta worktree deleted out from under late queued sibling: %v", err)
+	}
+}
+
+func TestRaceStartAndPickMergeWithSameNamedBaseTag(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	raceCLI(t, filepath.Join(e.dir, "dscc"), "dscc", `printf 'dscc\n' > dscc.txt; `+fakeCommit, 0)
+	raceCLI(t, filepath.Join(e.dir, "claude"), "claude", `printf 'claude\n' > claude.txt; `+fakeCommit, 0)
+	gitFixture(t, e.repo, "branch", "-M", "main")
+	c0 := gitFixture(t, e.repo, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(e.repo, "base.txt"), []byte("v2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, e.repo, "add", "-A")
+	gitFixture(t, e.repo, "commit", "-qm", "advance main")
+	c1 := gitFixture(t, e.repo, "rev-parse", "HEAD")
+	// Same-named tag at c0 makes `symbolic-ref --short HEAD` print "heads/main"
+	// and makes unqualified `main^{commit}` resolve to c0 instead of refs/heads/main.
+	gitFixture(t, e.repo, "tag", "main", c0)
+
+	// (a) Implicit base: StartRace without --base + PickRace --merge.
+	rec1, err := e.startRace(t, RaceSpec{Name: "tag-implicit", CLIs: []string{"dscc", "Claude Code"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec1.Base != "main" || rec1.BaseCommit != c1 {
+		t.Fatalf("implicit race base = (%q, %s), want (main, %s)", rec1.Base, rec1.BaseCommit, c1)
+	}
+	awaitRaceSettled(t, rec1.ID)
+	res1, err := PickRace(rec1.ID, "dscc", true, RemoveOptions{})
+	if err != nil || res1.Merged == nil {
+		t.Fatalf("PickRace --merge (implicit base) beside same-named tag failed: %+v %v", res1, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "dscc.txt")); err != nil {
+		t.Fatalf("winner file missing from main checkout: %v", err)
+	}
+
+	// (b) Explicit --base main: StartRace --base main + PickRace --merge.
+	mainAfter1 := gitFixture(t, e.repo, "rev-parse", "refs/heads/main")
+	rec2, err := e.startRace(t, RaceSpec{Name: "tag-explicit", CLIs: []string{"dscc", "Claude Code"}, Base: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec2.Base != "main" || rec2.BaseCommit != mainAfter1 {
+		t.Fatalf("explicit race base = (%q, %s), want (main, %s)", rec2.Base, rec2.BaseCommit, mainAfter1)
+	}
+	awaitRaceSettled(t, rec2.ID)
+	res2, err := PickRace(rec2.ID, "claude", true, RemoveOptions{})
+	if err != nil || res2.Merged == nil {
+		t.Fatalf("PickRace --merge (explicit --base) beside same-named tag failed: %+v %v", res2, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "claude.txt")); err != nil {
+		t.Fatalf("winner file missing after explicit-base merge: %v", err)
+	}
+
+	// (c) PickRaceInto --merge --into an integration checkout whose branch has a same-named tag.
+	integ := filepath.Join(filepath.Dir(e.repo), "integ-tag-next")
+	gitFixture(t, e.repo, "worktree", "add", "-q", "-b", "next", integ, c1)
+	gitFixture(t, e.repo, "tag", "next", c0)
+	rec3 := e.fixtureRace(t, "tag-into", "alpha", "beta")
+	res3, err := PickRaceInto(rec3.ID, "beta", true, integ, RemoveOptions{})
+	if err != nil || res3.Merged == nil || res3.Merged.Into != integ {
+		t.Fatalf("PickRaceInto --merge with same-named target branch tag failed: %+v %v", res3, err)
+	}
+	if _, err := os.Stat(filepath.Join(integ, "beta.txt")); err != nil {
+		t.Fatalf("winner file missing from integration checkout: %v", err)
+	}
+}
+
+func TestRacePickMergeWaitsForWorktreeMutationLockAndRechecksUnderLock(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	rec := e.fixtureRace(t, "lockwait", "alpha", "beta")
+	beforeHead := gitFixture(t, e.repo, "rev-parse", "HEAD")
+
+	unlock, err := LockWorktreeMutation(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type pickOutcome struct {
+		res RacePickResult
+		err error
+	}
+	done := make(chan pickOutcome, 1)
+	go func() {
+		res, err := PickRace(rec.ID, "beta", true, RemoveOptions{})
+		done <- pickOutcome{res, err}
+	}()
+	select {
+	case got := <-done:
+		unlock()
+		t.Fatalf("PickRace --merge proceeded while LockWorktreeMutation was held: %+v %v", got.res, got.err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	if head := gitFixture(t, e.repo, "rev-parse", "HEAD"); head != beforeHead {
+		unlock()
+		t.Fatalf("main checkout HEAD moved while LockWorktreeMutation was held: %s -> %s", beforeHead, head)
+	}
+	unlock()
+	got := <-done
+	if got.err != nil || got.res.Merged == nil {
+		t.Fatalf("PickRace --merge after unlock failed: %+v %v", got.res, got.err)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "beta.txt")); err != nil {
+		t.Fatalf("winner file missing after merge: %v", err)
+	}
+
+	// Verify PickRaceInto refreshes ListTasks inside LockWorktreeMutation instead of
+	// reusing the pre-lock snapshot from the loser check loop.
+	rec2 := e.fixtureRace(t, "lockrecheck", "alpha2", "beta2")
+	beta2 := rec2.Members[1]
+	origBeta2, err := ReadTask(beta2.Task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock2, err := LockWorktreeMutation(e.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done2 := make(chan pickOutcome, 1)
+	go func() {
+		res, err := PickRace(rec2.ID, "beta2", true, RemoveOptions{})
+		done2 <- pickOutcome{res, err}
+	}()
+	// Let PickRaceInto finish its pre-lock loser scan and block on LockWorktreeMutation.
+	time.Sleep(200 * time.Millisecond)
+	writeTaskFixture(t, TaskMeta{
+		ID: "beta2-live-cont", ProtocolVersion: TaskProtocolVersion,
+		CLI: "dscc", Engine: "claude", Profile: "DeepSeek CC", Autonomy: AutonomyFull,
+		Workdir: beta2.Path, WriteRoot: beta2.Path, Worktree: origBeta2.Worktree, Prev: origBeta2.ID,
+		Status: TaskRunning, Created: time.Now().UTC(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
+	}, "follow up")
+	unlock2()
+	got2 := <-done2
+	var re *RaceError
+	if got2.err == nil || !errors.As(got2.err, &re) || re.Kind != "conflict" || !strings.Contains(got2.err.Error(), "beta2-live-cont") {
+		t.Fatalf("PickRace --merge missed live winner continuation published while locked: %+v %v", got2.res, got2.err)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo, "beta2.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused PickRace merged beta2 anyway: %v", err)
+	}
+}
+
+func TestRacePickMergeAndMergeTaskConcurrentIntoSameCheckout(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	recA := e.fixtureRace(t, "concA", "alphaA", "betaA")
+	recB := e.fixtureRace(t, "concB", "alphaB", "betaB")
+	integ := filepath.Join(filepath.Dir(e.repo), "integ-conc")
+	gitFixture(t, e.repo, "worktree", "add", "-q", "-b", "next", integ, "main")
+
+	plan, err := planTaskWorktree(e.repo, "feat/conc-m", "next", filepath.Join(e.dir, "wt-conc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTaskWorktree(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plan.Path, "taskm.txt"), []byte("taskm\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, plan.Path, "add", "-A")
+	gitFixture(t, plan.Path, "commit", "-qm", "taskm change")
+	writeTaskFixture(t, TaskMeta{
+		ID: "conc-taskm", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan,
+		Status: TaskDone, Created: time.Now().UTC(),
+	}, "taskm")
+
+	start := make(chan struct{})
+	errs := make([]error, 3)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[0] = PickRaceInto(recA.ID, "betaA", true, integ, RemoveOptions{})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[1] = PickRaceInto(recB.ID, "betaB", true, integ, RemoveOptions{})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[2] = MergeTask("conc-taskm", integ)
+	}()
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent merge %d failed: %v", i, err)
+		}
+	}
+	if status := gitFixture(t, integ, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Fatalf("integration checkout dirty after concurrent merges:\n%s", status)
+	}
+	if _, err := gitTrim(integ, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+		t.Fatal("MERGE_HEAD left behind after concurrent merges")
+	}
+	for _, name := range []string{"betaA.txt", "betaB.txt", "taskm.txt"} {
+		if _, err := os.Stat(filepath.Join(integ, name)); err != nil {
+			t.Fatalf("merged file %s missing from integration checkout: %v", name, err)
+		}
 	}
 }

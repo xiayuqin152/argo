@@ -29,6 +29,29 @@ func TestOpenRegular(t *testing.T) {
 	}
 }
 
+func TestIdentityRefusesLinkedRecords(t *testing.T) {
+	for name, link := range map[string]func(string, string) error{"symlink": os.Symlink, "hardlink": os.Link} {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "original")
+		if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, name)
+		if err := link(target, path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadIdentity(path); err == nil {
+			t.Errorf("read identity through %s", name)
+		}
+		if err := WriteIdentity(path, []byte("replace")); err == nil {
+			t.Errorf("published identity through %s", name)
+		}
+		if b, err := os.ReadFile(target); err != nil || string(b) != "keep" {
+			t.Fatalf("changed target: %q %v", b, err)
+		}
+	}
+}
+
 // 审计 #1：FIFO 不能阻塞打开（读端和写端）。
 func TestOpenRegularRefusesFIFOWithoutBlocking(t *testing.T) {
 	fifo := filepath.Join(t.TempDir(), "pipe")

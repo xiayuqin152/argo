@@ -104,8 +104,10 @@ func TestOnAgentStuckBaselineIsTheFirstObservation(t *testing.T) {
 		return
 	}
 	// An unchanged view is rebuilt after viewMaxAge; that rebuild is what
-	// turns a silent long tool stuck.
-	defer func(d time.Duration) { viewMaxAge = d }(viewMaxAge)
+	// turns a silent long tool stuck. Register restore via t.Cleanup before
+	// newEnvWith so LIFO cleanup stops server goroutines before restoring it.
+	origViewMaxAge := viewMaxAge
+	t.Cleanup(func() { viewMaxAge = origViewMaxAge })
 	viewMaxAge = 200 * time.Millisecond
 	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond})
 	fakeAgent(t, e)

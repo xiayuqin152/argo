@@ -24,13 +24,14 @@ import (
 	"loom/internal/uimcp"
 )
 
-const uiHelp = `argo ui — drive the Argo window from the dev machine (docs/api.md v1.10)
+const uiHelp = `argo ui — show files and review changes in the Argo window
 
 Usage:
-  argo ui preview <file>              preview an artifact in Argo; drag it to Finder or another app
-  argo ui open <path[:line[:col]]>     open a file in the Argo VS Code
-  argo ui diff <path>                  open the file's diff (HEAD ↔ working tree)
-  argo ui changed [--repo <dir>]       open every uncommitted change of the repository (default: cwd)
+  argo ui open <path[:line[:col]]> [--line N] [--col N]
+                                        open a file in Argo at an optional 1-based line and column
+  argo ui preview <file>               preview a file in Argo (HTML, image, PDF, CSV, ...)
+  argo ui diff <path>                  show one file in Argo's built-in review (HEAD ↔ working tree)
+  argo ui changed [--repo <dir>]       show uncommitted changes in Argo's built-in review (default: current repo)
   argo ui notify <title> [body] [--id <key>]
                                         show a notification; the same --id within a minute is sent once;
                                         at most 6 notifications a minute
@@ -46,11 +47,14 @@ Usage:
                                         moves). --json reports the tab (tab, reused, reason:
                                         same_url | current_page | tab_limit); a new tab belongs to the
                                         calling Agent (it can close it)
-  argo ui status                       whether a Argo window is connected, plus the caller-workspace's reported current theme
-  argo ui mcp [--print-config]         serve open / diff / preview as MCP tools (ui_open, ui_diff,
-                                        ui_preview) over stdio; Argo registers it for its Agents
+  argo ui status                       whether an Argo window is connected, plus the caller-workspace's reported current theme
+  argo ui mcp                          serve ui_open, ui_diff and ui_preview over stdio
+                                        All require path. ui_open accepts optional line and column
+                                        (both 1-based). A column requires a line.
+  argo ui mcp --print-config           print session arguments for Claude Code and Codex
+                                        Argo registers the tools at launch when enabled.
 
-Every command takes --json. Exit status: 0 ok, 1 failed, 2 usage, 3 Argo not connected.
+All commands except mcp take --json. Exit status: 0 ok, 1 failed, 2 usage, 3 Argo not connected.
 `
 
 // uiMain runs `loomd ui` and returns the exit status (control.ExitCode).
@@ -87,12 +91,43 @@ func parseInterleaved(f *flag.FlagSet, args []string, usage func(string, ...any)
 		if len(rest) == 0 {
 			return pos, nil
 		}
-		if len(args) > len(rest) && args[len(args)-len(rest)-1] == "--" {
+		if endedWithDoubleDash(f, args[:len(args)-len(rest)]) {
 			return append(pos, rest...), nil
 		}
 		pos = append(pos, rest[0])
 		args = rest[1:]
 	}
+}
+
+// endedWithDoubleDash reports whether the tokens consumed by f.Parse ended at a
+// standalone "--" end-of-flags delimiter rather than a flag whose value is "--".
+func endedWithDoubleDash(f *flag.FlagSet, consumed []string) bool {
+	for i := 0; i < len(consumed); i++ {
+		tok := consumed[i]
+		if tok == "--" {
+			return true
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			return false
+		}
+		name := strings.TrimPrefix(tok, "-")
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+		}
+		name, _, hasEq := strings.Cut(name, "=")
+		if hasEq {
+			continue
+		}
+		fl := f.Lookup(name)
+		if fl == nil {
+			continue
+		}
+		if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		i++
+	}
+	return false
 }
 
 func absPath(p string) (string, error) {
@@ -102,14 +137,10 @@ func absPath(p string) (string, error) {
 	return filepath.Abs(p)
 }
 
-// splitLocation splits path[:line[:col]]. A path that exists as written
-// (a file named "a:1") is taken whole.
-func splitLocation(arg string) (path string, line, col int, err error) {
-	if _, err := os.Stat(arg); err == nil {
-		return arg, 0, 0, nil
-	}
+// splitLocation splits path[:line[:col]]. An existing literal path wins.
+// For a:1:2, keep line 1, column 2 on a unless only a:1 exists.
+func splitLocation(arg string) (path string, line, col int) {
 	path = arg
-	nums := []int{}
 	for range 2 {
 		i := strings.LastIndexByte(path, ':')
 		if i <= 0 {
@@ -119,16 +150,17 @@ func splitLocation(arg string) (path string, line, col int, err error) {
 		if convErr != nil || n <= 0 {
 			break
 		}
-		nums = append([]int{n}, nums...)
-		path = path[:i]
+		if _, err := os.Stat(path); err == nil {
+			if line == 0 {
+				break
+			}
+			if _, err := os.Stat(path[:i]); os.IsNotExist(err) {
+				break
+			}
+		}
+		path, line, col = path[:i], n, line
 	}
-	switch len(nums) {
-	case 1:
-		line = nums[0]
-	case 2:
-		line, col = nums[0], nums[1]
-	}
-	return path, line, col, nil
+	return path, line, col
 }
 
 func uiRun(args []string, stdout io.Writer) error {
@@ -144,6 +176,9 @@ func uiRun(args []string, stdout io.Writer) error {
 		return uiMCP(rest, stdout)
 	}
 	if cmd == "terminal" {
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+			return flag.ErrHelp
+		}
 		if len(rest) == 0 || rest[0] != "new" {
 			return uiUsage("用法：argo ui terminal new [--cwd] [--title] [--focus]")
 		}
@@ -154,6 +189,7 @@ func uiRun(args []string, stdout io.Writer) error {
 	var (
 		repo, id, cwd, title *string
 		focus, fresh         *bool
+		openLine, openCol    int
 	)
 	switch cmd {
 	case "changed":
@@ -166,7 +202,11 @@ func uiRun(args []string, stdout io.Writer) error {
 		focus = f.Bool("focus", false, "take focus")
 	case "url":
 		fresh = f.Bool("new", false, "open in a new tab instead of the current page")
-	case "open", "diff", "preview", "status":
+	case "open":
+		f.IntVar(&openLine, "line", 0, "1-based line number")
+		f.IntVar(&openCol, "col", 0, "1-based column number (requires --line)")
+		f.IntVar(&openCol, "column", 0, "alias of --col")
+	case "diff", "preview", "status":
 	default:
 		return uiUsage("未知子命令 %q", cmd)
 	}
@@ -178,17 +218,44 @@ func uiRun(args []string, stdout io.Writer) error {
 	var params any
 	switch cmd {
 	case "open":
-		if len(pos) != 1 {
-			return uiUsage("用法：argo ui open <path[:line[:col]]>")
+		if len(pos) != 1 || pos[0] == "" {
+			return uiUsage("用法：argo ui open <path[:line[:col]]> [--line N] [--col N]")
 		}
-		p, line, col, _ := splitLocation(pos[0])
+		var lineSet, colSet bool
+		f.Visit(func(fl *flag.Flag) {
+			switch fl.Name {
+			case "line":
+				lineSet = true
+			case "col", "column":
+				colSet = true
+			}
+		})
+		if (lineSet && openLine < 1) || (colSet && openCol < 1) {
+			return uiUsage("--line 与 --col 须为正整数")
+		}
+		p, line, col := splitLocation(pos[0])
+		if lineSet {
+			if line > 0 {
+				return uiUsage("不能同时使用 path:line 与 --line")
+			}
+			line = openLine
+		}
+		if colSet {
+			if col > 0 {
+				return uiUsage("不能同时使用 path:line:col 与 --col")
+			}
+			if line <= 0 {
+				return uiUsage("--col 需要同时提供 --line 或 path:line")
+			}
+			col = openCol
+		}
 		abs, err := absPath(p)
 		if err != nil {
 			return err
 		}
 		method, params = "ui.open", uibus.OpenParams{Path: abs, Line: line, Column: col}
 	case "diff", "preview":
-		if len(pos) != 1 {
+		if len(pos) != 1 || pos[0] == "" {
 			return uiUsage("用法：argo ui %s <path>", cmd)
 		}
 		abs, err := absPath(pos[0])
@@ -335,6 +402,9 @@ func uiStatus(stdout io.Writer, asJSON bool) error {
 // uiMCP runs `loomd ui mcp`: the ui tools for an Agent's MCP client
 // (FT169-01). Every tool is the control method `loomd ui` itself calls.
 func uiMCP(args []string, stdout io.Writer) error {
+	if serviceHelpRequested(args) {
+		return flag.ErrHelp
+	}
 	printConfig := false
 	for _, a := range args {
 		if a != "--print-config" {
@@ -371,7 +441,7 @@ func uiMCP(args []string, stdout io.Writer) error {
 	return m.Serve(ctx, os.Stdin, stdout)
 }
 
-const uiMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自动注册这些工具（设置 › Agent › 为 Agent 自动注册界面工具）。
+const uiMCPConfig = `# 开启「设置 › Agent › 为 Agent 自动注册界面工具」后，Argo 启动 Claude Code / Codex 时会为该会话注册这些工具。
 # 其他启动方式可用下面的会话级参数；不会写入任何配置文件。
 # Claude Code：claude --mcp-config '<下一行>' …
 %s

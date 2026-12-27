@@ -29,3 +29,30 @@ test('a stale binary that was pruned says so', () => {
   assert.equal(row.state, '仍在旧版本（二进制已被删除）');
   assert.equal(row.build, '未知');
 });
+
+test('gaveUp component exposes one-click retry without duplicating error prefix', () => {
+  const rows = aboutRows([
+    { name: 'ptyd', label: '终端守护进程', pids: [8], build: '0.1.0', current: false, restart: 'idle', pending: false, gaveUp: true, error: '重启失败 3 次，已放弃：10 秒内没有退出' },
+    { name: 'supervise', label: '看护进程', pids: [7], build: '0.1.0', current: false, restart: 'idle', pending: false, gaveUp: true, error: '端口占用' },
+  ]);
+  assert.deepEqual(rows.map((r) => [r.title, r.state, r.action, r.gaveUp]), [
+    ['终端守护进程', '重启失败 3 次，已放弃：10 秒内没有退出', 'restart', true],
+    ['看护进程', '重启失败：端口占用', 'restart', true],
+  ]);
+});
+
+test('lossless hot-restart ptyd row distinguishes hot mode, active state, transient launch wait, and retry error backoff', () => {
+  const rows = aboutRows([
+    { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', why: '热交接升级终端守护进程，现有终端与 Agent 会话保持不断连' },
+    { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', pending: true, waiting: '' },
+    { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', pending: true, waiting: '有 1 个终端正在等待目录信任确认' },
+    { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', pending: true, error: '瞬态失败' },
+  ]);
+  assert.deepEqual(rows.map((r) => [r.state, r.action, r.restartMode, r.waiting, r.hasError]), [
+    ['仍在旧版本', 'restart', 'hot', false, false],
+    ['正在无损重启', 'cancel', 'hot', false, false],
+    ['等待就绪后重启：有 1 个终端正在等待目录信任确认', 'cancel', 'hot', true, false],
+    ['重启失败：瞬态失败', 'cancel', 'hot', false, true],
+  ]);
+});
+

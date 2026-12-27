@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/debate"
@@ -94,6 +93,7 @@ func (s *Server) debateAuthor(ws string, ref debateAuthorRef, peer int) (debate.
 		if err != nil {
 			return debate.Side{}, err
 		}
+		info = s.resolveExternalTerminal(info, ws)
 		if !info.Alive || info.WS != ws {
 			return debate.Side{}, invalid("这个终端不在这个工作区，或已退出")
 		}
@@ -454,28 +454,21 @@ func (s *Server) startReviewer(ctx context.Context, d debate.Debate) (debate.Sid
 	if err != nil {
 		return debate.Side{}, err
 	}
-	cwd, err := s.terminalCWD(d.WS, author.CWD)
+	info = s.resolveExternalTerminal(info, d.WS)
+	req := agentRequest{WS: d.WS, CWD: author.CWD, Profile: d.Reviewer.Profile, Context: info.Context, Cols: info.Cols, Rows: info.Rows, Autonomy: providers.AutonomyReadonly}
+	launch, err := s.resolveAgent(ctx, &req)
 	if err != nil {
+		var permission *launchPermissionError
+		if errors.As(err, &permission) {
+			return debate.Side{}, debateConflict("%s 无法限制为只读，不能作为审阅方：%s。请使用支持只读档的 CLI 配置", req.Profile, permission)
+		}
 		return debate.Side{}, err
 	}
-	p, err := findProfile(d.Reviewer.Profile)
-	if err != nil {
-		return debate.Side{}, err
+	p := launch.profile
+	started, err := s.startAgent(ctx, store.NewID(), false, req, launch)
+	if errors.Is(err, providers.ErrNotReadonly) {
+		return debate.Side{}, debateConflict("%s 的有效权限不是只读，请检查项目和 CLI 配置是否可读、是否含可写工具", p.Name)
 	}
-	if _, err := s.launchAutonomy(p, cwd, providers.AutonomyReadonly); err != nil {
-		return debate.Side{}, debateConflict("%s 无法限制为只读，不能作为审阅方：%s。请使用支持只读档的 CLI 配置", p.Name, err)
-	}
-	req := agentRequest{WS: d.WS, CWD: cwd, Profile: p.Name, Context: info.Context, Cols: info.Cols, Rows: info.Rows, Autonomy: providers.AutonomyReadonly}
-	p, cli, err := s.resolveAgent(&req)
-	if err != nil {
-		return debate.Side{}, err
-	}
-	env, _ := s.agentEnv(cwd)
-	permission := providers.LaunchPermission(model.Manifest{Profile: p, CWD: cwd, Autonomy: req.Autonomy}, env)
-	if permission.Level != providers.PermissionReadonly {
-		return debate.Side{}, debateConflict("%s 的有效权限不是只读（项目或 CLI 配置含可写工具）；请使用严格只读的 CLI 配置", p.Name)
-	}
-	started, err := s.startAgent(store.NewID(), false, req, p, cli)
 	if err != nil {
 		return debate.Side{}, err
 	}
@@ -488,7 +481,7 @@ func (s *Server) startReviewer(ctx context.Context, d debate.Debate) (debate.Sid
 		return debate.Side{}, err
 	}
 	origin := managedOrigin(man)
-	return debate.Side{Role: debate.RoleReviewer, Origin: origin, BindPending: !origin.Valid(), Session: origin.Session, Run: m.Run, Terminal: started.ID, Engine: p.Engine, Name: p.Name, Profile: p.Name, CWD: cwd, ReadOnly: true}, nil
+	return debate.Side{Role: debate.RoleReviewer, Origin: origin, BindPending: !origin.Valid(), Session: origin.Session, Run: m.Run, Terminal: started.ID, Engine: p.Engine, Name: p.Name, Profile: p.Name, CWD: req.CWD, ReadOnly: true}, nil
 }
 
 // setDebateStatus is pause and resume.

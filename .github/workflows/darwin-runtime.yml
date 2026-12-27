@@ -52,7 +52,6 @@ jobs:
           go test ./internal/control ./internal/channel -count=1
           go test ./internal/ptyd -count=1 -run 'Test(Peer|TerminalSurvivesClientsAndReplays|SocketPath)'
           go test ./internal/restore ./internal/mac -count=1
-          go test ./internal/vscode -count=1 -run 'Test(BridgeSocketIsPrivate|Install|Extract|ReapVerified|UnverifiedServer|Orphan|ServerRecord)'
           go test ./internal/hostres -count=1 -v -run '^TestDarwin'
       - name: Real local daemon, PTY and lifecycle
         run: go test ./cmd/loomd -count=1 -v -run 'Test(Local|IsServe|Stop|Start|Resolve|Recorded|TerminalsSurvive|Doctor|Restore|Production)'

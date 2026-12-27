@@ -3,14 +3,17 @@ package notify
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -685,7 +688,7 @@ func TestTaskDoneAndFailedTransitions(t *testing.T) {
 }
 
 // FT20-05: a task without a leader that ends its round with a question
-// sends task.question with the question; one with a leader keeps task.done.
+// sends only the blocked status to opted-in targets. A led task keeps task.done.
 func TestTaskQuestionWithoutALead(t *testing.T) {
 	f := newFake(t)
 	h := fakeHarness(t, f, nil)
@@ -700,7 +703,7 @@ func TestTaskQuestionWithoutALead(t *testing.T) {
 	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return append([]providers.TaskMeta(nil), tasks...), nil }
 	h.s.PollTasksOnce()
 	for i := range tasks {
-		tasks[i].Status = providers.TaskDone
+		tasks[i].Status, tasks[i].Outcome = providers.TaskDone, providers.OutcomeBlocked
 	}
 	h.s.PollTasksOnce()
 	got := map[string]string{}
@@ -708,29 +711,34 @@ func TestTaskQuestionWithoutALead(t *testing.T) {
 		c := waitOne(t, f.ch)
 		got[fmt.Sprint(c.raw["event"])] = fmt.Sprint(c.raw["title"]) + " | " + fmt.Sprint(c.raw["body"])
 	}
-	if q := got[EventTaskQuestion]; !strings.Contains(q, "夜间任务") || !strings.Contains(q, "在等你回答") || !strings.Contains(q, "要不要改公共接口？") || !strings.Contains(q, "task answer solo") {
+	if q := got[EventTaskQuestion]; !strings.Contains(q, "夜间任务") || !strings.Contains(q, "受阻") || strings.Contains(q, "要不要改公共接口？") || strings.Contains(q, "task answer") {
 		t.Fatalf("task.question: %q (all %v)", q, got)
 	}
 	if d := got[EventTaskDone]; !strings.Contains(d, "Lead 的任务") {
 		t.Fatalf("a led task keeps task.done: %v", got)
 	}
+	// A protocol error retains the question as evidence. A different
+	// question already got a reply before the next poll.
+	at := h.now().Add(time.Second)
+	tasks = append(tasks,
+		providers.TaskMeta{ID: "invalid", Status: providers.TaskDone, Finished: &at,
+			Outcome: providers.OutcomeProtocolError, Coordination: &providers.TaskCoordination{Messages: ask.Messages, Error: "invalid frame"}},
+		providers.TaskMeta{ID: "answered", Status: providers.TaskDone, Finished: &at, Outcome: providers.OutcomeBlocked, Coordination: ask},
+		providers.TaskMeta{ID: "reply", TaskID: "answered", Prev: "answered", Created: at, Status: providers.TaskQueued})
+	h.s.PollTasksOnce()
+	h.s.PollTasksOnce()
+	if c := waitOne(t, f.ch); c.raw["event"] != EventTaskDone || strings.Contains(fmt.Sprint(c.raw["body"]), "task answer") {
+		t.Fatalf("protocol error announced as a question: %s", c.body)
+	}
+	if total := h.s.History("", "", 0, time.Time{}).Total; total != 3 {
+		t.Fatalf("got %d notifications, want only solo, led and invalid", total)
+	}
 }
 
-// BG63-01: a target configured before task.question existed subscribed to
-// task.done; a lead-less task's question used to arrive as task.done, so it
-// must still arrive there after the upgrade.
-func TestTaskQuestionReachesTaskDoneTargets(t *testing.T) {
-	f := newFake(t)
-	h := fakeHarness(t, f, nil)
-	h.targets(t, "", target(f.url+"/hook", KindJSON, EventTaskDone))
-	ask := &providers.TaskCoordination{Messages: []providers.TaskMessage{{TaskFrame: providers.TaskFrame{Kind: "question", Question: &providers.TaskQuestion{Text: "改不改？", Blocking: true}}}}}
-	tasks := []providers.TaskMeta{{ID: "solo", Name: "夜间任务", Status: providers.TaskRunning, Coordination: ask}}
-	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return append([]providers.TaskMeta(nil), tasks...), nil }
-	h.s.PollTasksOnce()
-	tasks[0].Status = providers.TaskDone
-	h.s.PollTasksOnce()
-	if c := waitOne(t, f.ch); c.raw["event"] != EventTaskQuestion {
-		t.Fatalf("event %v", c.raw["event"])
+func TestBlockedTaskRequiresExplicitSubscription(t *testing.T) {
+	tgt := Target{Events: []string{EventTaskDone}}
+	if tgt.HasEvent(EventTaskQuestion) {
+		t.Fatal("completion-only target subscribed to worker questions")
 	}
 }
 
@@ -1093,6 +1101,12 @@ func TestFirstObservationAfterStartIsNotResent(t *testing.T) {
 	h.s.HandleAgentState("ws1", "run1", "waiting", h.now().Add(-time.Hour))
 	// Same for a run that was already in error.
 	h.s.HandleAgentState("ws1", "run2", "error", h.now().Add(-time.Hour))
+	// Restore can replay the prompt first and the failed runtime a poll later.
+	h.s.HandleAgentState("ws1", "restored", "working", h.now().Add(-2*time.Hour))
+	h.s.HandleAgentState("ws1", "restored", "error", h.now().Add(-time.Hour))
+	if got := h.s.History("", "", 0, time.Time{}).Total; got != 0 {
+		t.Fatalf("startup snapshots queued %d notifications, want 0", got)
+	}
 	waitNone(t, f.ch, 150*time.Millisecond)
 	if got := f.count(); got != 0 {
 		t.Fatalf("startup snapshot resent %d notifications, want 0", got)
@@ -1201,6 +1215,20 @@ func TestScheduledOriginTaskDoesNotSendTaskEvent(t *testing.T) {
 	h.s.opts.Tasks = func() ([]providers.TaskMeta, error) { return tasks, nil }
 	h.s.PollTasksOnce()
 	waitNone(t, f.ch, 150*time.Millisecond)
+}
+
+func TestRaceMessageKeepsSelectedWorkspace(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Service{opts: Options{
+		Now:           time.Now,
+		WorkspaceName: func(id string) string { return "default" },
+		WorkspaceOf:   func(string) (string, string) { return "first", "other" },
+	}}
+	s.cfg.PublicURL = "https://argo.example"
+	m, ok := s.raceMessage(providers.RaceTally{ID: "batch", WorkspaceID: "selected", Repo: "shared", Members: 2, Success: 2})
+	if !ok || m.WS != "selected" || m.URL != "https://argo.example/?ws=selected&race=batch" || !strings.Contains(m.Title, "default") {
+		t.Fatalf("race message: %+v", m)
+	}
 }
 
 // FT56-03: the members' completions merge into one summary that links to the
@@ -1350,15 +1378,15 @@ func TestOneCorruptTaskDoesNotStopNotifications(t *testing.T) {
 	}
 }
 
-// fakeAgentSource stands in for server.OnAgentState: it keeps the handler the
+// fakeAgentSource stands in for server.OnAgentNotification: it keeps the handler the
 // Service subscribes with, so a test can deliver the hub's snapshot.
 type fakeAgentSource struct {
 	mu      sync.Mutex
-	handler func(ws, run, state string, at time.Time)
+	handler func(ws, run, state string, at time.Time, evidence AgentStateEvidence)
 	subs    int
 }
 
-func (f *fakeAgentSource) OnAgentState(fn func(ws, run, state string, at time.Time)) func() {
+func (f *fakeAgentSource) OnAgentNotification(fn func(ws, run, state string, at time.Time, evidence AgentStateEvidence)) func() {
 	f.mu.Lock()
 	f.handler = fn
 	f.subs++
@@ -1370,7 +1398,7 @@ func (f *fakeAgentSource) deliver(ws, run, state string, at time.Time) {
 	f.mu.Lock()
 	fn := f.handler
 	f.mu.Unlock()
-	fn(ws, run, state, at)
+	fn(ws, run, state, at, AgentStateEvidence{})
 }
 
 // The Agent stream is only subscribed once a target exists. A daemon that ran
@@ -1512,8 +1540,8 @@ func TestPreview(t *testing.T) {
 		{"stuck bare", PreviewRequest{Kind: KindLark, Event: EventAgentStuck}, []string{"Argo · Agent 疑似卡住"}, []string{"示例工作区", "go test"}},
 		{"done body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventAgentDone}, []string{"示例工作区 · 修复登录页报错 做完了", "token=***"}, []string{"abc123"}},
 		{"task bare", PreviewRequest{Kind: KindJSON, Event: EventTaskDone}, []string{`"title": "Argo · 后台任务 完成了"`, `"body": ""`}, []string{"修复登录页报错"}},
-		{"task question bare", PreviewRequest{Kind: KindLark, Event: EventTaskQuestion}, []string{"Argo · 后台任务 在等你回答"}, []string{"修复登录页报错", "token", "abc123"}},
-		{"task question body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventTaskQuestion}, []string{`"event": "task.question"`, "Argo · 修复登录页报错 在等你回答", "token=***", "argo task answer task-example"}, []string{"示例工作区", "abc123"}},
+		{"task question bare", PreviewRequest{Kind: KindLark, Event: EventTaskQuestion}, []string{"Argo · 后台任务 受阻"}, []string{"修复登录页报错", "token", "abc123", "等你回答"}},
+		{"task question body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventTaskQuestion}, []string{`"event": "task.question"`, "Argo · 修复登录页报错 受阻"}, []string{"示例工作区", "abc123", "task answer", "等你回答"}},
 		{"scm result bare", PreviewRequest{Kind: KindLark, Event: EventSCMResult}, []string{"Argo · SCM example/app · fix-login 编译失败"}, []string{"1.0.0.1", "token", "abc123"}},
 		{"scm result body", PreviewRequest{Kind: KindJSON, IncludeBody: true, Event: EventSCMResult}, []string{`"event": "scm.result"`, "Argo · SCM example/app · fix-login 编译失败", "1.0.0.1：拉取 https://scm.example.com?token=*** 失败"}, []string{"abc123"}},
 		{"scm passed bare", PreviewRequest{Kind: KindLark, Event: EventSCMPassed}, []string{"Argo · SCM example/app · fix-login 编译通过"}, []string{"1.0.0.1", "："}},
@@ -1857,4 +1885,345 @@ func TestTaskSourceConvergesEndedRaceCheckWhenRunnerExitsWithoutTouchingMeta(t *
 	if activeAfter {
 		t.Fatal("settled race task remained in taskSrc.active")
 	}
+}
+
+func TestWebhookClientDoesNotFollowRedirects(t *testing.T) {
+	t.Run("default client rejects 301 and 302 without following GET or marking sent", func(t *testing.T) {
+		var destHits atomic.Int32
+		dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			destHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer dest.Close()
+
+		var status atomic.Int32
+		status.Store(http.StatusFound)
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, dest.URL+"/login", int(status.Load()))
+		}))
+		defer src.Close()
+
+		// Leave o.Client == nil to exercise notify.New's default client.
+		h := newHarness(t, func(o *Options) {
+			o.OutboxTTL = 80 * time.Millisecond
+			o.RetryDelays = []time.Duration{time.Millisecond}
+			o.MaxRetryDelay = 2 * time.Millisecond
+		})
+		view := h.targets(t, "", target(src.URL+"/hook", KindJSON, EventAgentQuestion))
+		id := view.Targets[0].ID
+
+		for _, code := range []int{http.StatusMovedPermanently, http.StatusFound} {
+			status.Store(int32(code))
+			res, err := h.s.Test(id)
+			if err == nil || res.OK || res.Status != code {
+				t.Fatalf("HTTP %d Test = (%+v, %v), want failure with status %d", code, res, err, code)
+			}
+			if destHits.Load() != 0 {
+				t.Fatalf("HTTP %d followed redirect to destination (%d hits)", code, destHits.Load())
+			}
+		}
+
+		// Outbox delivery must never mark a redirected POST as sent.
+		status.Store(http.StatusFound)
+		h.s.HandleAgentState("ws1", "run-redir", "working", h.now())
+		h.s.HandleAgentState("ws1", "run-redir", "waiting", h.now())
+		h.advanceUntil(t, "重定向投递超时失败", func() bool {
+			return len(h.s.History("", outboxFailed, 0, time.Time{}).Records) == 1
+		})
+		if sent := h.s.History("", outboxSent, 0, time.Time{}).Records; len(sent) != 0 {
+			t.Fatalf("redirected outbox delivery marked sent: %+v", sent)
+		}
+		if failed := h.s.History("", outboxFailed, 0, time.Time{}).Records; len(failed) != 1 || failed[0].StatusCode != http.StatusFound {
+			t.Fatalf("failed record = %+v, want status 302", failed)
+		}
+		if destHits.Load() != 0 {
+			t.Fatalf("outbox delivery followed redirect (%d hits)", destHits.Load())
+		}
+	})
+
+	t.Run("custom TLS client rejects 307 and 308 HTTPS-to-HTTP downgrade without mutating caller", func(t *testing.T) {
+		var destHits atomic.Int32
+		plainDest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			destHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok"}`))
+		}))
+		defer plainDest.Close()
+
+		var status atomic.Int32
+		status.Store(http.StatusTemporaryRedirect)
+		tlsSrc := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", plainDest.URL+"/steal")
+			w.WriteHeader(int(status.Load()))
+		}))
+		defer tlsSrc.Close()
+
+		callerClient := tlsSrc.Client()
+		if callerClient.CheckRedirect != nil {
+			t.Fatal("expected httptest TLS client to start with nil CheckRedirect")
+		}
+		h := newHarness(t, func(o *Options) {
+			o.Client = callerClient
+			o.OutboxTTL = 80 * time.Millisecond
+			o.RetryDelays = []time.Duration{time.Millisecond}
+			o.MaxRetryDelay = 2 * time.Millisecond
+		})
+		if callerClient.CheckRedirect != nil {
+			t.Fatal("notify.New mutated caller's *http.Client.CheckRedirect")
+		}
+
+		view := h.targets(t, "",
+			TargetRequest{
+				Name: "飞书", Kind: KindLark, URL: tlsSrc.URL + "/open-apis/bot/v2/hook/tok",
+				Secret: ptr("signing-secret"), Events: []string{EventAgentQuestion},
+				IncludeBody: ptr(true), OnlyWhenAway: ptr(false), Enabled: ptr(true),
+			},
+			target(tlsSrc.URL+"/hook", KindJSON, EventAgentQuestion),
+		)
+
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			status.Store(int32(code))
+			for _, tgt := range view.Targets {
+				res, err := h.s.Test(tgt.ID)
+				if err == nil || res.OK || res.Status != code {
+					t.Fatalf("kind=%s HTTP %d Test = (%+v, %v), want failure with status %d", tgt.Kind, code, res, err, code)
+				}
+			}
+			if destHits.Load() != 0 {
+				t.Fatalf("HTTP %d downgraded HTTPS POST to plaintext HTTP (%d hits)", code, destHits.Load())
+			}
+		}
+
+		status.Store(http.StatusTemporaryRedirect)
+		h.s.HandleAgentState("ws1", "run-downgrade", "working", h.now())
+		h.s.HandleAgentState("ws1", "run-downgrade", "waiting", h.now())
+		h.advanceUntil(t, "307 投递超时失败", func() bool {
+			return len(h.s.History("", outboxFailed, 0, time.Time{}).Records) == 2
+		})
+		if sent := h.s.History("", outboxSent, 0, time.Time{}).Records; len(sent) != 0 {
+			t.Fatalf("307 outbox delivery marked sent: %+v", sent)
+		}
+		if destHits.Load() != 0 {
+			t.Fatalf("307 outbox delivery hit plaintext destination (%d hits)", destHits.Load())
+		}
+	})
+}
+
+func TestWebhookErrorResponsesScrubCredentialsAcrossOutputs(t *testing.T) {
+	const (
+		customPath    = "/custom-hook/path-secret-999"
+		botToken      = "secret-bot-token-xyz"
+		querySecret   = "qsec_short_42"
+		signingSecret = "sign-secret-short"
+		bearerSecret  = "abcdefghijklmnopqrstuvwxyz123456"
+	)
+
+	assertNoLeaks := func(t *testing.T, label, text string, forbidden []string) {
+		t.Helper()
+		for _, bad := range forbidden {
+			if strings.Contains(text, bad) {
+				t.Fatalf("%s leaked %q in: %q", label, bad, text)
+			}
+		}
+	}
+
+	t.Run("KindJSON scrubs path, query, full URL, secret, ANSI-split path, and Bearer past clip boundary", func(t *testing.T) {
+		var bodyText atomic.Value
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(bodyText.Load().(string)))
+		}))
+		defer srv.Close()
+
+		fullURL := srv.URL + customPath + "?sig=" + querySecret
+		bodyText.Store("Cannot POST \x1b[31m/custom-hook/\x1b[0mpath-secret-999 url=" + fullURL + " q=sig=" + querySecret + " sec=" + signingSecret)
+
+		h := newHarness(t, func(o *Options) {
+			o.Client = srv.Client()
+			o.OutboxTTL = 20 * time.Millisecond
+			o.RetryDelays = []time.Duration{time.Millisecond}
+			o.MaxRetryDelay = time.Millisecond
+		})
+		view := h.targets(t, "", TargetRequest{
+			Name: "通用钩子", Kind: KindJSON, URL: fullURL, Secret: ptr(signingSecret),
+			Events: []string{EventAgentQuestion}, IncludeBody: ptr(true), OnlyWhenAway: ptr(false), Enabled: ptr(true),
+		})
+		id := view.Targets[0].ID
+
+		forbidden := []string{
+			"path-secret-999",
+			customPath,
+			querySecret,
+			signingSecret,
+			bearerSecret,
+			"Bearer abc",
+		}
+
+		// 1) Synchronous Test() and consecutive failures to trigger HealthWarnings().
+		for i := 0; i < FailWarnAfter; i++ {
+			res, err := h.s.Test(id)
+			if err == nil || res.OK {
+				t.Fatalf("attempt %d: expected failure, got (%+v, %v)", i, res, err)
+			}
+			assertNoLeaks(t, "Test().Reason", res.Reason, forbidden)
+			assertNoLeaks(t, "Test() err", err.Error(), forbidden)
+		}
+
+		// 2) Mask-before-clip: Bearer token straddling the 200-rune clip boundary must be fully masked before clipping.
+		bodyText.Store(strings.Repeat("a", 190) + " Bearer " + bearerSecret)
+		res, err := h.s.Test(id)
+		if err == nil || res.OK {
+			t.Fatalf("clip boundary Test = (%+v, %v), want failure", res, err)
+		}
+		assertNoLeaks(t, "clip-boundary Test().Reason", res.Reason, forbidden)
+		if !strings.Contains(res.Reason, "Bearer ***") {
+			t.Fatalf("expected masked Bearer in clipped reason: %q", res.Reason)
+		}
+
+		// 3) Outbox delivery, History(), Status(), HealthWarnings(), and SendDigest() + logs.
+		bodyText.Store("Cannot POST " + customPath + "?sig=" + querySecret + " sec=" + signingSecret + " Bearer " + bearerSecret)
+		h.s.HandleAgentState("ws1", "run-json-err", "working", h.now())
+		h.s.HandleAgentState("ws1", "run-json-err", "waiting", h.now())
+		h.advanceUntil(t, "outbox 记录失败", func() bool {
+			return len(h.s.History("", outboxFailed, 0, time.Time{}).Records) == 1
+		})
+
+		digestRes := h.s.SendDigest([]string{id}, DigestMessage{Title: "日报", Markdown: "m", Plain: "p"})
+		if len(digestRes) != 1 || digestRes[0].OK {
+			t.Fatalf("SendDigest = %+v, want failure", digestRes)
+		}
+		assertNoLeaks(t, "SendDigest().Error", digestRes[0].Error, forbidden)
+		assertNoLeaks(t, "logs", h.logsString(), forbidden)
+
+		outboxBytes, err := os.ReadFile(h.s.opts.OutboxFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoLeaks(t, "notify-outbox.json", string(outboxBytes), forbidden)
+
+		histJSON, _ := json.Marshal(h.s.History("", "", 0, time.Time{}))
+		assertNoLeaks(t, "History()", string(histJSON), forbidden)
+
+		statusJSON, _ := json.Marshal(h.s.Status())
+		assertNoLeaks(t, "Status()", string(statusJSON), forbidden)
+
+		warnings := h.s.HealthWarnings()
+		if len(warnings) != 1 {
+			t.Fatalf("HealthWarnings() = %+v, want 1", warnings)
+		}
+		assertNoLeaks(t, "HealthWarnings()", warnings[0].Message, forbidden)
+	})
+
+	t.Run("KindLark scrubs r.Msg for code!=0 and JSON body for non-2xx without code", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "non-zero code echoes path, query, and secret in msg",
+				status: http.StatusOK,
+				body:   fmt.Sprintf(`{"code":19021,"msg":"bad hook /open-apis/bot/v2/hook/%s?k=%s secret=%s"}`, botToken, querySecret, signingSecret),
+			},
+			{
+				name:   "non-2xx JSON without code echoes path, query, and secret",
+				status: http.StatusNotFound,
+				body:   fmt.Sprintf(`{"error":"Cannot POST /open-apis/bot/v2/hook/%s?k=%s","secret":%q}`, botToken, querySecret, signingSecret),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				h := newHarness(t, func(o *Options) {
+					o.Client = srv.Client()
+					o.OutboxTTL = 20 * time.Millisecond
+					o.RetryDelays = []time.Duration{time.Millisecond}
+					o.MaxRetryDelay = time.Millisecond
+				})
+				fullURL := srv.URL + "/open-apis/bot/v2/hook/" + botToken + "?k=" + querySecret
+				view := h.targets(t, "", TargetRequest{
+					Name: "飞书", Kind: KindLark, URL: fullURL, Secret: ptr(signingSecret),
+					Events: []string{EventAgentQuestion}, IncludeBody: ptr(true), OnlyWhenAway: ptr(false), Enabled: ptr(true),
+				})
+				id := view.Targets[0].ID
+
+				forbidden := []string{botToken, querySecret, signingSecret}
+
+				for i := 0; i < FailWarnAfter; i++ {
+					res, err := h.s.Test(id)
+					if err == nil || res.OK {
+						t.Fatalf("attempt %d: expected failure, got (%+v, %v)", i, res, err)
+					}
+					assertNoLeaks(t, "Test().Reason", res.Reason, forbidden)
+				}
+
+				h.s.HandleAgentState("ws1", "run-lark-err", "working", h.now())
+				h.s.HandleAgentState("ws1", "run-lark-err", "waiting", h.now())
+				h.advanceUntil(t, "飞书 outbox 失败", func() bool {
+					return len(h.s.History("", outboxFailed, 0, time.Time{}).Records) == 1
+				})
+
+				digestRes := h.s.SendDigest([]string{id}, DigestMessage{Title: "日报", Markdown: "m", Plain: "p"})
+				if len(digestRes) != 1 || digestRes[0].OK {
+					t.Fatalf("SendDigest = %+v, want failure", digestRes)
+				}
+				assertNoLeaks(t, "SendDigest().Error", digestRes[0].Error, forbidden)
+				assertNoLeaks(t, "logs", h.logsString(), forbidden)
+
+				outboxBytes, err := os.ReadFile(h.s.opts.OutboxFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertNoLeaks(t, "notify-outbox.json", string(outboxBytes), forbidden)
+
+				histJSON, _ := json.Marshal(h.s.History("", "", 0, time.Time{}))
+				assertNoLeaks(t, "History()", string(histJSON), forbidden)
+
+				statusJSON, _ := json.Marshal(h.s.Status())
+				assertNoLeaks(t, "Status()", string(statusJSON), forbidden)
+
+				warnings := h.s.HealthWarnings()
+				if len(warnings) != 1 {
+					t.Fatalf("HealthWarnings() = %+v, want 1", warnings)
+				}
+				assertNoLeaks(t, "HealthWarnings()", warnings[0].Message, forbidden)
+			})
+		}
+	})
+
+	t.Run("sanitizeErr and scrubTargetText scrub nested url.Error, userinfo, and encoded queries", func(t *testing.T) {
+		tgt := Target{
+			URL:    "https://hooks.example.com/custom-hook/path-secret-999?a=1&s=" + querySecret,
+			Secret: signingSecret,
+		}
+		redirURL := "https://botuser:redirpass99@redir.example.com/redir-hook/rtok88?x=1&r=rsec77"
+		nested := &url.Error{
+			Op:  "Post",
+			URL: redirURL,
+			Err: errors.New("failed on " + redirURL + " path=/custom-hook/path-secret-999 sec=" + signingSecret + " pass=redirpass99 Bearer " + bearerSecret),
+		}
+		got := sanitizeErr(nested, tgt)
+		assertNoLeaks(t, "sanitizeErr", got, []string{
+			"path-secret-999",
+			querySecret,
+			signingSecret,
+			"redirpass99",
+			"rtok88",
+			"rsec77",
+			bearerSecret,
+		})
+		if !strings.Contains(got, "https://redir.example.com/…") {
+			t.Fatalf("expected redacted host in sanitizeErr output: %q", got)
+		}
+
+		// JSON-escaped \/ paths, & JSON queries, and &amp; HTML queries are also scrubbed.
+		jsonBody := `{"err":"\/custom-hook\/path-secret-999?a=1` + "\\u0026" + `s=` + querySecret + `","html":"a=1&amp;s=` + querySecret + `"}`
+		scrubbed := scrubTargetText(jsonBody, tgt)
+		assertNoLeaks(t, "scrubTargetText encoded", scrubbed, []string{"path-secret-999", querySecret})
+	})
 }

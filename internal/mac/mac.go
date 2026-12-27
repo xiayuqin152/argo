@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -167,6 +168,7 @@ type Reply struct {
 	Result     json.RawMessage `json:"result"`
 	Effect     string          `json:"effect,omitempty"`
 	Escalation string          `json:"escalation,omitempty"`
+	hostEpoch  uint64
 }
 
 // Caller identifies who ran `loomd mac` (for the Mac's audit log).
@@ -202,11 +204,23 @@ type Options struct {
 type Hub struct {
 	opts Options
 
-	mu     sync.Mutex
-	host   *host
-	subs   map[*sub]struct{}
-	nextID int64
-	closed bool
+	// cbMu guards the ordered per-Hub callback queue and on-demand worker that
+	// serializes HostChanged, ChannelStats, and RevokeChannels off serveHost's
+	// WebSocket read goroutine. Never nest cbMu and mu.
+	cbMu          sync.Mutex
+	cbQueue       []hostCallback
+	cbRunning     bool
+	cbClosed      bool
+	cbDone        chan struct{}
+	cbActiveEpoch atomic.Uint64
+
+	mu        sync.Mutex
+	host      *host
+	lastHost  *host
+	hostEpoch uint64
+	subs      map[*sub]struct{}
+	nextID   int64
+	closed   bool
 	// inflight is every Agent call that started and has not ended, by its
 	// activity id: a page or host that connects meanwhile gets it first.
 	inflight map[int64]inflightActivity
@@ -266,6 +280,7 @@ func (h *Hub) Close() {
 	for s := range subs {
 		s.stop()
 	}
+	h.closeCallbacks()
 }
 
 // Do validates and runs one op for caller.
@@ -323,20 +338,38 @@ func (h *Hub) Request(ctx context.Context, op string, args any) error {
 }
 
 func (h *Hub) RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error) {
+	res, _, err := h.RequestEpoch(ctx, op, args)
+	return res, err
+}
+
+func (h *Hub) RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error) {
 	b, err := json.Marshal(args)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	caller := control.CallerFromContext(ctx)
 	reply, err := h.call(ctx, op, m, Caller{Run: caller.Run, Terminal: caller.Terminal}, ForegroundWait)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return reply.Result, nil
+	return reply.Result, reply.hostEpoch, nil
+}
+
+func (h *Hub) CurrentHostEpoch() (uint64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.host == nil {
+		return h.hostEpoch, false
+	}
+	return h.host.epoch, true
+}
+
+func (h *Hub) ActiveCallbackEpoch() uint64 {
+	return h.cbActiveEpoch.Load()
 }
 
 // CheckArgs decodes the params of op and checks every argument.

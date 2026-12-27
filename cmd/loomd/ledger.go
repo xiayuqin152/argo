@@ -60,17 +60,49 @@ func ledgerCommand(args []string) error {
 }
 
 func ledgerRunIdentity(explicit string) (string, error) {
-	run := os.Getenv("LOOM_RUN_ID")
-	if run != "" && explicit != "" && run != explicit {
+	claimed := os.Getenv("LOOM_RUN_ID")
+	pid := os.Getpid()
+
+	// Background workers (including same-team, readonly, and L3 workers) are
+	// not Leads and may never read or mutate any run's requirement ledger.
+	task, err := providers.TaskCallerOf(pid)
+	if err != nil {
+		return "", err
+	}
+	if task != nil {
+		return "", fmt.Errorf("background task %s cannot access or modify a team run's requirement ledger", task.ID)
+	}
+
+	if claimed != "" && explicit != "" && claimed != explicit {
 		return "", usageError(errors.New("--run cannot override the current LOOM_RUN_ID"))
 	}
-	if explicit != "" {
-		return explicit, nil
+
+	// Interactive Agent callers are strictly bound to their own exact run:
+	// ledgers are per-run (resumed Leads get their own copy via ledger.Carry),
+	// so passing another or predecessor run must refuse rather than redirect.
+	peerRun, err := providers.AgentRunFromPeerReadOnly(pid)
+	if err != nil {
+		return "", err
 	}
-	if run == "" {
+	if peerRun != "" {
+		if explicit != "" && explicit != peerRun {
+			return "", fmt.Errorf("run %q does not match the calling agent run %q", explicit, peerRun)
+		}
+		if claimed != "" && claimed != peerRun {
+			return "", fmt.Errorf("LOOM_RUN_ID=%s does not match the calling agent run %q", claimed, peerRun)
+		}
+		return peerRun, nil
+	}
+
+	// Unaffiliated user terminals must select a run via --run; an environment
+	// claim alone is never evidence of run membership.
+	if claimed != "" {
+		return "", fmt.Errorf("LOOM_RUN_ID=%s does not belong to the calling process; use --run from a user terminal", claimed)
+	}
+	if explicit == "" {
 		return "", usageError(errors.New("需要 LOOM_RUN_ID 或 --run 指定团队 run"))
 	}
-	return run, nil
+	return explicit, nil
 }
 
 // syncLedgerFromNative reuses the native user-turn parser: no second

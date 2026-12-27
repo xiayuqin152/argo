@@ -239,7 +239,7 @@ func TestSlowBusinessResponseKeepsLeafStatus(t *testing.T) {
 	for _, tc := range []struct{ method, path string }{
 		{"GET", "ext/scm/state?since=1"}, {"GET", "ext/scm/resolve"}, {"GET", "ext/psm"},
 		{"GET", "ext/mr/search"}, {"GET", "ext/tracker/item"}, {"GET", "review/files"}, {"GET", "review/grep"},
-		{"GET", "vscode/url"}, {"GET", "git/status"}, {"GET", "worktrees"}, {"GET", "browse"}, {"GET", "stat"},
+		{"GET", "git/status"}, {"GET", "worktrees"}, {"GET", "browse"}, {"GET", "stat"},
 		{"GET", "restore"}, {"GET", "doctor"}, {"GET", "digest"}, {"GET", "host/resources"}, {"GET", "sessions"}, {"GET", "roles"},
 		{"GET", "attention"}, {"GET", "artifact"}, {"GET", "artifacts"}, {"GET", "image"}, {"GET", "download"},
 		{"GET", "terminals"}, {"GET", "agents"}, {"GET", "tasks/t1/transcript"}, {"GET", "checkpoints/c1"},
@@ -302,24 +302,6 @@ func TestSlowUploadAndHandshake(t *testing.T) {
 	}
 	if _, b, err := c.Read(h.ctx); err != nil || string(b) != "after delayed handshake" {
 		t.Fatalf("delayed handshake interrupted: %q %v", b, err)
-	}
-}
-
-func TestSlowEditorColdStart(t *testing.T) {
-	h := newHarness(t, Options{Timeout: 40 * time.Millisecond})
-	h.bindLocal()
-	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-time.After(100 * time.Millisecond):
-			io.WriteString(w, "editor after cold start")
-		case <-r.Context().Done():
-		}
-	})
-	h.bind(hostA, a.URL, tokenA)
-	ed := h.openEditor(hostA)
-	resp, body := h.request("GET", ed.Editor.Origin+"/vscode/", editorHeader(ed, ""))
-	if resp.StatusCode != 200 || string(body) != "editor after cold start" {
-		t.Fatalf("editor cold start hit proxy deadline: %d %q", resp.StatusCode, body)
 	}
 }
 

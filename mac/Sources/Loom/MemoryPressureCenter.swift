@@ -10,6 +10,7 @@ import LoomKit
 @MainActor
 final class MemoryPressureCenter {
     static let shared = MemoryPressureCenter()
+    static let watchdogPressureNotification = Notification.Name("Argo.MemoryPressure.watchdog")
     private var gate = MemoryPressureGate(mode: PerformanceModeCenter.shared.mode)
     private var criticalTimer: Timer?
     var level: MemoryPressureLevel { gate.effectiveLevel }
@@ -47,6 +48,9 @@ final class MemoryPressureCenter {
     }
 
     private func changed(_ next: MemoryPressureLevel) {
+        if next == .warning || next == .critical {
+            NotificationCenter.default.post(name: Self.watchdogPressureNotification, object: nil, userInfo: ["level": next])
+        }
         apply(gate.receive(next))
     }
 

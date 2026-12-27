@@ -985,8 +985,8 @@ async function runEngine(pw, engine) {
       // focus must move there (both engines). This is the real cold path — the
       // catalog is neither prewarmed nor hidden behind an always-cached page.
       await ev(`(async () => {
-        const { rememberProfiles } = await import('/js/profiles-cache.js');
-        rememberProfiles([]);
+        const { forgetProfiles } = await import('/js/profiles-cache.js');
+        forgetProfiles(__loom.activeHostID());
         localStorage.removeItem('loom.agent.profiles.' + __loom.app.pageHostName);
         localStorage.removeItem('loom.agent.profiles.wk-fixture');
         __loom.app.profiles = [];

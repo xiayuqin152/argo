@@ -17,7 +17,7 @@ const domSource = between(util, 'export function h(', '// put(').replace('export
 const chatMethods = between(chatSource, '  sessionContext()', '  resetSessionActions()')
   + between(chatSource, '  holdControlFocus(', '  cancelRead()')
   + between(chatSource, '  canRender()', '  schedulePoll()');
-const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace('export class', 'class');
+const navigationSource = read('agent-chat-navigation').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const flush = () => new Promise(setImmediate);
 const page = (identity, items = [], start = 0, end = 100, newer = false) => ({ identity, items, start, end, newer });
 const message = (id, offset = 0) => ({ id, offset, text: id, role: 'user', type: 'message' });
@@ -67,6 +67,32 @@ function fixture(t) {
   return { ...dom, n, chat, calls, locations, focused, timers, retry, fail, succeed, openFailure, pollCalls: () => pollCalls,
     runTimer: () => { assert.equal(timers.size, 1); const [id, fn] = [...timers][0]; timers.delete(id); fn(); } };
 }
+
+test('session search shows my recent questions on open and after clearing a search', async t => {
+  const f = fixture(t), { chat, n, calls, document } = f;
+  chat.sessionMode = true;
+  chat.input.focus();
+  n.open();
+  assert.deepEqual(calls[0].q, { session: 'native-one', role: 'user' });
+  assert.equal(document.activeElement, n.query);
+  n.query.value = ' startup ';
+  f.dispatch(n.query, 'input');
+  assert.ok(calls[0].signal.aborted);
+  f.runTimer();
+  assert.deepEqual(calls[1].q, { session: 'native-one', q: 'startup' });
+  await f.succeed(1, page(chat.identity, [message('startup')]));
+  await f.succeed(0, page(chat.identity, [message('old')]));
+  assert.equal(n.rows.children[0].dataset.id, 'startup');
+  n.query.value = '';
+  f.dispatch(n.query, 'input');
+  f.runTimer();
+  assert.deepEqual(calls[2].q, calls[0].q);
+  await f.succeed(2);
+  assert.match(n.status.textContent, /提问目录/);
+  n.close(true);
+  assert.equal(document.activeElement, chat.input);
+  assert.equal(chat.input.value, 'unsent composer draft');
+});
 
 test('first search failure has a visible retry; click succeeds with exact parameters and preserved input', async t => {
   const f = fixture(t), button = await f.openFailure(), { n, chat, calls } = f;
@@ -168,6 +194,25 @@ test('a cancelled retry cannot restore an error or replace a newer query result'
   assert.equal(f.chat.identity.session, 'native-one'); assert.equal(f.n.query.value, 'current query');
   assert.equal(f.n.rows.children[0].dataset.id, 'current result'); assert.equal(f.n.loading, false);
   assert.equal(f.pollCalls(), 0); assert.equal(f.document.activeElement, f.n.query);
+});
+
+test('an older page with the same native ID but a different source invalidates the old search scope', async t => {
+  const f = fixture(t), { n, chat } = f, reasons = [], identity = chat.identity;
+  chat.source = 'source-home-A';
+  chat.invalidateSession = reason => { reasons.push(reason); chat.identity = null; chat.source = ''; n.reset(); };
+  n.query.value = 'needle'; n.open('search');
+  await f.succeed(0, { ...page(identity, [message('from-home-A', 100)], 100, 200, true), source: 'source-home-A' });
+  assert.equal(n.rows.children[0].dataset.id, 'from-home-A');
+  n.older.click();
+  assert.deepEqual(f.calls[1].q, { session: 'native-one', q: 'needle', before: 100 });
+  await f.succeed(1, { ...page(identity, [message('from-home-B')], 0, 100, true), source: 'source-home-B' });
+  assert.deepEqual(reasons, ['session']);
+  assert.equal(chat.identity, null);
+  assert.equal(n.window.items.length, 0);
+  assert.equal(n.rows.children.length, 0);
+  assert.equal(n.panel.hidden, true);
+  assert.equal(f.pollCalls(), 1);
+  assert.equal(f.locations.length, 0);
 });
 
 test('search and outline buttons toggle close when active, arrow keys traverse results, and status.dataset.error tracks failure state', async t => {

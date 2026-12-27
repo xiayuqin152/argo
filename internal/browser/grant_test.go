@@ -3,12 +3,15 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
 
@@ -28,11 +31,8 @@ func (f *fakeHost) readMap(kind string) map[string]any {
 	}
 }
 
-// readGrantState waits for the transition to active/inactive. The command and
-// its grant's grantState are written by different goroutines, so a command
-// frame can arrive first and leave that grantState in the socket; matching
-// only the frame type would consume the stale one and race the next request
-// against a revoke that has not been processed yet.
+// readGrantState waits for the requested transition when the peer may still
+// have unread state frames from an earlier grant or revoke.
 func (f *fakeHost) readGrantState(active bool) map[string]any {
 	f.t.Helper()
 	for {
@@ -68,6 +68,127 @@ func grantEnv(t *testing.T) (*brokerEnv, *fakeHost) {
 	return e, f
 }
 
+// A one-connection listener for the HTTP upgrade over net.Pipe. The peer can
+// hold a host write in flight by leaving its frame unread.
+type grantPipeListener struct {
+	conn net.Conn
+	done chan struct{}
+}
+
+func (l *grantPipeListener) Accept() (net.Conn, error) {
+	if l.conn != nil {
+		conn := l.conn
+		l.conn = nil
+		return conn, nil
+	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *grantPipeListener) Close() error {
+	close(l.done)
+	return nil
+}
+
+func (l *grantPipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "grant.test", Net: "pipe"} }
+
+func grantPipeEnv(t *testing.T) (*brokerEnv, *fakeHost) {
+	t.Helper()
+	return grantPipeEnvWith(t, nil)
+}
+
+func grantPipeEnvWith(t *testing.T, tune func(*Options)) (*brokerEnv, *fakeHost) {
+	t.Helper()
+	opts := Options{
+		Layout: Layout{State: t.TempDir()},
+		Workspace: func(ws string) error {
+			if ws == "w1" || ws == "w2" {
+				return nil
+			}
+			return context.Canceled
+		},
+		Token:         func() string { return brokerToken },
+		Describe:      func(c Caller) string { return "Claude · 修复登录 " + c.Run },
+		WorkspaceName: func(ws string) string { return "项目-" + ws },
+	}
+	if tune != nil {
+		tune(&opts)
+	}
+	h, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	e := &brokerEnv{h: h}
+	return e, e.dialPipe(t)
+}
+
+func serveBrowserPipe(t *testing.T, handler http.Handler) net.Conn {
+	t.Helper()
+	peer, backend := net.Pipe()
+	listener := &grantPipeListener{conn: backend, done: make(chan struct{})}
+	server := &http.Server{Handler: handler}
+	go server.Serve(listener)
+	t.Cleanup(func() {
+		_ = peer.Close()
+		_ = backend.Close()
+		_ = server.Close()
+	})
+	return peer
+}
+
+func pipeHTTPClient(peer net.Conn) *http.Client {
+	return &http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return peer, nil }}}
+}
+
+func (e *brokerEnv) dialPipe(t *testing.T) *fakeHost {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws://grant.test/", &websocket.DialOptions{
+		HTTPClient: pipeHTTPClient(serveBrowserPipe(t, http.HandlerFunc(e.h.serveHost))),
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + brokerToken}, "Origin": {"http://grant.test"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	f := &fakeHost{t: t, conn: conn}
+	hello := f.read()
+	if hello.Type != "hello" || hello.Epoch == "" {
+		t.Fatalf("hello: %+v", hello)
+	}
+	f.epoch, f.rev = hello.Epoch, hello.Revision
+	e.waitReady(t, f)
+	return f
+}
+
+func grantWithoutReadingState(t *testing.T, h *Hub, f *fakeHost) {
+	t.Helper()
+	f.send(map[string]any{"type": "grant", "token": "g_test", "workspace": "w1"})
+	waitCond(t, "host records the grant", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.host != nil && h.host.grant != nil
+	})
+}
+
+func allowGrantWhilePeerIsNotReading(t *testing.T, h *Hub, f *fakeHost) {
+	t.Helper()
+	h.mu.Lock()
+	req := h.grantReqs["w1"]
+	h.mu.Unlock()
+	if req == nil {
+		t.Fatal("open request is missing")
+	}
+	grantWithoutReadingState(t, h, f)
+	select {
+	case <-req.done:
+		t.Fatal("open waiter released before grantState was delivered")
+	default:
+	}
+}
+
 var openArgs = json.RawMessage(`{"url":"https://example.com/"}`)
 
 func agents(m map[string]any) []string {
@@ -81,7 +202,7 @@ func agents(m map[string]any) []string {
 
 func TestGrantRequestAllowRunsTheCommand(t *testing.T) {
 	t.Parallel()
-	e, f := grantEnv(t)
+	e, f := grantPipeEnv(t)
 	res := e.doAsync(mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs, GrantWaitMS: 5000})
 	req := f.readMap("grantRequest")
 	if req["id"] != "q1" || req["workspace"] != "w1" || req["workspaceName"] != "项目-w1" || req["current"] != "" ||
@@ -91,23 +212,104 @@ func TestGrantRequestAllowRunsTheCommand(t *testing.T) {
 	select {
 	case r := <-res:
 		t.Fatalf("returned before the user answered: %+v", r)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
-	// The native user allows: an ordinary grant for this connection.
-	f.send(map[string]any{"type": "grant", "token": "g_test", "workspace": "w1"})
-	cmd := f.nextCommand()
+	allowGrantWhilePeerIsNotReading(t, e.h, f)
+	if first := f.read(); first.Type != "grantState" || !first.Active || first.Token != "g_test" {
+		t.Fatalf("first frame after approval: %+v", first)
+	}
+	var cmd hostMessage
+	for cancelled := false; cmd.Type == "" || !cancelled; {
+		m := f.read()
+		switch m.Type {
+		case "command":
+			cmd = m
+		case "grantRequestCancel":
+			cancelled = true
+		}
+	}
 	if cmd.Op != "open" {
 		t.Fatalf("command %+v", cmd)
 	}
 	f.reply(f.commandID(cmd), map[string]any{"tabState": map[string]any{"url": "https://example.com/", "title": "Example", "seq": 1}})
+	f.readType("catalog")
 	if r := <-res; r.err != nil {
 		t.Fatal(r.err)
 	}
 }
 
+func TestGrantStatePrecedesOpenWithoutGrantWait(t *testing.T) {
+	t.Parallel()
+	e, f := grantPipeEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resume := make(chan struct{})
+	queued := &hostQueueContext{Context: ctx, at: 1, entered: make(chan struct{}), resume: resume}
+	res := make(chan error, 1)
+	func() {
+		defer close(resume)
+		// Pause the grant handler after recording the grant but before its write.
+		e.h.auditSaveMu.Lock()
+		defer e.h.auditSaveMu.Unlock()
+		grantWithoutReadingState(t, e.h, f)
+		go func() {
+			_, err := e.h.Do(queued, mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs})
+			res <- err
+		}()
+		select {
+		case <-queued.entered:
+		case <-ctx.Done():
+			t.Fatal("open did not reach the send path")
+		}
+		e.h.mu.Lock()
+		hs := e.h.host
+		e.h.mu.Unlock()
+		if len(hs.outMu.gate) == 0 {
+			t.Fatal("the grant does not hold the outbound lock while open is ready to send")
+		}
+	}()
+	if first := f.read(); first.Type != "grantState" || !first.Active {
+		t.Fatalf("first frame after approval: %+v", first)
+	}
+	cmd := f.nextCommand()
+	f.reply(f.commandID(cmd), map[string]any{"tabState": map[string]any{"url": "https://example.com/", "seq": 1}})
+	f.readType("catalog")
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGrantStateWriteFailureFailsQueuedOpen(t *testing.T) {
+	t.Parallel()
+	e, f := grantPipeEnv(t)
+	grantWithoutReadingState(t, e.h, f)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	queued := &hostQueueContext{Context: ctx, at: 1, entered: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		_, err := e.h.Do(queued, mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs})
+		result <- err
+	}()
+	select {
+	case <-queued.entered:
+	case <-ctx.Done():
+		t.Fatal("open did not reach the send path")
+	}
+	_ = f.conn.CloseNow()
+	select {
+	case err := <-result:
+		if faultCode(err) != "client_unavailable" || exitCode(err) != 3 {
+			t.Fatalf("queued open after disconnect: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("disconnect did not release the queued open")
+	}
+}
+
 func TestGrantRequestPromptClosesAfterGrant(t *testing.T) {
 	t.Parallel()
-	e, f := grantEnv(t)
+	e, f := grantPipeEnv(t)
 	res := e.doAsync(mustCaller("w1", "r1"), Params{Op: "text", Tab: "t1", GrantWaitMS: 5000})
 	req := f.readMap("grantRequest")
 	f.send(map[string]any{"type": "grant", "token": "g_test", "workspace": "w1"})
@@ -123,7 +325,7 @@ func TestGrantRequestPromptClosesAfterGrant(t *testing.T) {
 
 func TestGrantRequestMergesAndDenyFailsEveryWaiter(t *testing.T) {
 	t.Parallel()
-	e, f := grantEnv(t)
+	e, f := grantPipeEnv(t)
 	a := e.doAsync(mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs, GrantWaitMS: 5000})
 	first := f.readMap("grantRequest")
 	b := e.doAsync(mustCaller("w1", "r2"), Params{Op: "open", Args: openArgs, GrantWaitMS: 5000})
@@ -221,13 +423,24 @@ func TestGrantRequestOtherStatesFailAtOnce(t *testing.T) {
 
 func TestGrantRequestDisconnectFailsWaiters(t *testing.T) {
 	t.Parallel()
-	e, f := grantEnv(t)
-	res := e.doAsync(mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs, GrantWaitMS: 5000})
-	f.readMap("grantRequest")
-	f.conn.CloseNow()
-	r := <-res
-	if r.err == nil || faultCode(r.err) != "client_unavailable" || exitCode(r.err) != 3 {
-		t.Fatalf("disconnect: %v", r.err)
+	for _, name := range []string{"before approval", "before grantState delivery"} {
+		t.Run(name, func(t *testing.T) {
+			e, f := grantPipeEnv(t)
+			res := e.doAsync(mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs, GrantWaitMS: 5000})
+			f.readMap("grantRequest")
+			if name == "before grantState delivery" {
+				allowGrantWhilePeerIsNotReading(t, e.h, f)
+			}
+			_ = f.conn.CloseNow()
+			select {
+			case r := <-res:
+				if faultCode(r.err) != "client_unavailable" || exitCode(r.err) != 3 {
+					t.Fatalf("disconnect: %v", r.err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("disconnect did not release open waiter")
+			}
+		})
 	}
 }
 
@@ -290,7 +503,7 @@ func TestGrantRequestCallerCancellationClosesPromptAtOnce(t *testing.T) {
 // loomd advertises it in hello so a Mac can tell an older loomd apart.
 func TestGlobalGrantCoversEveryWorkspaceAndOneRevokeEndsIt(t *testing.T) {
 	t.Parallel()
-	e, f := grantEnv(t)
+	e, f := grantPipeEnv(t)
 	e.h.mu.Lock()
 	hello := e.h.helloLocked(e.h.host)
 	e.h.mu.Unlock()
@@ -305,6 +518,8 @@ func TestGlobalGrantCoversEveryWorkspaceAndOneRevokeEndsIt(t *testing.T) {
 	if st := f.readGrantState(true); st["workspace"] != AllWorkspaces {
 		t.Fatalf("grantState %+v", st)
 	}
+	f.readType("grantRequestCancel")
+	f.readType("grantRequestCancel")
 	// Both waiters pass the grant gate; t1 does not exist, as in TestGrantRequestPromptClosesAfterGrant.
 	for name, res := range map[string]chan doResult{"w1": w1, "w2": w2} {
 		if r := <-res; faultCode(r.err) != "tab_not_found" {
@@ -335,7 +550,7 @@ func TestGlobalGrantCoversEveryWorkspaceAndOneRevokeEndsIt(t *testing.T) {
 // A workspace grant still covers only its workspace.
 func TestWorkspaceGrantStaysScoped(t *testing.T) {
 	t.Parallel()
-	e, f := grantEnv(t)
+	e, f := grantPipeEnv(t)
 	f.grant("w1")
 	e.h.mu.Lock()
 	_, _, own := e.h.requireGrantLocked("w1")
@@ -381,7 +596,7 @@ func TestExpireGrantStalledBehindFlushDoesNotEmitStaleInactiveAfterNewGrant(t *t
 	now := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
 	var timerMu sync.Mutex
 	var expireFn func()
-	e := newBrokerEnvWith(t, func(o *Options) {
+	e, f := grantPipeEnvWith(t, func(o *Options) {
 		o.Now = func() time.Time {
 			clkMu.Lock()
 			defer clkMu.Unlock()
@@ -394,10 +609,6 @@ func TestExpireGrantStalledBehindFlushDoesNotEmitStaleInactiveAfterNewGrant(t *t
 			return func() {}
 		}
 	})
-	f := e.dial(t)
-	t.Cleanup(func() { f.conn.CloseNow() })
-	e.waitReady(t, f)
-
 	// Grant T1 and seed an in-progress download so expireGrant must flushDownloads.
 	f.send(map[string]any{"type": "grant", "token": "g_T1", "workspace": "w1"})
 	st := f.readGrantState(true)
@@ -417,6 +628,8 @@ func TestExpireGrantStalledBehindFlushDoesNotEmitStaleInactiveAfterNewGrant(t *t
 
 	// Stall expireGrant(T1) on dlSaveMu after it clears T1 under h.mu.
 	e.h.dlSaveMu.Lock()
+	releaseDownloads := sync.OnceFunc(e.h.dlSaveMu.Unlock)
+	defer releaseDownloads()
 	clkMu.Lock()
 	now = now.Add(grantTTL + time.Second)
 	clkMu.Unlock()
@@ -435,12 +648,11 @@ func TestExpireGrantStalledBehindFlushDoesNotEmitStaleInactiveAfterNewGrant(t *t
 	f.send(map[string]any{"type": "grant", "token": "g_T2", "workspace": "w1"})
 	st2 := f.readGrantState(true)
 	if st2["token"] != "g_T2" || st2["workspace"] != "w1" {
-		e.h.dlSaveMu.Unlock()
 		t.Fatalf("T2 grantState = %+v", st2)
 	}
 
 	// Release dlSaveMu so expireGrant(T1) finishes; its stale inactive frame must be dropped.
-	e.h.dlSaveMu.Unlock()
+	releaseDownloads()
 	select {
 	case <-expireDone:
 	case <-time.After(5 * time.Second):
@@ -462,7 +674,7 @@ func TestGrantThenImmediateExpireNeverReordersActiveTrueAfterFalse(t *testing.T)
 	now := time.Date(2026, 11, 8, 11, 0, 0, 0, time.UTC)
 	var timerMu sync.Mutex
 	var expireFn func()
-	e := newBrokerEnvWith(t, func(o *Options) {
+	e, f := grantPipeEnvWith(t, func(o *Options) {
 		o.Now = func() time.Time {
 			clkMu.Lock()
 			defer clkMu.Unlock()
@@ -475,12 +687,10 @@ func TestGrantThenImmediateExpireNeverReordersActiveTrueAfterFalse(t *testing.T)
 			return func() {}
 		}
 	})
-	f := e.dial(t)
-	t.Cleanup(func() { f.conn.CloseNow() })
-	e.waitReady(t, f)
-
 	// Hold auditSaveMu so grant(T1) commits under h.mu and stalls before sendGrantState.
 	e.h.auditSaveMu.Lock()
+	releaseAudit := sync.OnceFunc(e.h.auditSaveMu.Unlock)
+	defer releaseAudit()
 	f.send(map[string]any{"type": "grant", "token": "g_T1", "workspace": "w1"})
 	waitCond(t, "grant(T1) commits under h.mu", func() bool {
 		e.h.mu.Lock()
@@ -507,7 +717,11 @@ func TestGrantThenImmediateExpireNeverReordersActiveTrueAfterFalse(t *testing.T)
 		return e.h.host != nil && e.h.host.grant == nil
 	})
 
-	e.h.auditSaveMu.Unlock()
+	releaseAudit()
+	st := f.readMap("grantState")
+	if st["active"] != false || st["token"] != "g_T1" || st["reason"] != "expired" {
+		t.Fatalf("expected the expired state first: %+v", st)
+	}
 	select {
 	case <-expireDone:
 	case <-time.After(5 * time.Second):
@@ -516,17 +730,10 @@ func TestGrantThenImmediateExpireNeverReordersActiveTrueAfterFalse(t *testing.T)
 
 	// Send resync as a barrier; the superseded active:true frame must never arrive after active:false.
 	f.send(map[string]any{"type": "resync", "revision": f.rev})
-	var states []map[string]any
 	for _, m := range f.drainUntilType("catalog") {
 		if m["type"] == "grantState" {
-			states = append(states, m)
+			t.Fatalf("unexpected grantState after expiry: %+v", m)
 		}
-	}
-	if len(states) != 1 {
-		t.Fatalf("expected exactly one inactive grantState (stale active:true dropped), got %+v", states)
-	}
-	if active, _ := states[0]["active"].(bool); active || states[0]["token"] != "g_T1" || states[0]["reason"] != "expired" {
-		t.Fatalf("unexpected final grantState: %+v", states[0])
 	}
 }
 
@@ -536,7 +743,7 @@ func TestInactiveGrantStateCarriesTokenAndMalformedHeartbeatNoWildcard(t *testin
 	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 	var timerMu sync.Mutex
 	var expireFn func()
-	e := newBrokerEnvWith(t, func(o *Options) {
+	_, f := grantPipeEnvWith(t, func(o *Options) {
 		o.Now = func() time.Time {
 			clkMu.Lock()
 			defer clkMu.Unlock()
@@ -549,10 +756,6 @@ func TestInactiveGrantStateCarriesTokenAndMalformedHeartbeatNoWildcard(t *testin
 			return func() {}
 		}
 	})
-	f := e.dial(t)
-	t.Cleanup(func() { f.conn.CloseNow() })
-	e.waitReady(t, f)
-
 	// 1. Expire carries ended token.
 	f.send(map[string]any{"type": "grant", "token": "g_exp", "workspace": "w1"})
 	f.readGrantState(true)
@@ -562,8 +765,13 @@ func TestInactiveGrantStateCarriesTokenAndMalformedHeartbeatNoWildcard(t *testin
 	clkMu.Lock()
 	now = now.Add(grantTTL + time.Second)
 	clkMu.Unlock()
-	fireExp()
+	expired := make(chan struct{})
+	go func() {
+		fireExp()
+		close(expired)
+	}()
 	st := f.readGrantState(false)
+	<-expired
 	if st["token"] != "g_exp" || st["reason"] != "expired" {
 		t.Fatalf("expire grantState = %+v", st)
 	}
@@ -755,10 +963,10 @@ func TestGrantRequestPreemptedCallerDoesNotEmitGhostPromptAfterEnd(t *testing.T)
 			return req != nil && req.waiters == 1 && req.sentAgents == 0
 		})
 		f.send(map[string]any{"type": "grant", "token": "g_preempt", "workspace": "w1"})
-		waitCond(t, "grant clears grantReqs", func() bool {
+		waitCond(t, "approval received while outbound queue is stalled", func() bool {
 			e.h.mu.Lock()
 			defer e.h.mu.Unlock()
-			return e.h.grantReqs["w1"] == nil
+			return hs.granting.covers("w1")
 		})
 		hs.outMu.Unlock()
 

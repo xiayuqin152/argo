@@ -1,6 +1,6 @@
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
-import { h, bus } from './util.js';
+import { h, bus, icon } from './util.js';
 import { modal, toastError } from './ui.js';
 import { clockText, fullText } from './time-text.js';
 
@@ -15,13 +15,14 @@ export function scheduledText(scheduled) {
 
 // Capture the host before opening the dialog: cancelling after a host switch
 // still operates on the host that owns this timer and terminal id.
-export function scheduledChip({ run = '', terminal = '', scheduled }, hostID = activeHostID()) {
+export function scheduledChip({ run = '', terminal = '', scheduled, compact = false }, hostID = activeHostID()) {
   const label = scheduledText(scheduled);
   if (!label) return null;
+  const detail = '查看或取消定时消息';
   return h('button.agent-scheduled.btn.sm', {
-    type: 'button', title: '查看或取消定时消息', 'aria-label': label,
+    type: 'button', title: compact ? label + ' · ' + detail : detail, 'aria-label': label,
     onclick: (event) => { event.stopPropagation(); openScheduled({ run, terminal, scheduled }, hostID); },
-  }, label);
+  }, compact ? [icon('clock'), scheduled.conditions ? String(scheduled.count) : clockText(scheduled.next)] : label);
 }
 
 async function openScheduled({ run, terminal, scheduled }, hostID) {

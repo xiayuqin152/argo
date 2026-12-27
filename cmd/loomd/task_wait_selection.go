@@ -15,14 +15,23 @@ func activeWaitIDs(f *flag.FlagSet, refs *taskRefs, ids []string, processOnly bo
 	return providers.SelectActiveTaskIDs(refs.run, processOnly)
 }
 
-// activeStopIDs shares the wait path's explicit-run verification and frozen
-// team selection. A batch stop never takes positional ids or family/name/team
-// refs, and selects every unfinished or settling execution once.
-func activeStopIDs(f *flag.FlagSet, refs *taskRefs, ids []string) ([]string, error) {
-	if err := rejectActiveRefs(f, refs, ids, "task stop --active"); err != nil {
-		return nil, err
+// Distinct IDs can converge on one automatic successor. Keep its first
+// position, preferring a ready observation over one held by an ancestor's
+// runner lock so --any never asks the caller to collect it twice.
+func uniqueWaitExecutions(tasks []providers.TaskMeta, processOnly bool) []providers.TaskMeta {
+	positions := make(map[string]int, len(tasks))
+	out := tasks[:0]
+	for _, t := range tasks {
+		if i, seen := positions[t.ID]; seen {
+			if providers.TaskReady(t, processOnly) {
+				out[i] = t
+			}
+			continue
+		}
+		positions[t.ID] = len(out)
+		out = append(out, t)
 	}
-	return providers.SelectActiveTaskIDs(refs.run, false)
+	return out
 }
 
 func rejectActiveRefs(f *flag.FlagSet, refs *taskRefs, ids []string, what string) error {

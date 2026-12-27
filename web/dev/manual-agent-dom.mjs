@@ -115,6 +115,33 @@ async function focus(id) {
   }
   throw new Error('terminal did not take focus');
 }
+// A read dispatched before Ctrl+C may reach the daemon after the CLI
+// has exited. Limit the expected conflict to that exact transcript.
+let exitingURL;
+const exitConflicts = [];
+async function exitCLI(id, session) {
+  await focus(id);
+  const pane = `__loom.term.paneOf(${JSON.stringify(id)})`;
+  const url = new URL(`/api/terminals/${id}/user-turns?session=${session}`, BASE).href;
+  // loadTurns coalesces calls while a read is pending. Wait for the rail to
+  // be idle and dispatch our own conditional read in the same page task.
+  const etag = await until(`(async () => {
+    const rail = ${pane}.rail;
+    if (rail?.unmanagedSession !== ${JSON.stringify(session)} || !rail.turnsLoaded || rail.loading) return;
+    const tag = rail.etag;
+    await rail.loadTurns();
+    return tag;
+  })()`, 'first rail read retained its ETag');
+  ok(validated.get(url) === etag, 'unchanged turns revalidated over HTTP');
+  exitingURL = url;
+  await key('c', { ctrl: true });
+  await until(`!(${tagVisible(id)}) && !${agentRow(id)}
+    && !${pane}.rail && !${pane}.info.unmanaged && !${pane}.chat?.identity
+    && !${pane}.el.querySelector('.agent-rail-tick')`, 'exit removes tag, row, rail, cache and identity', 8000);
+  exitingURL = null;
+}
+
+const validated = new Map();
 async function runCommand(id, line) {
   await focus(id);
   await type(line);
@@ -124,13 +151,21 @@ async function runCommand(id, line) {
 try {
   await page.send('Runtime.enable');
   await page.send('Log.enable');
+  await page.send('Network.enable');
+  page.on('Network.responseReceived', ({ response }) => {
+    if (response.status === 304) validated.set(response.url, new Headers(response.headers).get('etag'));
+  });
   await page.send('Page.enable');
   page.on('Runtime.exceptionThrown', (p) => errors.push('exception: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text)));
   page.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error' || p.type === 'assert') errors.push('console: ' + p.args.map((a) => a.value ?? a.description).join(' ')); });
   // ExampleCorp MR badges are an unrelated integration; a private fixture has no
   // ext config, so its 400 is expected and must not mask this flow's errors.
   page.on('Log.entryAdded', (p) => {
-    if (p.entry.level === 'error' && !(p.entry.url || '').includes('/api/ext/example/')) errors.push('log: ' + p.entry.text + ' ' + (p.entry.url || ''));
+    const { level, url, text, networkRequestId } = p.entry;
+    if (level !== 'error' || url?.includes('/api/ext/example/')) return;
+    if (exitingURL && url === exitingURL && networkRequestId && text.includes('409')) {
+      exitConflicts.push(networkRequestId);
+    } else errors.push('log: ' + text + ' ' + (url || ''));
   });
   await page.send('Page.navigate', { url: `${BASE}/?t=${TOKEN}` });
   await until(`!!(window.__loom && __loom.app && __loom.app.wsId)`, 'page booted and selected a workspace', 15000);
@@ -213,10 +248,7 @@ try {
 
   // Exit the second CLI (never renamed, but the same plain shell) before the
   // workspace switch: Ctrl+C must hand control back and clear its tag/count.
-  await focus(t2.id);
-  await key('c', { ctrl: true });
-  await until(`!(${tagVisible(t2.id)})`, 'Ctrl+C clears the exited CLI tag', 8000);
-  await until(`!${agentRow(t2.id)}`, 'exited CLI leaves the sidebar');
+  await exitCLI(t2.id, CLAUDE_ID);
   await expectOverviewCount(1, 'overview count drops to one after the first exit');
 
   // A delayed terminal GET that returns after switching workspace must not
@@ -258,13 +290,14 @@ try {
   await expectOverviewCount(1, 'overview count is 1 after returning to workspace A');
 
   // Ctrl+C returns the shell; the tag and count clear without a keypress Enter.
-  await focus(t1.id);
-  await key('c', { ctrl: true });
-  await until(`!(${tagVisible(t1.id)})`, 'last CLI exit clears its tag', 8000);
-  await until(`!${agentRow(t1.id)}`, 'last exited CLI leaves the sidebar', 5000);
+  await exitCLI(t1.id, CODEX_ID);
   await expectOverviewCount(0, 'overview count returns to none');
   await shot('exited');
 
+  for (const requestId of exitConflicts) {
+    const { body } = await page.send('Network.getResponseBody', { requestId });
+    ok(JSON.parse(body).code === 'session_changed', 'in-flight read observed the CLI exit');
+  }
   ok(errors.length === 0, 'no page exceptions or console errors' + (errors.length ? ': ' + errors.join(' | ') : ''));
   console.log('MANUAL_AGENT_DOM_OK');
 } finally {

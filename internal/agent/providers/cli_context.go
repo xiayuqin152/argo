@@ -1,6 +1,9 @@
 package providers
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +12,30 @@ import (
 	"loom/internal/agent/store"
 	"loom/internal/browser"
 )
+
+func ensureArgoCLISymlink(binDir, cli, executable string) error {
+	if err := os.Symlink(executable, cli); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if old, readErr := os.Readlink(cli); readErr == nil && old == executable {
+			return nil
+		}
+		var b [8]byte
+		if _, rerr := rand.Read(b[:]); rerr != nil {
+			return rerr
+		}
+		tmp := filepath.Join(binDir, ".argo-cli."+hex.EncodeToString(b[:]))
+		if err := os.Symlink(executable, tmp); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, cli); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	return nil
+}
 
 // The session-local CLI survives upgrades through the stable loomd link.
 // Its guide stays in the binary and is read only when requested; no skill
@@ -23,11 +50,8 @@ func argoCLIContext(m model.Manifest, executable string, tools []model.KitTool) 
 		return "", err
 	}
 	cli := filepath.Join(binDir, "argo-cli")
-	if err := os.Symlink(executable, cli); err != nil {
-		old, readErr := os.Readlink(cli)
-		if !os.IsExist(err) || readErr != nil || old != executable {
-			return "", fmt.Errorf("创建会话 argo-cli：%w", err)
-		}
+	if err := ensureArgoCLISymlink(binDir, cli, executable); err != nil {
+		return "", fmt.Errorf("创建会话 argo-cli：%w", err)
 	}
 	hint := "按需查 argo-cli <group> --help；"
 	for _, tool := range tools {

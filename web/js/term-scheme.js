@@ -9,6 +9,15 @@ import { termThemeFor, xtermTheme } from './terminal-themes.js';
 
 let shown = null;
 export const currentScheme = () => termThemeFor(app.settings, effectiveAppearance());
+// HC uses device pixels when answering a program's cell-size query.
+export function terminalDisplay(term) {
+  const { foreground: fg, background: bg, cursor } = currentScheme();
+  const cell = term._core?._renderService?.dimensions?.device?.cell;
+  const display = { fg, bg, cursor };
+  if (cell?.width && cell.height) display.cell = [Math.round(cell.width), Math.round(cell.height)];
+  return display;
+}
+
 // Process output uses the same palette, including ANSI and selection colors;
 // its read-only cursor stays hidden against the canvas.
 export const transcriptTheme = (scheme = currentScheme()) => ({ ...xtermTheme(scheme), cursor: scheme.background });

@@ -1200,6 +1200,91 @@ func TestAskKeepsOptionNotes(t *testing.T) {
 	}
 }
 
+func TestAskKeepsOptionPreviews(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	at := time.Now()
+	codePreview := "  +-------+\r\n  | Box A |\n  +-------+\nfunc A() {\n\treturn 1\n}"
+	wantCode := "  +-------+\n  | Box A |\n  +-------+\nfunc A() {\n\treturn 1\n}"
+	dirtyPreview := "\x1b[31mred\x1b[0m\x00\x07\n\tindented"
+	wantDirty := "red\n\tindented"
+	longPreview := strings.Repeat("码", maxOptionPreview+200)
+	claude := object{"questions": []any{object{
+		"question": "选哪个实现？",
+		"options": []any{
+			object{"label": "方案 A", "preview": codePreview},
+			object{"label": "方案 B"},
+			object{"label": "方案 C", "preview": dirtyPreview},
+			object{"label": "方案 D", "preview": longPreview},
+		},
+	}}}
+	a := claudeAsk(claude, at)
+	if a == nil || !a.Preview || len(a.OptionPreviews) != 4 {
+		t.Fatalf("claude previews = %+v", a)
+	}
+	if a.OptionPreviews[0] != wantCode {
+		t.Fatalf("code preview = %q, want %q", a.OptionPreviews[0], wantCode)
+	}
+	if a.OptionPreviews[1] != "" {
+		t.Fatalf("missing preview slot = %q, want empty", a.OptionPreviews[1])
+	}
+	if a.OptionPreviews[2] != wantDirty {
+		t.Fatalf("sanitized preview = %q, want %q", a.OptionPreviews[2], wantDirty)
+	}
+	if n := len([]rune(a.OptionPreviews[3])); n > maxOptionPreview || !strings.HasSuffix(a.OptionPreviews[3], "…") {
+		t.Fatalf("long preview runes = %d (max %d)", n, maxOptionPreview)
+	}
+
+	// Empty / absent previews omit OptionPreviews completely while preserving Preview bool.
+	emptyPreview := object{"questions": []any{object{"question": "q?", "options": []any{
+		object{"label": "x", "preview": ""},
+		object{"label": "y", "preview": "   \n\t  "},
+	}}}}
+	if b := claudeAsk(emptyPreview, at); b == nil || !b.Preview || b.OptionPreviews != nil {
+		t.Fatalf("empty previews should keep Preview=true and OptionPreviews=nil: %+v", b)
+	}
+	plain := object{"questions": []any{object{"question": "q?", "options": []any{object{"label": "x"}}}}}
+	if b := claudeAsk(plain, at); b == nil || b.Preview || b.OptionPreviews != nil {
+		t.Fatalf("plain question should omit OptionPreviews: %+v", b)
+	}
+
+	// JSON omitempty check for both HookEvent and model.Ask.
+	noPrevEvent, err := json.Marshal(HookEvent{Event: "PreToolUse", Tool: "AskUserQuestion", Options: []string{"x"}})
+	if err != nil || strings.Contains(string(noPrevEvent), "option_previews") {
+		t.Fatalf("empty HookEvent should omit option_previews: %s err=%v", noPrevEvent, err)
+	}
+	withPrevEvent, err := json.Marshal(HookEvent{Event: "PreToolUse", Tool: "AskUserQuestion", Options: []string{"A"}, OptionPreviews: []string{wantCode}})
+	if err != nil || !strings.Contains(string(withPrevEvent), `"option_previews"`) {
+		t.Fatalf("HookEvent with previews missing option_previews: %s err=%v", withPrevEvent, err)
+	}
+	noPrevAsk, err := json.Marshal(model.Ask{Kind: "question", Text: "q?", Options: []string{"x"}})
+	if err != nil || strings.Contains(string(noPrevAsk), "optionPreviews") {
+		t.Fatalf("empty model.Ask should omit optionPreviews: %s err=%v", noPrevAsk, err)
+	}
+
+	// Clone deep-copies OptionPreviews on Ask and AskItem.
+	orig := model.Agent{Ask: &model.Ask{
+		Kind:           "question",
+		Options:        []string{"A"},
+		OptionPreviews: []string{"orig"},
+		Items:          []model.AskItem{{Text: "q1", Options: []string{"A"}, OptionPreviews: []string{"item-orig"}}},
+	}}
+	cloned := orig.Clone()
+	orig.Ask.OptionPreviews[0] = "mutated"
+	orig.Ask.Items[0].OptionPreviews[0] = "item-mutated"
+	if cloned.Ask.OptionPreviews[0] != "orig" || cloned.Ask.Items[0].OptionPreviews[0] != "item-orig" {
+		t.Fatalf("Clone did not isolate OptionPreviews: %+v", cloned.Ask)
+	}
+
+	// Hook persistence round-trips multi-line previews through events.jsonl.
+	m := hookRun(t, "previews")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": claude})
+	if h := team(m).Agents[0].Ask; h == nil || !h.Preview || len(h.OptionPreviews) != 4 || h.OptionPreviews[0] != wantCode || h.OptionPreviews[1] != "" || h.OptionPreviews[2] != wantDirty {
+		t.Fatalf("hook path previews = %+v", h)
+	}
+}
+
 // FT76-04: a request with several questions keeps every one of them, in
 // order, with its own options, notes, multiSelect and preview.
 func TestAskKeepsEveryQuestion(t *testing.T) {
@@ -1215,7 +1300,7 @@ func TestAskKeepsEveryQuestion(t *testing.T) {
 	want := []model.AskItem{
 		{Text: "改哪个模块？", Options: []string{"api", "web"}, OptionNotes: []string{"接口层", ""}},
 		{Text: "测试放哪？", Options: []string{"单测", "e2e"}, Multi: true},
-		{Text: "看哪个样式？", Options: []string{"A"}, Preview: true},
+		{Text: "看哪个样式？", Options: []string{"A"}, OptionPreviews: []string{"a"}, Preview: true},
 	}
 	if a := claudeAsk(in, at); a == nil || !reflect.DeepEqual(a.Items, want) || a.Text != "改哪个模块？（另有 2 个问题）" {
 		t.Fatalf("claude items = %+v", a)
@@ -1231,6 +1316,47 @@ func TestAskKeepsEveryQuestion(t *testing.T) {
 	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": in})
 	if h := team(m).Agents[0].Ask; h == nil || !reflect.DeepEqual(h.Items, want) {
 		t.Fatalf("hook path items = %+v", h)
+	}
+}
+
+func TestOptionPreviewsAggregateBoundsAndDeduplicatedHookPersistence(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	var manyOpts []any
+	bigChunk := strings.Repeat("预览", 3000) // > maxOptionPreview runes per option
+	for i := 0; i < 40; i++ {
+		manyOpts = append(manyOpts, object{"label": fmt.Sprintf("opt-%d", i), "preview": bigChunk})
+	}
+	in := object{"questions": []any{
+		object{"question": "第一问？", "options": manyOpts},
+		object{"question": "第二问？", "options": []any{object{"label": "B", "preview": "second-preview"}}},
+	}}
+	ask := claudeAsk(in, time.Now())
+	if ask == nil || len(ask.Options) != maxAskOptions {
+		t.Fatalf("expected options capped at %d, got %+v", maxAskOptions, ask)
+	}
+	totalRunes := 0
+	for _, it := range ask.Items {
+		for _, p := range it.OptionPreviews {
+			totalRunes += len([]rune(p))
+		}
+	}
+	if totalRunes > maxAskPreviewRunes {
+		t.Fatalf("aggregate OptionPreviews runes = %d, exceeds budget %d", totalRunes, maxAskPreviewRunes)
+	}
+
+	// Multi-question hook persistence stores Q0 previews only in items[0].optionPreviews (not duplicated at top-level),
+	// and readHooksWith restores ask.OptionPreviews from items[0].OptionPreviews.
+	m := hookRun(t, "bounded-previews")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": in})
+	evs := events(t, m)
+	if len(evs) != 1 || evs[0].OptionPreviews != nil || len(evs[0].Items) != 2 || len(evs[0].Items[0].OptionPreviews) == 0 {
+		t.Fatalf("unexpected persisted HookEvent: %+v", evs)
+	}
+	loaded := team(m).Agents[0].Ask
+	if loaded == nil || len(loaded.OptionPreviews) == 0 || loaded.OptionPreviews[0] != loaded.Items[0].OptionPreviews[0] {
+		t.Fatalf("loaded ask did not restore Q0 OptionPreviews from Items[0]: %+v", loaded)
 	}
 }
 
@@ -1477,4 +1603,205 @@ func TestSiblingPreToolUsePreservesParallelPermissionsAndWorkerPrompts(t *testin
 	if s4.Agents[0].Ask == nil || s4.Agents[0].Ask.Text != "Worker needs bash approval" {
 		t.Fatalf("standalone worker_permission_prompt wiped by lead PreToolUse: %+v", s4.Agents[0].Ask)
 	}
+}
+
+func TestSettleBeforeLaunchClearsPreLaunchPermission(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	launched := base.Add(10 * time.Second)
+	snap := model.Snapshot{
+		Agents: []model.Agent{
+			{
+				ID:         "root",
+				Status:     model.Waiting,
+				StatusAt:   base.Add(5 * time.Second),
+				Ask:        &model.Ask{Kind: "question", Text: "old q", At: base.Add(4 * time.Second)},
+				Permission: &model.Ask{Kind: "permission", Text: "old perm", At: base.Add(5 * time.Second)},
+			},
+			{
+				ID:         "post-launch",
+				ParentID:   "root",
+				Status:     model.Waiting,
+				StatusAt:   launched.Add(time.Second),
+				Ask:        &model.Ask{Kind: "question", Text: "new q", At: launched.Add(time.Second)},
+				Permission: &model.Ask{Kind: "permission", Text: "new perm", At: launched.Add(2 * time.Second)},
+			},
+			{
+				ID:         "runner",
+				ParentID:   "root",
+				Kind:       "task:claude",
+				Status:     model.Waiting,
+				StatusAt:   base.Add(5 * time.Second),
+				Permission: &model.Ask{Kind: "permission", Text: "runner perm", At: base.Add(5 * time.Second)},
+			},
+		},
+	}
+	settleBeforeLaunch(&snap, launched)
+	if snap.Agents[0].Ask != nil || snap.Agents[0].Permission != nil {
+		t.Fatalf("pre-launch Ask/Permission not cleared: ask=%+v perm=%+v", snap.Agents[0].Ask, snap.Agents[0].Permission)
+	}
+	if snap.Agents[1].Ask == nil || snap.Agents[1].Permission == nil {
+		t.Fatalf("post-launch Ask/Permission cleared prematurely: ask=%+v perm=%+v", snap.Agents[1].Ask, snap.Agents[1].Permission)
+	}
+	if snap.Agents[2].Permission == nil {
+		t.Fatalf("OwnsRunner Permission cleared by lead relaunch: %+v", snap.Agents[2].Permission)
+	}
+}
+
+func TestLeadLifecycleHooksClearSubagentAsksAndBoundWorkerPermissionPrompt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+	runParity := func(t *testing.T, name string, evs []HookEvent, makeSnap func() model.Snapshot, openCalls map[string]map[string]bool) model.Snapshot {
+		t.Helper()
+		m := hookRun(t, "perm-clean-"+name)
+		writeHookEvents(t, m, evs...)
+		sCompact := makeSnap()
+		readHooksWith(m, &sCompact, &hookLog{compactOnly: true}, openCalls)
+		sFull := makeSnap()
+		readHooksWith(m, &sFull, &hookLog{replayUnordered: true}, openCalls)
+		if !reflect.DeepEqual(sCompact, sFull) {
+			t.Fatalf("%s: compactOnly diverged from full replay:\ncompact=%+v\nfull=%+v", name, sCompact.Agents, sFull.Agents)
+		}
+		return sCompact
+	}
+
+	// 1. Lead SessionStart (startup/resume/clear/fork), UserPromptSubmit, Stop,
+	//    and StopFailure clear pre-existing non-runner subagent asks & perms,
+	//    while preserving detached OwnsRunner entries and post-barrier asks.
+	leadEvents := []struct {
+		name string
+		ev   HookEvent
+	}{
+		{"sessionstart-startup", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "startup"}},
+		{"sessionstart-resume", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "resume"}},
+		{"sessionstart-clear", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "clear"}},
+		{"sessionstart-fork", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "fork"}},
+		{"userpromptsubmit", HookEvent{Received: at(10), Event: "UserPromptSubmit", SessionID: "root"}},
+		{"stop", HookEvent{Received: at(10), Event: "Stop", SessionID: "root"}},
+		{"stopfailure", HookEvent{Received: at(10), Event: "StopFailure", SessionID: "root", Error: "rate_limit"}},
+	}
+	for _, tc := range leadEvents {
+		t.Run(tc.name, func(t *testing.T) {
+			makeSnap := func() model.Snapshot {
+				return model.Snapshot{Agents: []model.Agent{
+					{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base},
+					{ID: "sub-q", ParentID: "root", Kind: "worker", Status: model.Waiting, StatusAt: base,
+						Ask: &model.Ask{ID: "sq1", Kind: "question", Text: "Sub q?", At: at(1)}},
+					{ID: "task:detached", ParentID: "root", Kind: "task:claude", Status: model.Active, StatusAt: base},
+				}}
+			}
+			evs := []HookEvent{
+				{Received: at(1), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+				{Received: at(2), Event: "PermissionRequest", SessionID: "root", AgentID: "sub1", Tool: "Bash", Message: "sub1 bash"},
+				// Side permission in perms["sub-q"] beside sub-q's transcript question.
+				{Received: at(3), Event: "PermissionRequest", SessionID: "root", AgentID: "sub-q", Tool: "Bash", Message: "sub-q side bash"},
+				// Detached runner permission must NOT be wiped by lead turn barrier.
+				{Received: at(4), Event: "PermissionRequest", SessionID: "root", AgentID: "task:detached", Tool: "Bash", Message: "runner bash"},
+				tc.ev,
+			}
+			got := runParity(t, tc.name, evs, makeSnap, nil)
+			if sub1 := agentByID(&got, "sub1"); sub1 == nil || sub1.Ask != nil {
+				t.Fatalf("%s did not clear sub1 ask: %+v", tc.name, sub1)
+			}
+			if subQ := agentByID(&got, "sub-q"); subQ == nil || subQ.Permission != nil {
+				t.Fatalf("%s did not clear sub-q side perm: %+v", tc.name, subQ)
+			}
+			if runner := agentByID(&got, "task:detached"); runner == nil || runner.Ask == nil || runner.Ask.Text != "runner bash" {
+				t.Fatalf("%s cleared detached OwnsRunner ask: %+v", tc.name, runner)
+			}
+		})
+	}
+
+	// 2. worker_permission_prompt is bounded across subsequent tool/subagent transitions.
+	t.Run("worker-perm-cleared-after-max-pretools", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		// 2 quick PreToolUse calls preserve it; 3rd clears it.
+		evs2 := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(3), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+			{Received: at(4), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r2"},
+		}
+		got2 := runParity(t, "wp-2", evs2, makeSnap, nil)
+		if got2.Agents[0].Ask == nil || got2.Agents[0].Ask.Text != "Worker needs Bash" {
+			t.Fatalf("2 quick PreToolUse cleared worker_permission_prompt prematurely: %+v", got2.Agents[0].Ask)
+		}
+		evs3 := append(evs2, HookEvent{Received: at(5), Event: "PreToolUse", SessionID: "root", Tool: "Edit", ToolUseID: "e1"})
+		got3 := runParity(t, "wp-3", evs3, makeSnap, nil)
+		if got3.Agents[0].Ask != nil {
+			t.Fatalf("3rd PreToolUse did not clear worker_permission_prompt: %+v", got3.Agents[0].Ask)
+		}
+	})
+
+	t.Run("worker-perm-cleared-past-time-window", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		evs := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(2).Add(workerPermPreToolWindow + time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r-late"},
+		}
+		got := runParity(t, "wp-late", evs, makeSnap, nil)
+		if got.Agents[0].Ask != nil {
+			t.Fatalf("late PreToolUse did not clear worker_permission_prompt: %+v", got.Agents[0].Ask)
+		}
+	})
+
+	t.Run("worker-perm-cleared-on-last-subagent-stop-and-agent-posttool", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		// While sub2 is still active, sub1 stopping keeps worker_permission_prompt;
+		// once sub2 also stops, worker_permission_prompt clears.
+		evsPartial := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+			{Received: at(3), Event: "SubagentStart", SessionID: "root", AgentID: "sub2", AgentType: "worker"},
+			{Received: at(4), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(5), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+		}
+		gotPartial := runParity(t, "wp-sub-partial", evsPartial, makeSnap, nil)
+		if gotPartial.Agents[0].Ask == nil {
+			t.Fatalf("worker_permission_prompt cleared while another subagent is still active")
+		}
+		evsAll := append(evsPartial, HookEvent{Received: at(6), Event: "SubagentStop", SessionID: "root", AgentID: "sub2"})
+		gotAll := runParity(t, "wp-sub-all", evsAll, makeSnap, nil)
+		if gotAll.Agents[0].Ask != nil {
+			t.Fatalf("worker_permission_prompt survived last SubagentStop: %+v", gotAll.Agents[0].Ask)
+		}
+
+		// PostToolUse(Agent) with no remaining open Agent/Task tool clears worker_permission_prompt.
+		evsAgent := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Agent", ToolUseID: "ag1"},
+			{Received: at(3), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(4), Event: "PostToolUse", SessionID: "root", Tool: "Agent", ToolUseID: "ag1"},
+		}
+		gotAgent := runParity(t, "wp-agent-post", evsAgent, makeSnap, nil)
+		if gotAgent.Agents[0].Ask != nil {
+			t.Fatalf("worker_permission_prompt survived PostToolUse(Agent): %+v", gotAgent.Agents[0].Ask)
+		}
+
+		// Native transcript advancing past worker_permission_prompt supersedes it even
+		// if the lead's long-lived Agent tool is still in openCalls.
+		makeSeenSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base, Seen: at(10)}}}
+		}
+		evsOpenAgent := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Agent", ToolUseID: "ag1"},
+			{Received: at(3), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+		}
+		gotSeen := runParity(t, "wp-native-seen", evsOpenAgent, makeSeenSnap, map[string]map[string]bool{"": {"ag1": true}})
+		if gotSeen.Agents[0].Ask != nil {
+			t.Fatalf("worker_permission_prompt hijacked Agent callID and resisted newer native Seen: %+v", gotSeen.Agents[0].Ask)
+		}
+	})
 }

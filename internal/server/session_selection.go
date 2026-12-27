@@ -3,10 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
-	"loom/internal/paths"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
 )
@@ -22,7 +22,7 @@ func (s *Server) checkNativeSessionSource(sess sessions.Session) error {
 
 func checkNativeSessionSourceIn(list []sessions.Session, sess sessions.Session) error {
 	for _, other := range list {
-		if other.Engine == sess.Engine && other.ID == sess.ID && paths.SameDir(other.Home, sess.Home) && sessions.SessionSource(other) != sessions.SessionSource(sess) {
+		if other.Engine == sess.Engine && other.ID == sess.ID && providers.SameSessionDir(other.Home, sess.Home) && sessions.SessionSource(other) != sessions.SessionSource(sess) {
 			return errNativeSessionAmbiguous
 		}
 	}
@@ -37,61 +37,120 @@ func sessionSourceOf(engine string, binding providers.Binding) string {
 	if binding.SessionID == "" || binding.Transcript == "" || engine != "claude" && engine != "codex" {
 		return ""
 	}
-	home := providers.RunSessionHome(model.Manifest{Profile: model.Profile{Engine: engine}, Transcript: binding.Transcript})
-	if home == "" {
+	home := providers.SessionDir(providers.TranscriptHome(engine, binding.Transcript))
+	transcript := providers.SessionDir(binding.Transcript)
+	if home == "" || transcript == "" {
 		return ""
 	}
-	return sessions.SessionSource(sessions.Session{Engine: engine, ID: binding.SessionID, Home: paths.Canonical(home), Transcript: paths.Canonical(binding.Transcript)})
+	return sessions.SessionSource(sessions.Session{Engine: engine, ID: binding.SessionID, Home: home, Transcript: transcript})
+}
+
+func manualSessionSource(ms providers.ManualSession) string {
+	return sessionSourceOf(ms.Engine, providers.Binding{SessionID: ms.ID, Transcript: ms.Transcript})
 }
 
 // lookupSession keeps unique-source reads independent of profile validity.
 // Only an ambiguous ID needs a profile's engine/home to select its source;
 // launch callers still validate the target CLI after this lookup.
 func (s *Server) lookupSession(ctx context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
-	s.addProfileHomes()
+	env := s.loginEnvSnapshot()
+	s.sessions.SetProfileHomes(sessionHomeProfiles(), env)
+	return s.lookupSessionWithEnv(ctx, engine, id, profile, source, env, findProfile)
+}
+
+func (s *Server) lookupSessionWithEnv(ctx context.Context, engine, id, profile, source string, env []string, find func(string) (model.Profile, error)) (sessions.Session, bool, error) {
 	return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
 		return s.sessions.Lookup(ctx, engine, id, selection)
-	}, findProfile)
+	}, find, env)
 }
 
 // Detail reads select only published records; Lookup would refresh the
 // persistent index. Adding configured homes changes process-local inputs only.
 func (s *Server) lookupSessionReadOnly(_ context.Context, engine, id, profile, source string) (sessions.Session, bool, error) {
-	s.addProfileHomes()
+	env := s.loginEnvSnapshot()
+	homes := s.sessions.SetProfileHomes(sessionHomeProfiles(), env)
 	list, _ := s.sessions.Snapshot()
 	return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
-		return sessions.Select(list, engine, id, selection)
-	}, findSnapshotProfile)
+		return homes.Select(list, engine, id, selection)
+	}, findSnapshotProfile, env)
 }
 
-// lookupExternalSessionReadOnly resolves an external session from the live
-// observer's in-memory snapshot without scanning disk or mutating cache state.
-func (s *Server) lookupExternalSessionReadOnly(engine, id, profile, source string) (sessions.Session, bool, error) {
-	if s.external == nil {
-		return sessions.Session{}, false, nil
-	}
-	rep, ok, _ := s.external.snapshot()
-	if !ok || len(rep.Sessions) == 0 {
-		return sessions.Session{}, false, nil
-	}
-	list := make([]sessions.Session, 0, len(rep.Sessions))
-	for _, row := range rep.Sessions {
-		if row.Transcript == "" {
-			continue
+// An external detail can be present in the index, the observed report, or
+// both. Keep the matching records for native commands, which must also
+// reject multiple transcripts in the selected home.
+func (s *Server) lookupExternalSessionReadOnly(engine, id, profile, source string) (sessions.Session, []sessions.Session, bool, error) {
+	indexed, _ := s.sessions.Snapshot()
+	var records []sessions.Session
+	readable := map[string]bool{}
+	add := func(record sessions.Session, bound bool) {
+		if record.ID != id || (engine != "" && record.Engine != engine) {
+			return
 		}
-		list = append(list, sessions.Session{
-			Engine:     row.Engine,
-			ID:         row.ID,
-			CWD:        row.CWD,
-			Home:       row.Home,
-			Transcript: row.Transcript,
-			Created:    row.Created,
-			Updated:    row.Updated,
-		})
+		key := sessions.SessionSource(record)
+		if _, exists := readable[key]; !exists {
+			records = append(records, record)
+		}
+		readable[key] = readable[key] || bound
 	}
-	return lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
-		return sessions.Select(list, engine, id, selection)
-	}, findSnapshotProfile)
+	var homesResolved bool
+	var homes sessions.HomeSet
+	for _, record := range indexed {
+		if record.ID == id {
+			if !homesResolved {
+				homes = s.sessions.HomeSet()
+				homesResolved = true
+			}
+			add(record, homes.Has(record))
+		}
+	}
+	if s.external != nil {
+		rep, _, _ := s.external.snapshot()
+		for _, row := range rep.Sessions {
+			add(row.RecordCandidate())
+		}
+	}
+	sess, ok, err := lookupSessionSource(engine, profile, source, func(selection sessions.Selection) (sessions.Session, bool, error) {
+		return sessions.Select(records, engine, id, selection)
+	}, findSnapshotProfile, s.loginEnvSnapshot())
+	return sess, records, ok && readable[sessions.SessionSource(sess)], err
+}
+
+// Answer and resume-command links work before the first list request.
+// Refresh once, then select from the same sources for both endpoints.
+func (s *Server) requestedSession(w http.ResponseWriter, r *http.Request) (sessions.Session, []sessions.Session, bool) {
+	q := r.URL.Query()
+	ws, err := s.workspaceOf(q.Get("ws"))
+	if err != nil {
+		fail(w, err)
+		return sessions.Session{}, nil, false
+	}
+	engine := q.Get("engine")
+	if engine != "claude" && engine != "codex" {
+		fail(w, invalid("engine 只能是 claude 或 codex"))
+		return sessions.Session{}, nil, false
+	}
+	id, profile, source := r.PathValue("id"), q.Get("profile"), q.Get("source")
+	external := q.Get("external") == "1"
+	var sess sessions.Session
+	var records []sessions.Session
+	var ok bool
+	if external {
+		s.addProfileHomes()
+		if err = s.sessions.Scan(r.Context()); err == nil {
+			sess, records, ok, err = s.lookupExternalSessionReadOnly(engine, id, profile, source)
+		}
+	} else {
+		sess, ok, err = s.lookupSession(r.Context(), engine, id, profile, source)
+	}
+	if err != nil {
+		fail(w, err)
+		return sessions.Session{}, nil, false
+	}
+	if !ok || (!external && newSessionScope(ws).context(sess.CWD) == "") {
+		writeError(w, http.StatusNotFound, errors.New("没有这个工作区的会话"))
+		return sessions.Session{}, nil, false
+	}
+	return sess, records, true
 }
 
 func (s *Server) sessionWorkspaceReadOnly(id string) (workspace.Workspace, error) {
@@ -101,13 +160,13 @@ func (s *Server) sessionWorkspaceReadOnly(id string) (workspace.Workspace, error
 	return s.WS.GetReadOnly(id)
 }
 
-func lookupSessionSource(engine, profile, source string, lookup func(sessions.Selection) (sessions.Session, bool, error), find func(string) (model.Profile, error)) (sessions.Session, bool, error) {
+func lookupSessionSource(engine, profile, source string, lookup func(sessions.Selection) (sessions.Session, bool, error), find func(string) (model.Profile, error), env []string) (sessions.Session, bool, error) {
 	sess, ok, err := lookup(sessions.Selection{Source: source})
 	var ambiguous *sessions.AmbiguousError
 	if source != "" || profile == "" || !errors.As(err, &ambiguous) {
 		return sess, ok, err
 	}
-	selection, err := sessionSelection(engine, profile, source, find)
+	selection, err := sessionSelection(engine, profile, source, find, env)
 	if err != nil {
 		return sessions.Session{}, false, err
 	}
@@ -118,7 +177,7 @@ func lookupSessionSource(engine, profile, source string, lookup func(sessions.Se
 // An explicit source wins; the existing launch/home checks still validate the
 // selected profile afterwards. A cross-engine handoff target is not a source.
 func (s *Server) sessionSelection(engine, profile, source string) (sessions.Selection, error) {
-	return sessionSelection(engine, profile, source, findSnapshotProfile)
+	return sessionSelection(engine, profile, source, findSnapshotProfile, s.loginEnvSnapshot())
 }
 
 func findSnapshotProfile(name string) (model.Profile, error) {
@@ -129,7 +188,7 @@ func findSnapshotProfile(name string) (model.Profile, error) {
 	return findProfileIn(profiles, name)
 }
 
-func sessionSelection(engine, profile, source string, find func(string) (model.Profile, error)) (sessions.Selection, error) {
+func sessionSelection(engine, profile, source string, find func(string) (model.Profile, error), env []string) (sessions.Selection, error) {
 	selection := sessions.Selection{Source: source}
 	if source != "" || profile == "" {
 		return selection, nil
@@ -141,7 +200,7 @@ func sessionSelection(engine, profile, source string, find func(string) (model.P
 	if engine != "" && engine != p.Engine {
 		return selection, nil
 	}
-	home, _ := providers.EffectiveHome(p)
+	home, _ := providers.EffectiveHome(p, env)
 	selection.Engine, selection.Home = p.Engine, home
 	return selection, nil
 }

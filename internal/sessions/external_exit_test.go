@@ -49,7 +49,8 @@ func TestExternalRetainsObservedExitBeyondOldTranscript(t *testing.T) {
 		t.Fatal("restart invented observed exits", rep, err)
 	}
 	// A resumed/adopted session has a new Argo owner and withdraws the old row.
-	src.recent = map[sessionKey]External{{"claude", sidBusy}: {Engine: "claude", ID: sidBusy, Live: true, Transcript: path}}
+	row := External{Engine: "claude", ID: sidBusy, Home: filepath.Join(home, ".claude"), Live: true, Transcript: path}
+	src.recent = map[sourceKey]External{row.sourceKey(): row}
 	rep, err = src.External(context.Background(), []providers.ArgoSession{{Engine: "claude", ID: sidBusy, Active: true}}, endedAt)
 	if err != nil || len(rep.Sessions) != 0 || len(src.recent) != 0 {
 		t.Fatal("resumed worker retained external ownership", rep, err)
@@ -60,8 +61,9 @@ func TestExternalRebindingInALiveCLIDoesNotInventAnExit(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	now := time.Now().UTC()
 	cwd := "/work/worker"
-	liveRecord(t, filepath.Join(home, ".claude"), cwd, sidBusy, "first")
-	liveRecord(t, filepath.Join(home, ".claude"), cwd, sidIdle, "second")
+	nativeHome := filepath.Join(home, ".claude")
+	first := liveRecord(t, nativeHome, cwd, sidBusy, "first")
+	second := liveRecord(t, nativeHome, cwd, sidIdle, "second")
 	fakeProcesses(t, procid.Info{PID: 101, PPID: 1, PGID: 101, Session: 101, Name: "claude", Start: "s101"})
 	set := func(id string) {
 		fields := map[string]any{"sessionId": id, "cwd": cwd, "procStart": "s101", "updatedAt": now.UnixMilli()}
@@ -85,10 +87,10 @@ func TestExternalRebindingInALiveCLIDoesNotInventAnExit(t *testing.T) {
 			t.Fatalf("a session switch became an exit: %+v", r)
 		}
 	}
-	if _, retained := src.recent[sessionKey{"claude", sidBusy}]; retained {
+	if _, retained := src.recent[sourceKey{"claude", sidBusy, nativeHome, first}]; retained {
 		t.Fatal("old binding retained after a live /clear")
 	}
-	if r, ok := src.recent[sessionKey{"claude", sidIdle}]; !ok || !r.Live {
+	if r, ok := src.recent[sourceKey{"claude", sidIdle, nativeHome, second}]; !ok || !r.Live {
 		t.Fatal("new native session did not replace the binding")
 	}
 }

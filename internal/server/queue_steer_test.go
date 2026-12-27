@@ -81,12 +81,12 @@ func TestSteerTypesOnlyIntoAWorkingClaude(t *testing.T) {
 	// back cleanly to the Argo queue instead of submitting the user's draft.
 	origWait := steerDraftWait
 	steerDraftWait = 60 * time.Millisecond
-	origScreen := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-		return ptyd.Screen{Lines: []string{"", "❯ user draft"}, CursorX: 12, CursorY: 1}, nil
-	}
-	refused("composer draft", "草稿还在", "还没发出")
-	resumeScreen = origScreen
+	func() {
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
+			return ptyd.Screen{Lines: []string{"", "❯ user draft"}, CursorX: 12, CursorY: 1}, nil
+		})()
+		refused("composer draft", "草稿还在", "还没发出")
+	}()
 	steerDraftWait = origWait
 
 	// The CLI hands it to the model mid-turn (the real attachment shape).

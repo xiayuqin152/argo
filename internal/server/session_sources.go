@@ -105,7 +105,7 @@ func (s *Server) sessionSources(w http.ResponseWriter, r *http.Request) {
 		if p.Hidden || p.NativeHome != "" || (p.Engine != "claude" && p.Engine != "codex") {
 			continue
 		}
-		if filepath.Base(strings.TrimSpace(p.Command)) == p.Engine {
+		if providers.IsNativeCommand(p) {
 			continue // the CLI itself writes to the homes listed above
 		}
 		view.Undeclared = append(view.Undeclared, undeclaredCLI{Profile: p.Name, Engine: p.Engine})

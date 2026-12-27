@@ -1,5 +1,5 @@
 // The dev mock's window socket: GET /api/events (docs/api.md「窗口事件连接」).
-// One WebSocket per window; each feed (ui, bridge, watch, browser, …) is a
+// One WebSocket per window; each feed (ui, watch, browser, …) is a
 // subscription named by `src` and `ws`. A feed is a function (conn, params)
 // that talks to a virtual connection exactly as the per-feed socket handlers
 // of the mock always did: sendJSON, on('text'), on('close'), close(code).

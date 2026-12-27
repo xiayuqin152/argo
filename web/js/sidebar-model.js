@@ -66,7 +66,6 @@ export function unmanagedTitle(t) {
 // not processing, so it does not spin.
 const runningChild = (m) => !m?.task && (m?.status === 'active' || m?.status === 'working' || m?.status === 'running') && ZERO(m.ended);
 const childActive = (a) => nativeMembers(a).some(runningChild);
-const childWaiting = (a) => nativeMembers(a).some((m) => m?.status === 'waiting' && ZERO(m.ended));
 const workflowActive = (a) => runningWorkflows(a?.workflows).length > 0;
 
 // One display status for an owning Agent. A live child or running workflow
@@ -75,7 +74,7 @@ const workflowActive = (a) => runningWorkflows(a?.workflows).length > 0;
 // stays explicit.
 export function agentDisplayStatus(a) {
   const own = uiStatus(a);
-  if (own === 'waiting' || childWaiting(a)) return 'waiting';
+  if (own === 'waiting') return 'waiting';
   if (own === 'error') return 'error';
   if (own === 'working' || childActive(a) || workflowActive(a)) return 'working';
   if (a?.state === 'unknown') return 'unknown';
@@ -116,7 +115,6 @@ function runningWorkflowSummary(w) {
 export function agentDisplayText(a, now = Date.now()) {
   const own = uiStatus(a);
   if (own === 'waiting') return stateLabel(a);
-  if (childWaiting(a)) return '子 Agent 等你回答';
   if (own === 'error' || own === 'working') return stateLabel(a);
   const wfs = runningWorkflows(a?.workflows);
   if (wfs.length) return runningWorkflowSummary(wfs[0]);
@@ -199,7 +197,7 @@ export function nextRowTick(rows, now = Date.now()) {
     for (const w of runningWorkflows(wfs)) takeAge(w.started);
     const members = row?.managed ? nativeMembers(row.agent) : nativeMembers(row);
     for (const m of members) {
-      if ((runningChild(m) || (m?.status === 'waiting' && ZERO(m.ended)))) takeAge(m.started);
+      if (runningChild(m)) takeAge(m.started);
     }
     const a = row?.managed ? row.agent : null;
     if (a && row.status === 'working' && uiStatus(a) === 'working') {
@@ -223,9 +221,8 @@ export function enterTarget(rows) {
 }
 
 export const agentBusy = (a) => agentDisplayStatus(a) === 'working';
-// isNeedsYou covers an unread lead question, including done-asking. Keep the
-// sidebar's existing promotion for an unread owner with an unfinished waiting child.
-export const agentWaiting = (a) => isNeedsYou(a) || (agentDisplayStatus(a) === 'waiting' && a.unread !== false);
+// A child waits on its lead. Only the lead can ask the user a question.
+export const agentWaiting = isNeedsYou;
 
 // One display row. `agent` is a managed summary (GET /api/agents) or, for a
 // not-yet-summarised managed terminal, the terminal's embedded agent state.
@@ -246,9 +243,7 @@ function managedRow(a, terminalId, now = Date.now()) {
     // FT34-04: handed to a fork; a question or an error still says so.
     status, stateText: a.handedTo && status !== 'waiting' && status !== 'error' ? handedText(a.handedTo) : agentDisplayText(a, now),
     handed: !!a.handedTo,
-    // A waiting child is as actionable as a waiting lead; a busy child keeps
-    // a completed lead above ordinary idle rows.
-    attention: Math.max(attention(a), status === 'waiting' && a.unread !== false ? 5 : status === 'working' ? 1 : 0),
+    attention: Math.max(attention(a), status === 'working' ? 1 : 0),
     unseenDone: status === 'done' && a.unread === true,
     unread: isUnread(a) || (status === 'done' && a.unread === true),
   };
@@ -354,11 +349,11 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
 // cache-relevant agent fields so volatile telemetry (`updated`, `activity`,
 // `usage`, `busy`, `stuck`, `patrol`, `reply`, `workflows`, `overlaps`,
 // `checkout`, `lastCheck`, ...) never busts the W8 project/workspace caches.
-export function sidebarGroupItem(item) {
+export function sidebarGroupItem(item, { showDelegates = true } = {}) {
   if (!item) return item;
   if (item.agent) {
     const a = item.agent;
-    const sub = subagentStableKey(a.workflows, nativeMembers(a));
+    const sub = showDelegates && subagentStableKey(a.workflows, nativeMembers(a));
     const p = a.plan;
     const plan = p && Array.isArray(p.items) && Number.isInteger(p.total) && p.total >= 1 && Number.isInteger(p.done)
       ? { done: p.done, total: p.total, ok: p.done >= p.total, current: p.items.find((i) => i.status === 'in_progress')?.text || '' }
@@ -369,7 +364,7 @@ export function sidebarGroupItem(item) {
       agent: {
         title: a.title || '',
         leader: a.leader === true,
-        members: memberSnapshotKey(a.members),
+        members: showDelegates && memberSnapshotKey(a.members),
         fork: !!a.fork,
         earlyEnd: a.earlyEnd || null,
         endReason: a.endReason || '',
@@ -398,7 +393,7 @@ export function sidebarGroupItem(item) {
     };
   }
   if (!item.members && !item.workflows) return item;
-  const sub = subagentStableKey(item.workflows, nativeMembers(item));
+  const sub = showDelegates && subagentStableKey(item.workflows, nativeMembers(item));
   const { members: _m, workflows: _w, ...rest } = item;
   return sub ? { ...rest, subagentKey: sub } : rest;
 }
@@ -484,15 +479,6 @@ export function justStarted(seen, items, now = Date.now()) {
 // touch, which may become a scroll, are left to their own handlers).
 export const selectsOnPress = (e) => e.button === 0 && e.pointerType !== 'touch' && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
 
-// Dual-style sidebar preference ('persona' default <-> 'classic' fallback).
-export const SIDEBAR_STYLE_KEY = 'argo.sidebar.style';
-export const DEFAULT_SIDEBAR_STYLE = 'persona';
-export function normalizeSidebarStyle(raw) {
-  if (typeof raw !== 'string') return DEFAULT_SIDEBAR_STYLE;
-  const trimmed = raw.trim().replace(/^"|"$/g, '');
-  return trimmed === 'classic' ? 'classic' : 'persona';
-}
-
 // Persona sidebar quick status filters (pure predicate + summary counter).
 export const SIDEBAR_FILTERS = Object.freeze(['all', 'unseen', 'working', 'attention', 'pinned']);
 
@@ -541,14 +527,4 @@ export function rowTrailingSignal({ word = null, cache = '', indicator = '', age
   if (indicator === 'interrupted') return { text: statusText('interrupted'), tone: 'interrupted' };
   if (age) return { text: age, tone: 'age' };
   return null;
-}
-
-export function personaTrailingMeta(row, { word = undefined, cache = '', indicator = undefined, age = undefined, now = Date.now() } = {}) {
-  if (!row) return null;
-  return rowTrailingSignal({
-    word: word === undefined ? rowWord(row, now) : word,
-    cache,
-    indicator: indicator === undefined ? sidebarRowIndicator(row) : indicator,
-    age: age === undefined ? rowAge(row, now) : age,
-  });
 }

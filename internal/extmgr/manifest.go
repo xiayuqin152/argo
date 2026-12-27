@@ -58,7 +58,6 @@ type Contributes struct {
 	DomainCleanup        *DomainCleanupSpec `json:"domain_cleanup,omitempty"`
 	MRBadgePath          string             `json:"mr_badge_path,omitempty"`
 	Web                  *WebSpec           `json:"web,omitempty"`
-	VSCode               *VSCodeSpec        `json:"vscode,omitempty"`
 	CLIRules             string             `json:"cli_rules,omitempty"`
 	AgentPrompts         *AgentPromptsSpec  `json:"agent_prompts,omitempty"`
 	HealRulesFile        string             `json:"heal_rules_file,omitempty"`
@@ -106,13 +105,6 @@ type WebSpec struct {
 type WebStyleDef struct {
 	Path string `json:"path"`
 	Cap  string `json:"cap,omitempty"`
-}
-
-type VSCodeSpec struct {
-	Dir           string   `json:"dir"`
-	Entry         string   `json:"entry"`
-	EnvEndpoint   string   `json:"env_endpoint,omitempty"`
-	BridgeMethods []string `json:"bridge_methods,omitempty"`
 }
 
 type AgentPromptsSpec struct {

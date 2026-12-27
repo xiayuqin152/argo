@@ -128,7 +128,7 @@ func TestRunTaskNeverReadsOldOutput(t *testing.T) {
 	}
 	dir := taskTestEnvironment(t)
 	taskTestScript(t, filepath.Join(dir, "codex"), "cat >/dev/null\necho '{\"type\":\"thread.started\",\"thread_id\":\"new\"}'\necho '{\"type\":\"turn.completed\"}'")
-	meta := TaskMeta{ID: "old-output", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	meta := TaskMeta{ID: "old-output", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 	task := writeTaskFixture(t, meta, "x")
 	if err := os.WriteFile(filepath.Join(task, "output.md"), []byte(reportBlock), 0600); err != nil {
 		t.Fatal(err)
@@ -174,7 +174,7 @@ func TestRunTaskSingleRunner(t *testing.T) {
 	pids := filepath.Join(dir, "pids")
 	release := testisolate.NewGate(t)
 	taskTestScript(t, filepath.Join(dir, "claude"), fmt.Sprintf("cat >/dev/null\necho $$ >> %q\n%s || exit $?\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\"}'", pids, release.Command()))
-	meta := TaskMeta{ID: "single-runner", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now()}
+	meta := TaskMeta{ID: "single-runner", CLI: "claude", Engine: "claude", Autonomy: AutonomyReadonly, Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 	writeTaskFixture(t, meta, "x")
 	done := make(chan error, 2)
 	pending := 1

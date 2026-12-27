@@ -210,7 +210,7 @@ func TestApprovalReplayPreservesIfMatch(t *testing.T) {
 	caller := cliCaller{Run: "if-match-agent", Workspace: "ws", Agent: true}
 	route, _ := argocli.LookupRoute("PUT /api/git/settings")
 	request := argocli.Request{Method: "PUT", Path: "/api/git/settings", Body: json.RawMessage(`{}`), IfMatch: "details-revision-1"}
-	item, err := e.s.approvals.create(request, route, caller)
+	item, err := e.s.approvals.create(t.Context(), request, route, caller)
 	if err != nil {
 		t.Fatal(err)
 	}

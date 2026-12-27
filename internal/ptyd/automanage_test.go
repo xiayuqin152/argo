@@ -575,6 +575,27 @@ func TestAttachDetachOlderPtydCompatibility(t *testing.T) {
 	}
 }
 
+func TestShellFilesKeepDiscoveredAliases(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	// serve has already discovered the login shell. ptyd's own catalog is cold.
+	if err := RefreshAutoAliases([]model.Profile{
+		{Command: "codex", Engine: "codex", Alias: true, Hidden: true},
+		{Command: "persona", Engine: "claude", Alias: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := shellIntegration(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "auto-aliases.sh"))
+	if err != nil || strings.Contains(string(b), "__argo_install_auto_alias 'codex'") || !strings.Contains(string(b), "__argo_install_auto_alias 'persona' 1") {
+		t.Fatalf("cold ptyd replaced the login aliases: %v", err)
+	}
+}
+
 func TestAutoAliasesShellIntegration(t *testing.T) {
 	t.Parallel()
 	dir := shortTemp(t)
@@ -753,5 +774,29 @@ func TestHCSessionOnReleaseAgentNilGuardAndGenGuard(t *testing.T) {
 	s.OnReleaseAgent()
 	if err := s.OnAttachAgent("r1", "l1"); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("nil fc OnAttachAgent = %v, want os.ErrClosed", err)
+	}
+}
+
+func TestLateReleaseAfterNextLaunch(t *testing.T) {
+	term := newTestTerminal(nil, Info{ID: "t1", Alive: true, Title: "first", Agent: json.RawMessage(`{"run":"same","launch":"first"}`)}, 1024)
+	term.prevAutoTitle = "sh"
+	c := &client{}
+	term.clients[c] = struct{}{}
+	events := make(chan Event, 4)
+	s := &Server{terms: map[string]*terminal{"t1": term}, subs: map[chan Event]net.Conn{events: nil}}
+	first := term.demoteInPlaceLocked()
+	// The first release is waiting for persistence. The next launch starts
+	// and can even finish on the same shell before that flush returns.
+	term.meta.Agent = json.RawMessage(`{"run":"same","launch":"second"}`)
+	term.meta.EndedAgent = nil
+	s.emitAgentReleased(term, first)
+	second := term.demoteInPlaceLocked()
+	s.emitAgentReleased(term, first)
+	if len(c.events) != 0 || len(events) != 0 {
+		t.Errorf("stale release: %d stream events, %d subscriber events", len(c.events), len(events))
+	}
+	s.emitAgentReleased(term, second)
+	if len(c.events) != 1 || c.events[0].ev.Type != "agent-released" || len(events) != 1 || (<-events).Run != "same" {
+		t.Error("current launch must release once on both streams")
 	}
 }

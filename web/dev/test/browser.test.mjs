@@ -33,12 +33,10 @@ test('address bar normalizes hosts/searches and preserves percent escaping', () 
   assert.equal(normalizeUrl('https://example.test/a%20b?x=%2F'), 'https://example.test/a%20b?x=%2F');
   assert.equal(normalizeUrl('https://example.test/a%2541'), 'https://example.test/a%2541');
 });
-test('address IME Escape is not reused by global Agent/pick handlers', () => {
+test('address IME Escape is not reused by the global pick handler', () => {
   const browser = fs.readFileSync(new URL('../../js/browser.js', import.meta.url), 'utf8');
-  const main = fs.readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
   const pickLine = browser.split('\n').find((line) => line.includes("nativeBrowser('pick'") && line.includes("document.addEventListener('keydown'"));
-  const mainLine = main.split('\n').find((line) => line.includes('agents.drawerOpen()') && line.includes("window.addEventListener('keydown'"));
-  assert.ok(pickLine && mainLine);
+  assert.ok(pickLine);
   const arrow = (line) => {
     const source = line.slice(line.indexOf('(e) =>'), line.lastIndexOf(');'));
     return source.endsWith(', true') ? source.slice(0, -6) : source;
@@ -48,14 +46,10 @@ test('address IME Escape is not reused by global Agent/pick handlers', () => {
     const pickEscape = vm.runInNewContext(arrow(pickLine), {
       picking: 'tab-1', isImeOwned, nativeBrowser: (op, fields) => calls.push([op, fields]),
     });
-    const mainEscape = vm.runInNewContext(arrow(mainLine), {
-      agents: { drawerOpen: () => true, closeDrawer: () => calls.push(['closeDrawer']) }, paletteOpen: () => false, isImeOwned,
-    });
     const e = { key: 'Escape', ...marked, defaultPrevented: false, target: { closest: () => null }, preventDefault() { this.defaultPrevented = true; } };
     const ime = createImeGuard(); ime.start();
     assert.equal(ime.ownsKeyDown(e), true);
     pickEscape(e); // document capture
-    mainEscape(e); // window bubble: the address handler returns without cancelling an IME Escape
     assert.deepEqual(calls, []);
   }
 });

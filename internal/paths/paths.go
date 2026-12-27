@@ -273,21 +273,38 @@ func EnsureSocketPathWithHeadroom(original string, headroom int) (string, error)
 		if err != nil {
 			return "", err
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			return "", fmt.Errorf("%s 不是安全的 socket 别名（不是符号链接）", aliasDir)
-		}
-		dest, err := os.Readlink(aliasDir)
-		if err != nil {
+		if err := validateSocketAliasInfo(aliasDir, parent, info); err != nil {
 			return "", err
-		}
-		if filepath.Clean(dest) != parent {
-			return "", fmt.Errorf("%s 指向意外的目录 %s", aliasDir, dest)
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-			return "", fmt.Errorf("%s 属于其他用户", aliasDir)
 		}
 		return resolved, nil
 	}
+}
+
+// ValidateSocketAlias verifies that an existing aliasDir is a symlink owned by
+// the current user pointing to exactly filepath.Clean(parent). Pure: creates nothing.
+func ValidateSocketAlias(aliasDir, parent string) error {
+	info, err := os.Lstat(aliasDir)
+	if err != nil {
+		return err
+	}
+	return validateSocketAliasInfo(aliasDir, filepath.Clean(parent), info)
+}
+
+func validateSocketAliasInfo(aliasDir, parent string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%s 不是安全的 socket 别名（不是符号链接）", aliasDir)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s 属于其他用户", aliasDir)
+	}
+	dest, err := os.Readlink(aliasDir)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(dest) != parent {
+		return fmt.Errorf("%s 指向意外的目录 %s", aliasDir, dest)
+	}
+	return nil
 }
 
 func socketAliasDir(parent string, nameLen, limit int) (string, error) {

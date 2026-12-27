@@ -71,7 +71,9 @@ func TestSessionReadOnlySnapshots(t *testing.T) {
 					writeSnapshotJSON(t, config, map[string]any{"profiles": []model.Profile{{Name: "Fixture", Engine: engine, Command: "fixture-cli", NativeHome: native}}})
 					cache := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "loom", "clis.json")
 					if state == "warm-catalog" {
-						write(t, cache, `{"version":3,"entries":{}}`)
+						if _, err := providers.RefreshCLIs(providers.CLIDirs(), cache); err != nil {
+							t.Fatal(err)
+						}
 					}
 					// Legacy workspace/run/task records force the quiet decoder paths.
 					wsPath := filepath.Join(home, "workspaces.json")

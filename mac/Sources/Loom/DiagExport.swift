@@ -76,10 +76,20 @@ final class DiagExportCenter: ObservableObject {
                 return DiagHostPart(name: host.displayName, result: .success(data))
             }
             guard let token = try DeviceTokenStore.read(host.id) else {
-                throw LoomError.message("钥匙串里没有这台远程的设备凭据，请重新配对")
+                throw LoomError.message("本地凭据存储里没有这台远程的设备凭据，请重新配对")
+            }
+            let tailcatAddress: String?
+            if host.transport == .tailcat {
+                guard let address = try TailcatCredentialStore.read(host.id) else {
+                    throw LoomError.message("本地凭据存储里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码")
+                }
+                tailcatAddress = address
+            } else {
+                tailcatAddress = nil
             }
             let raw = try await DoctorGateway.fetch(host: host, token: token, path: path,
-                                                    maxBytes: DiagBundle.maxResponseBytes, seconds: 90, what: "诊断包")
+                                                    maxBytes: DiagBundle.maxResponseBytes, seconds: 90, what: "诊断包",
+                                                    tailcatAddress: tailcatAddress)
             return DiagHostPart(name: host.displayName, result: .success(try DiagBundle.decode(raw)))
         } catch {
             return DiagHostPart(name: host.displayName, result: .failure(error))

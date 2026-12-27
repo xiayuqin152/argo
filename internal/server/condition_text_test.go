@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -225,7 +226,7 @@ func TestConditionalWakeTextValidationAndPurge(t *testing.T) {
 			t.Fatalf("cold load resumed a rewritten condition: %+v", got)
 		}
 		if got.ID == it.ID {
-			if err := e.s.conditionSource(got, true); err == nil {
+			if err := e.s.conditionSource(&got); err == nil {
 				t.Fatal("rewritten result accepted for delivery before observation")
 			}
 		}
@@ -239,7 +240,7 @@ func TestConditionTextSharedSubscriptionAndBudget(t *testing.T) {
 	e, source, _, _ := conditionalFixture(t)
 	target := readTerm(t, e, source.WS, `echo READY; read x; for i in $(seq 1 40000); do echo 'row with data'; done; read x`)
 	waitScreen(t, e, target, "READY")
-	hub := &conditionHub{s: e.s, kickCh: make(chan struct{}, 1)}
+	hub := newConditionHub(e.s)
 	streams := map[string]*conditionOutput{}
 	items := []terminalWake{{Source: conditionSource, Status: "observing", Condition: wakeCondition{Terminal: target, Kind: "text"}}, {Source: conditionSource, Status: "observing", Condition: wakeCondition{Terminal: target, Kind: "text"}}}
 	hub.syncText(items, streams)
@@ -296,5 +297,105 @@ func TestConditionTextSharedSubscriptionAndBudget(t *testing.T) {
 			t.Fatalf("subscription not detached: %+v", info)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestConditionalWakeTextExitAfterNonMatchingOutput(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		script   string
+		preStep  bool
+		wantText string
+	}{
+		{
+			name:     "with-newline",
+			script:   `echo READY; read x; printf 'error: build failed\n'`,
+			wantText: "build failed",
+		},
+		{
+			name:     "without-newline",
+			script:   `echo READY; read x; printf 'error: build failed'`,
+			wantText: "build failed",
+		},
+		{
+			name:     "after-prior-context",
+			script:   `echo READY; read x; printf 'step one\n'; read x; printf 'error: build failed\n'`,
+			preStep:  true,
+			wantText: "build failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, source, log, _ := conditionalFixture(t)
+			target := readTerm(t, e, source.WS, tc.script)
+			waitScreen(t, e, target, "READY")
+			it := postTextCondition(t, e, source, target, "MATCH_NEVER")
+
+			if tc.preStep {
+				if err := e.s.PTY.Input(target, []byte("first\n")); err != nil {
+					t.Fatal(err)
+				}
+				waitScreen(t, e, target, "step one")
+				e.s.wakes.advanceConditions(time.Now())
+				got := e.s.wakes.list(source.ID)[0]
+				if got.Status != "observing" || !strings.Contains(got.Condition.Context, "step one") {
+					t.Fatalf("pre-step did not populate rolling context: %+v", got)
+				}
+			}
+
+			if err := e.s.PTY.Input(target, []byte("go\n")); err != nil {
+				t.Fatal(err)
+			}
+			waitScreen(t, e, target, tc.wantText)
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				info, err := e.s.PTY.Get(target)
+				if err == nil && !info.Alive {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("target did not exit")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			// First pass scans non-matching output and resolves the text wake as exited.
+			e.s.wakes.advanceConditions(time.Now())
+			got := e.s.wakes.list(source.ID)[0]
+			if got.ID != it.ID || got.Status != "pending" || got.Condition.Outcome != "exited" || got.Condition.Context != "" {
+				t.Fatalf("resolved wake corrupted or retained context: %+v", got)
+			}
+			if got.Condition.Content != conditionContent(got) {
+				t.Fatalf("resolved wake persisted mismatched content digest: %+v", got)
+			}
+			if got.Condition.Offset <= it.Condition.Offset {
+				t.Fatalf("expected scanConditionText to advance offset before exit: before=%d after=%d", it.Condition.Offset, got.Condition.Offset)
+			}
+
+			// Second advanceConditions pass (matching h.changed self-kick) and reload
+			// must not misclassify the resolved wake as tampered content.
+			e.s.wakes.advanceConditions(time.Now())
+			e.s.wakes.reload()
+			got = e.s.wakes.list(source.ID)[0]
+			if got.Status != "pending" || got.Reason != "" || got.Condition.Context != "" {
+				t.Fatalf("resolved wake lost after follow-up advance/reload: %+v", got)
+			}
+
+			// Digest check must still detect tampering on Text/Pattern after resolution.
+			tampered := got
+			tampered.Text = "[已清理]"
+			if err := e.s.conditionSource(&tampered); !errors.Is(err, errConditionContent) {
+				t.Fatalf("tampered resolved wake was not rejected: %v", err)
+			}
+
+			e.s.wakes.deliverDue(time.Now())
+			waitWakeText(t, log, "[Argo 条件] 目标已退出，条件未满足")
+			got = e.s.wakes.list(source.ID)[0]
+			if got.Status != "delivered" || got.Condition.Context != "" {
+				t.Fatalf("exited wake not delivered cleanly: %+v", got)
+			}
+		})
 	}
 }

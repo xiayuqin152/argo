@@ -61,6 +61,6 @@ final class BrowserTabStateWiringTests: XCTestCase {
         XCTAssertTrue(frames.contains("struct FeedbackMark: Sendable"))
         XCTAssertTrue(frames.contains("private struct MainActorBox<Value>: @unchecked Sendable"))
         XCTAssertTrue(frames.contains("withTaskGroup(of: FeedbackStartOutcome.self)"))
-        XCTAssertTrue(frames.contains("view.evaluateJavaScript(source, in: frame, contentWorld: BrowserTabsController.agentWorld)"))
+        XCTAssertTrue(frames.contains("view.evaluateJavaScript(source, in: frame, contentWorld: BrowserTabsController.agentWorld, timeout: timeout())"))
     }
 }

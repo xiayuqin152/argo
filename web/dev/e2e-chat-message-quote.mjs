@@ -91,7 +91,9 @@ async function ready() {
   await page.evaluate(id => { const c = window.__quoteChat = __loom.term.paneOf(id).chat; clearTimeout(c.timer); c.schedulePoll = () => {}; }, agent.id);
 }
 async function selectText(needle, fragment, selector = 'p') {
+  await page.waitForFunction(() => !__quoteChat.pinningLayout);
   await message(needle).scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => !__quoteChat.stuck || __quoteChat.scroller.scrollHeight - __quoteChat.scroller.scrollTop - __quoteChat.scroller.clientHeight < 50);
   await message(needle).evaluate((node, { fragment, selector }) => {
     __quoteChat.input.blur(); const el = node.querySelector(selector), r = document.createRange();
     if (fragment === null) r.selectNodeContents(el);
@@ -123,11 +125,23 @@ try {
   check(await quote('FRAGMENT').isVisible(), 'message quote action is discoverable without hover');
   await input().fill('keep my draft'); await input().evaluate(el => el.setSelectionRange(3, 3));
   await selectText('FRAGMENT', 'beta gamma');
-  const anchor = await message('FRAGMENT').evaluate(node => { window.__anchorNode = node; return node.getBoundingClientRect().top - __quoteChat.scroller.getBoundingClientRect().top; });
+  await page.waitForSelector('.chat-selection-bar:visible');
+  check(await quote('FRAGMENT').evaluate(button => {
+    const r = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  }), 'the inline comment bar leaves the quote action reachable');
+  const anchor = await message('FRAGMENT').evaluate(node => {
+    window.__anchorNode = node;
+    return node.getBoundingClientRect().top - __quoteChat.scroller.getBoundingClientRect().top;
+  });
   await quote('FRAGMENT').click(); let s = await state();
   check(s.refs.length === 1 && s.refs[0].text.includes('\nbeta gamma\n') && s.refs[0].label.includes('选中片段') && s.text === 'keep my draft', 'mouse fragment quote preserves existing draft');
-  check(await message('FRAGMENT').evaluate((node, y) => node === __anchorNode && Math.abs(node.getBoundingClientRect().top - __quoteChat.scroller.getBoundingClientRect().top - y) <= 2, anchor), 'quoting retains the history message and viewport anchor');
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await message('FRAGMENT').evaluate(node => ({
+    y: node.getBoundingClientRect().top - __quoteChat.scroller.getBoundingClientRect().top,
+    same: node === __anchorNode,
+  }));
+  check(after.same && Math.abs(after.y - anchor) <= 2, 'quoting retains the history message and viewport anchor', { anchor, after });
   await page.screenshot({ path: `${out}/chat-message-quote.png` });
   await remove(); check((await state()).refs.length === 0 && (await state()).text === 'keep my draft', 'quote removal preserves the draft');
   await page.evaluate(() => getSelection().removeAllRanges()); await quote('FULL-MESSAGE').click(); s = await state();
@@ -152,7 +166,7 @@ try {
   await page.evaluate(() => getSelection().removeAllRanges()); await quote('FRAGMENT').dispatchEvent('click', { detail: 1 });
   check((await state()).refs[0].text.includes('\nalpha beta\n'), 'touch pointer snapshots survive selection collapse before click'); await remove();
   await selectText('FRAGMENT', 'gamma delta');
-  const box = await quote('FRAGMENT').boundingBox(); await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  await quote('FRAGMENT').tap();
   check((await state()).refs[0].text.includes('\ngamma delta\n'), 'touch activation quotes the selected fragment'); await remove();
   await selectText('FRAGMENT', 'beta');
   await quote('FRAGMENT').dispatchEvent('pointerdown', { button: 0, isPrimary: true, pointerType: 'mouse', bubbles: true, cancelable: true });
@@ -180,7 +194,9 @@ try {
     const c = __quoteChat, saved = JSON.parse(localStorage.getItem(c.draftStoreKey) || '{}')[c.draftID];
     el.value = value; el.setSelectionRange(value.length, value.length); el.dispatchEvent(new Event('input', { bubbles: true }));
     return saved;
-  }, oversized); s = await state();
+  }, oversized);
+  await page.waitForFunction(() => !__quoteChat.draftSaveTimer);
+  s = await state();
   check(s.text === oversized && s.refs.length === 1 && !!s.warning && JSON.stringify(s.saved) === JSON.stringify(saved), 'oversized editing keeps current content and the last complete localStorage draft', { beforeAt: saved.at, afterAt: s.saved?.at, beforeCaret: saved.caret, afterCaret: s.saved?.caret });
   await page.evaluate(async () => { __quoteChat.notice.textContent = ''; await __quoteChat.poll(); });
   await pane().locator('.chat-file-input').setInputFiles({ name: 'quote-fixture.txt', mimeType: 'text/plain', buffer: Buffer.from('private quote fixture') });
@@ -189,12 +205,14 @@ try {
   await pane().getByRole('button', { name: /^移除附件 / }).click();
   const queuePath = url => url.pathname === `/api/agents/${run}/queue`;
   let refused = 0;
-  const refuse = async route => { if (route.request().method() !== 'POST') return route.continue(); refused++; await route.fulfill({ status: 403, json: { error: 'private quote refusal' } }); };
+  const refuse = async route => { if (route.request().method() !== 'POST') return route.continue(); refused++; await route.fulfill({ status: 403, json: { error: 'private quote refusal', notSent: true } }); };
   await page.route(queuePath, refuse); await pane().locator('.chat-send').click();
   await until(async () => (await state()).pending.some(p => p.failed), 'failed quote receipt'); s = await state();
   check(refused === 1 && s.text === oversized && s.refs.length === 1 && !!s.warning && JSON.stringify(s.saved) === JSON.stringify(saved), 'failed oversized send restores current quote content, warning and last complete stored entry');
   await page.unroute(queuePath, refuse);
-  await input().fill('send this quote'); s = await state();
+  await input().fill('send this quote');
+  await page.waitForFunction(() => !__quoteChat.draftSaveTimer);
+  s = await state();
   check(!s.warning && s.saved.text === 'send this quote' && s.saved.refs.length === 1, 'shortening resumes complete draft saving and clears the warning');
   const expected = ['send this quote', s.refs[0].text].join('\n'), attempts = s.pending.length;
   await input().dispatchEvent('compositionstart'); await input().dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true, keyCode: 229 }); await input().dispatchEvent('compositionend');
@@ -202,13 +220,14 @@ try {
   await pane().locator('.chat-send').click(); await until(() => received().includes(expected), 'explicit quote delivery to private CLI'); s = await state();
   check(received().filter(text => text === expected).length === 1 && s.text === '' && s.refs.length === 0 && !s.saved && !s.warning, 'explicit successful send delivers the exact quote once and clears persistent draft and warning');
   await clear(); await input().fill('clear this draft'); await page.evaluate(() => getSelection().removeAllRanges()); await quote('FRAGMENT').click(); await input().fill(oversized.repeat(2));
+  await page.waitForFunction(() => !__quoteChat.draftSaveTimer);
   check(!!(await state()).warning, 'clear fixture starts with an oversized quote draft'); await clear(); s = await state();
   check(!s.saved && !s.warning && !s.refs.length && !s.text, 'clearing removes the old persisted quote and save warning');
   await input().fill('old asynchronous draft'); await quote('FRAGMENT').click();
   let held, queued = 0;
   const hold = async route => { if (route.request().method() !== 'POST') return route.continue(); queued++; held = route; };
   await page.route(queuePath, hold); await pane().locator('.chat-send').click(); await until(() => queued === 1, 'held private quote send');
-  await switchSession('late-quote-session'); await held.fulfill({ status: 409, json: { error: 'native session changed' } });
+  await switchSession('late-quote-session'); await held.fulfill({ status: 409, json: { error: 'native session changed', notSent: true } });
   await until(async () => (await state()).pending.at(-1)?.failed, 'late send failure'); s = await state();
   check(s.session === 'late-quote-session' && s.text === '' && s.refs.length === 0 && !s.saved, 'a late send failure cannot restore stale quote refs into a new native session');
   await page.unroute(queuePath, hold);

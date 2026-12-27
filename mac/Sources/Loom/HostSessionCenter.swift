@@ -18,10 +18,6 @@ final class HostSessionCenter {
     /// host goes offline, is removed, or registers successfully.
     private var rejections: [UUID: String] = [:]
     private var registrationStopped: String?
-    /// The editor origin the local router issued for each host. It exists only
-    /// while that host is online; the window installs the cookie and limits
-    /// iframe navigation to exactly these origins.
-    private var editorOrigins: [UUID: String] = [:]
     private var hostObservation: AnyCancellable?
     private var externalRecovery: ExternalRecoveryMonitor?
     /// MAC-03: App Nap coalesces the tunnel heartbeat and the AttentionHost
@@ -51,12 +47,6 @@ final class HostSessionCenter {
     /// A session was created for a saved host that had none (a host added while
     /// running); the window binds it so its browser and callbacks work.
     var onSession: ((HostSession) -> Void)?
-    /// The shell must install this cookie before the page may load the host's
-    /// editor iframe.
-    var onEditor: ((EditorCredentials) -> Void)?
-    /// The host's E_host is gone (offline, re-registered or removed): the
-    /// window deletes its `loom_editor_<port>` cookie from the shared store.
-    var onEditorOriginRetired: ((UUID, String) -> Void)?
 
     private init() {}
 
@@ -78,11 +68,6 @@ final class HostSessionCenter {
                 self.rejections[hostID] = message ?? "未知原因"
             }
             self.publish()
-        }
-        registration.onEditor = { [weak self] credentials in
-            guard let self else { return }
-            self.editorOrigins[credentials.hostID] = credentials.origin
-            self.onEditor?(credentials)
         }
         // Wake and network recovery must reach the registration channel and
         // every host even when its tunnel was torn down after the third
@@ -172,12 +157,7 @@ final class HostSessionCenter {
             switch event {
             case .offline(let id), .unregister(let id):
                 self?.rejections[id] = nil
-                self?.retireEditorOrigin(id)
-            case .online(let registration):
-                // The router closes the old route and its E_host when the same
-                // host registers again; the next editor request issues a new
-                // origin and credential.
-                self?.retireEditorOrigin(registration.hostID)
+            case .online: break
             }
             self?.registration.handle(event)
         }
@@ -209,47 +189,9 @@ final class HostSessionCenter {
     /// A saved host was removed from the app: revoke its route and stop its
     /// transport. Remote data and processes are untouched.
     func remove(_ id: UUID) {
-        retireEditorOrigin(id)
         guard let session = sessions.removeValue(forKey: id) else { return }
         session.remove()
         publish()
-    }
-
-    /// Drop one host's issued E_host and let the window delete its cookie. A
-    /// later editor request creates a new origin and credential.
-    private func retireEditorOrigin(_ id: UUID) {
-        guard let origin = editorOrigins.removeValue(forKey: id) else { return }
-        onEditorOriginRetired?(id, origin)
-    }
-
-    /// The online host owning this issued editor origin.
-    func editorHostID(forOrigin origin: String?) -> UUID? {
-        guard let origin,
-              let id = editorOrigins.first(where: { $0.value == origin })?.key,
-              sessions[id]?.isOnline == true else { return nil }
-        return id
-    }
-
-    /// The name of the dev machine owning this editor origin, for native JS
-    /// panels opened by a sandboxed editor frame or its `about:blank` children.
-    func editorHostName(forOrigin origin: String?) -> String? {
-        guard let id = editorHostID(forOrigin: origin) else { return nil }
-        return sessions[id]?.displayName
-    }
-
-    /// The name of the dev machine owning this editor origin, for native JS
-    /// panels opened by a sandboxed editor frame.
-    func editorHostName(for url: URL?) -> String? {
-        editorHostName(forOrigin: url.flatMap(EditorOrigins.origin(of:)))
-    }
-
-    /// The origins an iframe may load right now: issued by the router for a
-    /// host whose own connection is online. A dead host's old origin is not
-    /// allowed even if its port is later reused.
-    func editorFrameOrigins() -> Set<String> {
-        Set(editorOrigins.compactMap { id, origin in
-            sessions[id]?.isOnline == true ? origin : nil
-        })
     }
 
     /// App termination. Closing the registration WebSocket already revokes
@@ -275,11 +217,6 @@ final class HostSessionCenter {
 
     private func publish() {
         guard !batchingPublish else { return }
-        // An origin is valid only while its host session is online. This also
-        // covers a disconnect whose registration event did not reach us.
-        for id in Array(editorOrigins.keys) where sessions[id]?.isOnline != true {
-            retireEditorOrigin(id)
-        }
         napActivity.update(live: remoteSessions.contains { $0.state.holdsConnectionActivity })
         Overview.shared.sync(sessions: all)
         onChange?()

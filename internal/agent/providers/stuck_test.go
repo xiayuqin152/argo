@@ -175,8 +175,15 @@ func TestClaudeFailedResultsMakeALoop(t *testing.T) {
 	if len(a.Results) != 18 || a.Results[0].Text != "跑测试 ./x" || !a.Results[0].Failed || a.Results[0].Wait || a.Results[1].Failed || !a.Results[17].Wait {
 		t.Fatalf("results = %+v", a.Results)
 	}
-	if n := len(a.Steps); n < 3 || a.Steps[n-3].Text != "跑测试 ./x" || !a.Steps[n-3].Failed || a.Steps[n-2].Failed || !a.Steps[n-1].Failed {
+	// The six identical polls are separate invocations, each with its own result.
+	if len(a.Steps) != len(a.Results) {
 		t.Fatalf("steps = %+v", a.Steps)
+	}
+	for i, step := range a.Steps {
+		r := a.Results[i]
+		if step.Call == nil || step.Call != r.Call || step.Text != r.Text || !step.Ended || step.Failed != r.Failed {
+			t.Fatalf("step %d = %+v, result = %+v", i, step, r)
+		}
 	}
 	a.Status = model.Active
 	st := state.Stuckness(a, time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC))

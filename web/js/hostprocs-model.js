@@ -146,14 +146,18 @@ export function spaceSummary(list, usages, at) {
 // this workspace, live terminal xterms. They all render in the page's
 // WebContent processes, which the public API cannot measure one by one.
 export function argoParts({ editors, editorShown, tabs, terminals, terminalMax, inShell }) {
-  const hidden = Math.max(0, editors - (editorShown ? 1 : 0));
+  const hasEditors = editors !== undefined && editors !== null;
+  const hidden = hasEditors ? Math.max(0, editors - (editorShown ? 1 : 0)) : 0;
   const text = [
-    `编辑器 ${editors} 个${hidden ? `（隐藏 ${hidden} 个）` : ''}`,
+    hasEditors ? `编辑器 ${editors} 个${hidden ? `（隐藏 ${hidden} 个）` : ''}` : '',
     inShell ? `网页标签 ${tabs} 个` : '',
     `实时终端 ${terminals} 个`,
   ].filter(Boolean).join(' · ');
+  const where = hasEditors
+    ? (inShell ? '编辑器、网页标签和终端都在 Mac 壳的 WebKit 网页进程里渲染' : '编辑器和终端都在你浏览器的这个标签页里渲染')
+    : (inShell ? '网页标签和终端都在 Mac 壳的 WebKit 网页进程里渲染' : '终端都在你浏览器的这个标签页里渲染');
   return {
     text, hidden,
-    title: `${inShell ? '编辑器、网页标签和终端都在 Mac 壳的 WebKit 网页进程里渲染' : '编辑器和终端都在你浏览器的这个标签页里渲染'}；公开 API 拿不到这些网页进程各自的内存，这里只数个数。实时终端最多 ${terminalMax} 个，超出的最久未用的先释放`,
+    title: `${where}；公开 API 拿不到这些网页进程各自的内存，这里只数个数。实时终端最多 ${terminalMax} 个，超出的最久未用的先释放`,
   };
 }

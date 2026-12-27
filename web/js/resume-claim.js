@@ -3,13 +3,15 @@
 // the single decider and writer, so the drawer button, the self-heal card and
 // loomd's own automatic resume (FT154-01) send at most once per error
 // (BG222-02, BG234-02).
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
 import { errorIdentity } from './usage.js';
 import { errorLine } from './error-model.js';
 
 export async function claimResume(a) {
+  const hostID = a?.hostID || activeHostID();
   try {
-    return (await api.resume(a.run, { error: errorIdentity(a) })) || { sent: false, reason: 'failed', message: 'Argo 没有返回结果' };
+    return (await apiFor(hostID).resume(a.run, { error: errorIdentity(a) })) || { sent: false, reason: 'failed', message: 'Argo 没有返回结果' };
   } catch (e) {
     // A run whose terminal is gone (404) cannot be continued.
     return { sent: false, reason: e.status === 404 ? 'exited' : 'failed', message: errorLine(e) };

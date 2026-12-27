@@ -10,9 +10,9 @@ test('F1 historical team keeps file preview available without a live summary', a
   try {
     await settle(); await settle();
     p.openMember(members[0].id); await settle(); await settle();
-    // onAgents/update explicitly permits a pane backed by its scoped detail
+    // onAgents explicitly permits a pane backed by its scoped detail
     // after the run disappears from the live summary map.
-    f.app.agents.delete('lead'); p.update(); p.renderSummary();
+    f.app.agents.delete('lead'); p.onAgents(new Set(['lead']));
     assert.equal(p.agent, null); assert.equal(p.detail.leader, true);
     assert.equal(f.agents.contextOfRun('lead'), null);
     const existing = p.body.querySelector('[aria-label="打开任务 fixture-0 的报告文件"]');

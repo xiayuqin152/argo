@@ -154,6 +154,91 @@ func TestReplacedRecordIsReadFromTheStart(t *testing.T) {
 	}
 }
 
+func TestAtomicTranscriptReplacementReindexes(t *testing.T) {
+	for _, entry := range []string{"touch", "rescan", "reload"} {
+		t.Run(entry, func(t *testing.T) {
+			ix, _, cache := newIndex(t)
+			claudeHomes, _ := ix.Homes()
+			nativeHome := claudeHomes[0]
+			path := filepath.Join(nativeHome, "projects", "-p", "replaced.jsonl")
+			ctx := context.Background()
+			prefix := strings.Repeat("{\"type\":\"progress\"}\n", 256)
+			prompt := func(content string) string {
+				return `{"type":"user","sessionId":"replaced","message":{"content":"` + content + `"}}` + "\n"
+			}
+			writeFile(t, path, prefix+prompt("old prompt"))
+			list := func(index *Index) Session {
+				t.Helper()
+				rows, err := index.List(ctx, "")
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("sessions = %+v, err = %v", rows, err)
+				}
+				return rows[0]
+			}
+			if got := list(ix); got.FirstPrompt != "old prompt" || got.Messages != 1 {
+				t.Fatalf("initial session = %+v", got)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := path + ".tmp"
+			writeFile(t, replacement, prefix+prompt("new prompt"))
+			if err := os.Chtimes(replacement, before.ModTime(), before.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(prefix) < headBytes || os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("fixture must replace the inode while preserving size, mtime, and the first 4 KiB")
+			}
+
+			var offsets []int64
+			orig := recordReader
+			recordReader = func(f *os.File) io.Reader {
+				offset, err := f.Seek(0, io.SeekCurrent)
+				if err != nil {
+					t.Error(err)
+				}
+				offsets = append(offsets, offset)
+				return orig(f)
+			}
+			t.Cleanup(func() { recordReader = orig })
+			checkReplacement := func(got Session) {
+				t.Helper()
+				if got.FirstPrompt != "new prompt" || got.Messages != 1 {
+					t.Fatalf("replacement was not reindexed: prompt=%q messages=%d", got.FirstPrompt, got.Messages)
+				}
+			}
+			if entry == "touch" {
+				got, ok, err := ix.Touch(ctx, "claude", nativeHome, path)
+				if err != nil || !ok {
+					t.Fatalf("Touch: ok=%v err=%v", ok, err)
+				}
+				checkReplacement(got)
+			}
+			if entry == "reload" {
+				ix = New(Options{CacheDir: cache})
+			}
+			checkReplacement(list(ix))
+			reopened := New(Options{CacheDir: cache})
+			checkReplacement(list(reopened))
+			if len(offsets) != 1 || offsets[0] != 0 {
+				t.Fatalf("replacement read offsets = %v, want one read from zero", offsets)
+			}
+			appendFile(t, path, prompt("appended prompt"))
+			if got := list(reopened); got.FirstPrompt != "new prompt" || got.Messages != 2 || len(offsets) != 2 || offsets[1] != after.Size() {
+				t.Fatalf("append after replacement: prompt=%q messages=%d offsets=%v", got.FirstPrompt, got.Messages, offsets)
+			}
+		})
+	}
+}
+
 func TestCodexRootSessionsAndNativeTitle(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	cwd := "/work/loom"
@@ -707,8 +792,13 @@ func TestClaudeTitleOnlyAppendPreservesUpdatedOrder(t *testing.T) {
 		t.Fatalf("initial vault order/updated: %+v", snap)
 	}
 
-	// Append title-only custom-title record (advances filesystem mtime to now).
-	appendFile(t, oldPath, `{"type":"custom-title","sessionId":"`+oldID+`","customTitle":"旧会话改名"}`+"\n")
+	// Neither an incomplete append nor the completed rename is a new turn.
+	appendFile(t, oldPath, `{"type":"custom-title","sessionId":"`+oldID+`","timestamp":"2026-11-30T10:00:00Z",`)
+	ix.SyncNativeTitle(ctx, "claude", claudeHome, oldID, oldPath)
+	if snap, _ := ix.Snapshot(); len(snap) != 2 || snap[1].ID != oldID || !snap[1].Updated.Equal(tOld) {
+		t.Fatalf("partial rename reordered vault: %+v", snap)
+	}
+	appendFile(t, oldPath, `"customTitle":"旧会话改名"}`+"\n")
 	ix.SyncNativeTitle(ctx, "claude", claudeHome, oldID, oldPath)
 
 	snap, _ = ix.Snapshot()
@@ -786,4 +876,96 @@ func TestSyncNativeTitleBusyScanGateQueuesRefresh(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+func TestCodexThreadSpawnWithoutParentThreadIDIsNonRoot(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	ctx := context.Background()
+	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "11", "20")
+	prompt := `{"type":"response_item","timestamp":"2026-11-20T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}` + "\n"
+
+	rollouts := []struct {
+		name     string
+		id       string
+		meta     string
+		wantRoot bool
+	}{
+		{
+			name:     "root-cli",
+			id:       "0199bbbb-0000-7000-8000-000000000001",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000001","cwd":"/work/repo","source":"cli"}}`,
+			wantRoot: true,
+		},
+		{
+			name:     "subagent-wire-no-parent-id",
+			id:       "0199bbbb-0000-7000-8000-000000000002",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000002","cwd":"/work/repo","source":{"subagent":{"thread_spawn":{"agent_path":"/root/worker"}}}}}`,
+			wantRoot: false,
+		},
+		{
+			name:     "subagent-wire-empty-thread-spawn",
+			id:       "0199bbbb-0000-7000-8000-000000000003",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000003","cwd":"/work/repo","source":{"subagent":{"thread_spawn":{}}}}}`,
+			wantRoot: false,
+		},
+		{
+			name:     "subagent-fallback-no-parent-id",
+			id:       "0199bbbb-0000-7000-8000-000000000004",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000004","cwd":"/work/repo","originator":123,"source":{"subagent":{"thread_spawn":{"agent_path":"/root/worker"}}}}}`,
+			wantRoot: false,
+		},
+		{
+			name:     "root-null-thread-spawn-wire",
+			id:       "0199bbbb-0000-7000-8000-000000000005",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000005","cwd":"/work/repo","source":{"subagent":{"thread_spawn":null}}}}`,
+			wantRoot: true,
+		},
+		{
+			name:     "root-non-object-subagent-wire",
+			id:       "0199bbbb-0000-7000-8000-000000000006",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000006","cwd":"/work/repo","source":{"subagent":"review"}}}`,
+			wantRoot: true,
+		},
+		{
+			name:     "root-null-thread-spawn-fallback",
+			id:       "0199bbbb-0000-7000-8000-000000000007",
+			meta:     `{"type":"session_meta","timestamp":"2026-11-20T10:00:00Z","payload":{"id":"0199bbbb-0000-7000-8000-000000000007","cwd":"/work/repo","originator":123,"source":{"subagent":{"thread_spawn":null}}}}`,
+			wantRoot: true,
+		},
+	}
+
+	wantIDs := map[string]bool{}
+	for _, r := range rollouts {
+		writeFile(t, filepath.Join(dayDir, "rollout-"+r.name+".jsonl"), r.meta+"\n"+prompt)
+		if r.wantRoot {
+			wantIDs[r.id] = true
+		}
+		// Verify direct parity between parseLine (wire/fallback) and parseLineObject (untyped).
+		stTyped := &fileState{Engine: "codex"}
+		stUntyped := &fileState{Engine: "codex"}
+		parseLine("codex", stTyped, []byte(r.meta))
+		parseLineObject("codex", stUntyped, []byte(r.meta))
+		if stTyped.Root != r.wantRoot || stUntyped.Root != r.wantRoot {
+			t.Fatalf("%s: Root typed=%v untyped=%v, want %v", r.name, stTyped.Root, stUntyped.Root, r.wantRoot)
+		}
+	}
+
+	list, err := ix.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs := func(label string, got []Session) {
+		t.Helper()
+		if len(got) != len(wantIDs) {
+			t.Fatalf("%s len=%d (%+v), want %d", label, len(got), got, len(wantIDs))
+		}
+		for _, s := range got {
+			if !wantIDs[s.ID] {
+				t.Fatalf("%s leaked non-root session %q", label, s.ID)
+			}
+		}
+	}
+	checkIDs("List", list)
+	snap, _ := ix.Snapshot()
+	checkIDs("Snapshot", snap)
 }

@@ -212,12 +212,12 @@ func TestParallelScanNativeUsageResetHandoff(t *testing.T) {
 	it0 := scanItem{home: home, path: p0, info: info0, prev: svc.files[p0], action: actionAppend}
 	it1 := scanItem{home: home, path: p1, info: info1, prev: svc.files[p1], action: actionAppend}
 	items := []scanItem{it0, it1}
-	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay, loc: loc}
+	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay}
 
 	// Simulate parallel readItem calls completing out-of-order (it1 read before it0),
 	// then merged strictly in order (0 then 1).
-	res1 := readItem(it1)
-	res0 := readItem(it0)
+	res1 := readItem(t.Context(), it1)
+	res0 := readItem(t.Context(), it0)
 	if !res0.reset {
 		t.Fatalf("expected ErrNativeUsageReset on truncated p0, got res0=%+v", res0)
 	}
@@ -237,5 +237,15 @@ func TestParallelScanNativeUsageResetHandoff(t *testing.T) {
 	// p1 must have claimed handoff-msg (input 5+10=15, output 5+20=25, requests 2)!
 	if len(st1.Buckets) != 1 || st1.Buckets[0].Input != 15 || st1.Buckets[0].Output != 25 || st1.Buckets[0].Requests != 2 {
 		t.Fatalf("p1 failed to claim handoff-msg after p0 ErrNativeUsageReset: %+v", st1.Buckets)
+	}
+}
+
+func TestScanWorkerLimit(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	for _, tc := range []struct{ procs, want int }{{1, 1}, {3, 3}, {16, 8}} {
+		runtime.GOMAXPROCS(tc.procs)
+		if got := scanWorkerCount(); got != tc.want {
+			t.Fatalf("GOMAXPROCS=%d: got %d workers, want %d", tc.procs, got, tc.want)
+		}
 	}
 }

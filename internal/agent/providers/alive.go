@@ -14,6 +14,7 @@ import (
 type wrapperProcess struct {
 	PID          int
 	ProcessStart string
+	TerminalID   string
 	Exited       bool
 }
 
@@ -55,7 +56,7 @@ func readWrapperProcessCached(run string) (wrapperProcess, error) {
 		if readErr != nil {
 			return wrapperProcess{}, readErr
 		}
-		return wrapperProcess{PID: rt.PID, ProcessStart: rt.ProcessStart, Exited: rt.Exited != nil}, nil
+		return wrapperProcess{PID: rt.PID, ProcessStart: rt.ProcessStart, TerminalID: rt.TerminalID, Exited: rt.Exited != nil}, nil
 	}
 	if !info.Mode().IsRegular() {
 		wrapperProcessCache.Lock()
@@ -65,7 +66,7 @@ func readWrapperProcessCached(run string) (wrapperProcess, error) {
 		if readErr != nil {
 			return wrapperProcess{}, readErr
 		}
-		return wrapperProcess{PID: rt.PID, ProcessStart: rt.ProcessStart, Exited: rt.Exited != nil}, nil
+		return wrapperProcess{PID: rt.PID, ProcessStart: rt.ProcessStart, TerminalID: rt.TerminalID, Exited: rt.Exited != nil}, nil
 	}
 	stamp := taskFileStamp(info)
 	wrapperProcessCache.Lock()
@@ -83,7 +84,7 @@ func readWrapperProcessCached(run string) (wrapperProcess, error) {
 		wrapperProcessCache.Unlock()
 		return wrapperProcess{}, err
 	}
-	proc := wrapperProcess{PID: rt.PID, ProcessStart: rt.ProcessStart, Exited: rt.Exited != nil}
+	proc := wrapperProcess{PID: rt.PID, ProcessStart: rt.ProcessStart, TerminalID: rt.TerminalID, Exited: rt.Exited != nil}
 	wrapperProcessCache.Lock()
 	if len(wrapperProcessCache.byPath) >= runtimeWrapperCacheCap {
 		clear(wrapperProcessCache.byPath)

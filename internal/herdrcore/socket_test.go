@@ -24,7 +24,7 @@ func TestResolveSocketOwnedShortensWithHolderHeadroom(t *testing.T) {
 	}
 	nearLimit := filepath.Join(base, strings.Repeat("d", pad), "default.sock")
 	t.Setenv("ARGO_HC_SOCKET", nearLimit)
-	t.Setenv("HC_SOCKET", "")
+	t.Setenv("HC_SOCKET", filepath.Join(base, "shared.sock"))
 
 	sock, owned, err := ResolveSocket()
 	if err != nil {
@@ -44,17 +44,35 @@ func TestResolveSocketOwnedShortensWithHolderHeadroom(t *testing.T) {
 	if len(holder) > limit {
 		t.Fatalf("holder %q len=%d exceeds sun_path limit %d", holder, len(holder), limit)
 	}
-
-	// HC_SOCKET also resolves owned=true when ARGO_HC_SOCKET is unset.
-	shortSock := filepath.Join(base, "custom.sock")
-	t.Setenv("ARGO_HC_SOCKET", "")
-	t.Setenv("HC_SOCKET", shortSock)
-	got, owned, err := ResolveSocket()
-	if err != nil {
-		t.Fatalf("ResolveSocket HC_SOCKET: %v", err)
+	if got, owned, err := ResolveSocketReadOnly(); err != nil || !owned || got != sock {
+		t.Fatalf("ResolveSocketReadOnly() = (%q, %v, %v), want (%q, true, nil)", got, owned, err, sock)
 	}
-	if !owned || got != shortSock {
-		t.Fatalf("ResolveSocket HC_SOCKET = (%q, %v), want (%q, true)", got, owned, shortSock)
+}
+
+func TestResolveSocketHCOverrideStaysShared(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hc-shared-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	// The external socket fits sun_path and needs no Argo holder headroom.
+	pad := paths.SocketPathLimit() - len(base) - len("/external.sock") - 2
+	sock := filepath.Join(base, strings.Repeat("d", pad), "external.sock")
+	t.Setenv("ARGO_HC_SOCKET", "")
+	t.Setenv("HC_SOCKET", " "+sock+" ")
+	for name, resolve := range map[string]func() (string, bool, error){
+		"ResolveSocket":         ResolveSocket,
+		"ResolveSocketReadOnly": ResolveSocketReadOnly,
+	} {
+		if got, owned, err := resolve(); err != nil || owned || got != sock {
+			t.Errorf("%s() = (%q, %v, %v), want (%q, false, nil)", name, got, owned, err, sock)
+			if target, _ := os.Readlink(filepath.Dir(got)); target == filepath.Dir(sock) {
+				_ = os.Remove(filepath.Dir(got))
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(sock)); !os.IsNotExist(err) {
+		t.Fatalf("shared socket directory should not be created, stat err = %v", err)
 	}
 }
 

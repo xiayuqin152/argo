@@ -89,7 +89,7 @@ try {
   await until(`__loom.app.ui.ctx === ${JSON.stringify('root:' + roots.api)}`, '上下文就绪');
 
   // F11: only the entry for the host loomd reports is eligible.
-  await ev(`import('/js/profiles-cache.js').then(m => m.rememberProfiles([]))`);
+  await ev(`import('/js/profiles-cache.js').then(m => m.forgetProfiles(__loom.activeHostID()))`);
   await ev(`(() => {
     localStorage.clear();
     localStorage.setItem('loom.agent.profiles', JSON.stringify([{ name: 'LEGACY-ORIGIN' }]));
@@ -109,7 +109,7 @@ try {
   await ev(`__loom.term.closeAddMenu()`);
 
   // F5: no cache + a failed read → a visible error, not an endless loading row.
-  await ev(`import('/js/profiles-cache.js').then(m => m.rememberProfiles([]))`);
+  await ev(`import('/js/profiles-cache.js').then(m => m.forgetProfiles(__loom.activeHostID()))`);
   await ev(`(() => { localStorage.clear(); __loom.app.profiles = []; })()`);
   await ev(`__loom.term.openAddMenu()`);
   await until(`(() => { const m = document.querySelector('.menu'); return !!m && /读取 Agent 列表失败/.test(m.textContent) && m.textContent.includes('无法连接 Argo'); })()`, '失败提示出现');
@@ -117,7 +117,7 @@ try {
   ok(!failedText.includes('正在读取 Agent 列表'), '失败后不再停留在加载行');
   ok(/读取 Agent 列表失败：无法连接 Argo/.test(failedText), `失败提示带原因（${failedText.match(/读取 Agent 列表失败：[^\\n]*/)?.[0] || ''}）`);
   await ev(`__loom.term.closeAddMenu()`);
-  await ev(`window.fetch = window.__realFetch`);
+  await ev(`window.fetch = window.__realFetch; 0`);
 
   // FT43-01 cold path: with no cached catalog the first paint only has a
   // loading row, so when the catalog arrives and inserts 「再开一个」 the menu
@@ -125,7 +125,7 @@ try {
   // catalog response is held, so these are real asynchronous first opens (the
   // in-memory catalog is per page session; the second case reloads to get the
   // same cold state a fresh app launch has).
-  const installProfileGate = () => ev(`import('/js/profiles-cache.js').then(m => { m.rememberProfiles([]); return (() => {
+  const installProfileGate = () => ev(`import('/js/profiles-cache.js').then(m => { m.forgetProfiles(__loom.activeHostID()); return (() => {
     window.__realFetch = window.__realFetch || window.fetch;
     localStorage.clear();
     __loom.app.profiles = [];
@@ -155,7 +155,7 @@ try {
   await releaseProfiles();
   await until(`document.activeElement?.dataset?.itemLabel === '再开一个 Codex'`, 'catalog 到达后焦点自动纠正到「再开一个 Codex」');
   await ev(`__loom.term.closeAddMenu()`);
-  await ev(`window.fetch = window.__realFetch`);
+  await ev(`window.fetch = window.__realFetch; 0`);
 
   // 2) Fresh page (cold catalog memory), full menu: the user presses ↓ onto
   // another row before the catalog answers; the arriving rows must not steal
@@ -177,7 +177,7 @@ try {
   ok((await ev(`document.activeElement?.dataset?.itemLabel || ''`)) === userLabel, 'catalog 到达后不抢用户已移动的焦点');
   ok(!!await ev(`[...document.querySelectorAll('.menu [role^="menuitem"]')].some((b) => b.dataset.itemLabel === '再开一个 Codex')`), '「再开一个 Codex」仍正常出现在菜单里');
   await ev(`__loom.term.closeAddMenu()`);
-  await ev(`window.fetch = window.__realFetch`);
+  await ev(`window.fetch = window.__realFetch; 0`);
 
   // FT43-01: the last CLI was Codex; Claude 系 rows still come first.
   const catalog = await (await fetch(BASE + '/api/agents/profiles', { headers: AUTH })).json();
@@ -372,7 +372,7 @@ try {
   const terms = await (await fetch(`${BASE}/api/terminals?ws=${ws.id}`, { headers: AUTH })).json();
   const cleared = terms.find((t) => t.agent && t.cwd === self);
   const clearRun = cleared.agent.run;
-  await ev(`(() => { window.__queued = []; const f = window.fetch; window.fetch = (u, o) => { const s = String(u); if (s.includes('/api/agents/') && s.endsWith('/queue') && o?.method === 'POST') window.__queued.push(JSON.parse(o.body)); return f(u, o); }; })()`);
+  await ev(`(() => { window.__queued = []; const f = window.fetch; window.fetch = (u, o) => { const s = String(u); if (s.includes('/api/agents/') && new URL(s, location.origin).pathname.endsWith('/queue') && o?.method === 'POST') window.__queued.push(JSON.parse(o.body)); return f(u, o); }; })()`);
   await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(clearRun)})`);
   await until(`!!document.querySelector('.agent-session-pane .asp-actions')`, '打开会话信息');
   // A fresh render of the session view (the Agent's revision moves): the
@@ -440,7 +440,7 @@ try {
   await ev(`${row('添加 Agent CLI…')}.click()`);
   await until(`document.querySelector('.dialog h2')?.textContent === '手动添加 Agent CLI'`, '「添加 Agent CLI…」打开手动添加弹窗');
   await closeDialog('关闭手动添加弹窗');
-  await ev(`window.fetch = window.__realFetch`);
+  await ev(`window.fetch = window.__realFetch; 0`);
 
   // CLI-9: a CLI that detection missed is one row away: the ＋ menu's last
   // Agent row opens the same form as 设置 › Agent CLI, and the new CLI is in

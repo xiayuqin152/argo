@@ -70,7 +70,6 @@ for (const p of [proj, proj2, other]) { fs.mkdirSync(p, { recursive: true }); sp
 
 let chrome = null;
 let failed = null;
-let extension = null;
 const ok = (cond, msg) => { if (!cond) throw new Error('断言失败：' + msg); console.log('  ✓', msg); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 try {
@@ -108,7 +107,7 @@ try {
   const page = await connectPage(chrome.port);
   const ev = (js) => page.evaluate(js);
   const errors = [];
-  page.on('Runtime.exceptionThrown', (p) => { if (!String(p.exceptionDetails.url || '').includes('/vscode')) errors.push(p.exceptionDetails.exception?.description || p.exceptionDetails.text); });
+  page.on('Runtime.exceptionThrown', (p) => { errors.push(p.exceptionDetails.exception?.description || p.exceptionDetails.text); });
   await page.send('Runtime.enable');
   await page.send('Page.enable');
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `if (window === window.top) { window.__posts = []; window.webkit = { messageHandlers: { loom: { postMessage: (m) => window.__posts.push(m) } } }; }` });
@@ -127,7 +126,6 @@ try {
   await until(`document.documentElement.dataset.ready === '1'`, '页面就绪', 30000);
   if (await ev(`__loom.app.wsId !== ${JSON.stringify(ws.id)}`)) { await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)})`); }
   await until(`__loom.app.wsId === ${JSON.stringify(ws.id)} && document.querySelectorAll('.tabs .tab').length === 4`, '4 个终端标签', 20000);
-  await ev(`__loom.bus.emit('toggle-code', false)`);
 
   const pane = (t) => `__loom.term.paneOf(${JSON.stringify(t.id)})`;
   const tabSel = (t) => `document.querySelector('.tabs .tab[data-tab="tab-${t.id}"]')`;
@@ -234,47 +232,16 @@ try {
   console.log('OR-14：跨上下文跟随不抢焦点');
   await ev(`__loom.term.focusTerminal(${JSON.stringify(T.other.id)})`);
   await until(`__loom.app.ui.ctx === ${JSON.stringify('root:' + other)} && document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(T.other.id)}`, '用户在另一个上下文的终端输入');
-  // Editor visibility is per context now: close this context's editor
-  // explicitly so the follow assertion below still means "a user-closed
-  // editor must not be reopened".
-  await ev(`(() => { const b = document.querySelector('.tabbar .tools [aria-label="VS Code"]'); if (b && b.getAttribute('aria-pressed') === 'true') b.click(); })()`);
-  await until(`__loom.app.ui.codeHidden === true`, '跟随前当前上下文的编辑器已关闭');
-  await ev(`window.__focusBeforeFollow = document.activeElement; window.__framesBeforeFollow = JSON.stringify(__loom.code.frameKeys())`);
+  await ev(`window.__focusBeforeFollow = document.activeElement`);
   const followPath = path.join(proj, 'changed.go');
   fs.writeFileSync(followPath, 'package changed\n');
-  const followEvent = () => ev(`import('/js/util.js').then(({bus}) => bus.emit('code-open', {ctx:${JSON.stringify(CTX)}, path:${JSON.stringify(followPath)}, preview:true}))`);
-  const unchanged = () => ev(`__loom.app.ui.ctx === ${JSON.stringify('root:' + other)} && document.activeElement === window.__focusBeforeFollow && __loom.app.ui.codeHidden && JSON.stringify(__loom.code.frameKeys()) === window.__framesBeforeFollow`);
-  await followEvent();
-  ok(await unchanged(), 'VS Code 未打开时，跟随保留上下文、焦点、面板和 iframe');
-  // v2 设计：左侧导航不再绘制文件改动计数/未读点/「有新改动」提醒
-  // （web/js/review.js 只保留上下文菜单里的审阅入口）。
-
-  // A bridge window for the Agent's context is online, but the user has the
-  // editor closed. Since edb412c passive follow is routed only through the
-  // visible matching editor source (web/js/main.js openInCode passive branch),
-  // so the follow must not deliver to that hidden-context window and must not
-  // open/focus anything. No openvscode-server or real CLI is launched.
-  const frameToken = 'misc-e2e-frame';
-  const vscodeWindow = await api('GET', `/api/vscode/url?ws=${ws.id}&context=${encodeURIComponent(CTX)}&roots=${encodeURIComponent(proj)}&frame=${frameToken}`);
-  await ev(`import('/js/vsbridge.js').then(m => m.expectWindow(${JSON.stringify(CTX)}, ${JSON.stringify(frameToken)}, ${JSON.stringify(vscodeWindow.scope)}, [${JSON.stringify(proj)}]))`);
-  extension = net.createConnection(path.join(env.XDG_STATE_HOME, 'loom', 'vscode', 'bridge.sock'));
-  await new Promise((resolve, reject) => { extension.once('connect', resolve); extension.once('error', reject); });
-  const opens = [];
-  let buffered = '';
-  extension.on('data', (b) => {
-    buffered += b.toString();
-    let i;
-    while ((i = buffered.indexOf('\n')) >= 0) {
-      const m = JSON.parse(buffered.slice(0, i)); buffered = buffered.slice(i + 1);
-      if (m.type === 'open') opens.push(m);
-      extension.write(JSON.stringify({ id: m.id, result: { ok: true } }) + '\n');
-    }
-  });
-  extension.write(JSON.stringify({ type: 'hello', workspaceFile: vscodeWindow.scope, folders: [proj] }) + '\n');
-  await until(`import('/js/vsbridge.js').then(m => m.windowOnline(${JSON.stringify(CTX)}))`, 'Agent 上下文的桥接窗口在线');
+  const followEvent = () => ev(`__loom.bus.emit('code-open', {ctx:${JSON.stringify(CTX)}, path:${JSON.stringify(followPath)}, preview:true})`);
+  const unchanged = () => ev(`__loom.app.ui.ctx === ${JSON.stringify('root:' + other)} &&
+    document.activeElement === window.__focusBeforeFollow &&
+    !__loom.term.allPanes().some(p => p.kind === 'file' && p.files.has(${JSON.stringify(followPath)}))`);
   await followEvent();
   await sleep(500);
-  ok(opens.length === 0 && await unchanged(), '用户关闭编辑器时，跨上下文跟随不向隐藏上下文窗口投递，也不切换上下文、不抢焦点');
+  ok(await unchanged(), '其他上下文的跟随保留当前焦点，不打开后台文件');
   await ev(`__loom.switchContext(${JSON.stringify(CTX)})`);
   // U132/D40: one dev-machine proxy setting for downloads and browser egress.
   console.log('U132：网络代理设置');
@@ -439,8 +406,34 @@ try {
   ok(await ev(`Array.isArray(window.__posts)`) && await ev2(`Array.isArray(window.__posts)`), '两个页面都走原生桥（记录 notify）');
   await ev(`window.__posts.length = 0`);
   await ev2(`window.__posts.length = 0`);
-  const made = run('ui', 'terminal', 'new', '--cwd', proj, '--title', 'fanout-once');
-  ok(made.status === 0, 'argo ui terminal new 成功：' + (made.stdout + made.stderr).trim());
+  // The command belongs to the fixture workspace. Run it in that workspace's
+  // shell, so a host running the suite inside an Agent cannot change its caller.
+  const shellUI = async (args, name) => {
+    const output = path.join(base, name);
+    await input(T.shell, `argo ui ${args} >'${output}' 2>&1; echo $? >'${output}.status'\r`);
+    for (const end = Date.now() + 15000; Date.now() < end; ) {
+      if (fs.existsSync(output + '.status') && fs.statSync(output + '.status').size) {
+        const status = fs.readFileSync(output + '.status', 'utf8').trim();
+        const text = fs.readFileSync(output, 'utf8').trim();
+        ok(status === '0', `argo ui ${name} (${status}) ${text}`);
+        return text;
+      }
+      await sleep(50);
+    }
+    throw new Error(`等待超时：argo ui ${name}`);
+  };
+  const made = JSON.parse(await shellUI(`terminal new --json --cwd '${proj}' --title fanout-once`, 'terminal'));
+  if (made.pending) {
+    const terminals = await api('GET', `/api/terminals?ws=${ws.id}`);
+    ok(!terminals.some(t => t.title === 'fanout-once'), '确认前不新建终端');
+    const card = `document.querySelector('.agent-approval[data-approval="${made.id}"]')`;
+    for (const end = Date.now() + 10000; !await ev2(`!!${card}`);) {
+      if (Date.now() > end) throw new Error('等待超时：测试终端请求的确认卡片');
+      await sleep(50);
+    }
+    await ev2(`[...${card}.querySelectorAll('button')].find(b => b.textContent === '展开')?.click()`);
+    await ev2(`[...${card}.querySelectorAll('button')].find(b => b.textContent === '确认执行').click()`);
+  }
   const shownIn = (e) => e(`[...document.querySelectorAll('.tabs .tab')].some((t) => t.textContent.includes('fanout-once'))`);
   for (const t0 = Date.now(); !(await shownIn(ev2));) {
     if (Date.now() - t0 > 8000) throw new Error('等待超时：新终端出现在最近使用的页面');
@@ -450,8 +443,7 @@ try {
   await sleep(1000); // the CLI returns on the first receipt; a second page would POST after it
   const n = (await api('GET', `/api/terminals?ws=${ws.id}`)).filter((t) => t.title === 'fanout-once').length;
   ok(n === 1, `只建了一个终端（${n} 个）`);
-  const noted = run('ui', 'notify', '只弹一次');
-  ok(noted.status === 0, 'argo ui notify 成功');
+  await shellUI('notify 只弹一次', 'notify');
   await sleep(500);
   const posts = [await ev(`window.__posts.filter((m) => m.type === 'notify' && m.title === '只弹一次').length`), await ev2(`window.__posts.filter((m) => m.type === 'notify' && m.title === '只弹一次').length`)];
   ok(posts[0] === 0 && posts[1] === 1, `通知只在最近使用的页面弹一次（${posts.join(' / ')}）`);
@@ -462,7 +454,6 @@ try {
   failed = e;
   console.error('✗', e.message);
 } finally {
-  extension?.destroy();
   if (chrome) await chrome.close?.();
   const owned = recordOwned(env);
   run('stop');

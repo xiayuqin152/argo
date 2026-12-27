@@ -35,10 +35,10 @@ final class BrowserFitWiringTests: XCTestCase {
     /// is awaited through `.value`, pinned by BrowserScreenshotWiringTests).
     func testTheZoomHoldBodyStartsNoUnstructuredTask() throws {
         let run = try LoomSource.slice(try LoomSource.read("BrowserAutomation.swift"),
-                                       from: "await BrowserZoomHoldPolicy.withZoomHold(", to: "if tracked { tabs.recordHistory(")
+                                       from: "await BrowserZoomHoldPolicy.withZoomHold(", to: "if tracked { tabsRef?.recordHistory(")
         XCTAssertNil(run.range(of: "Task {"), "no fire-and-forget task inside the hold")
         XCTAssertNil(run.range(of: "Task.detached"), "no detached task inside the hold")
-        XCTAssertTrue(run.contains("release: { self.tabs.releaseZoom($0) }"))
+        XCTAssertTrue(run.contains("release: { self.tabsRef?.releaseZoom($0) }"))
     }
 
     /// F-N4: a released tab follows the site's level a sibling set during the hold, before the

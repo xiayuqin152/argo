@@ -122,6 +122,11 @@ try {
   const ws = await createProjectFixture(apiPost, 'alpha', [roots.api, roots.web], { focus: [roots.api, roots.web] });
   await page.send('Page.navigate', { url: `${BASE}/?t=${encodeURIComponent(info.token)}` });
   await until(`document.documentElement.dataset.ready === '1'`, '页面就绪', 30000);
+  // Keep the fixture inside the two-week announcement window.
+  await ev(`import('/js/whats-new.js').then(({ marks }) => {
+    const since = new Date().toISOString();
+    marks.add(['cmd:newLeader', 'set:resume', 'set:network'].map(id => ({ id, since })));
+  })`);
   await until(`__loom.app.wsId === ${JSON.stringify(ws.id)} && !!__loom.app.ui.ctx`, '进入 alpha 并选中上下文');
   await until(`__loom.term.workspaceStatus() === 'ready'`, '终端列表已读完');
 
@@ -207,14 +212,14 @@ try {
   ok(await ev(`window.loom.command('settingsPanel')`), '打开设置');
   await until(settingsOpen, '设置页打开');
   const cats = await ev(`[...document.querySelectorAll('.settings-tab')].filter((t) => !t.hidden).map((t) => t.querySelector('span').textContent.trim())`);
-  ok(JSON.stringify(cats.slice(0, 7)) === JSON.stringify(['外观', '终端与显示', '常用命令', 'Agent', '工作区与 Git', '出错与续跑', '自动化']), `分区顺序：${cats.join(' / ')}`);
+  ok(JSON.stringify(cats.slice(0, 7)) === JSON.stringify(['外观', '通知', '键盘快捷键', '终端与显示', '常用命令', '工作区与 Git', '浏览器与手机']), `分区顺序：${cats.join(' / ')}`);
   ok(cats.includes('通知') && cats.includes('浏览器与手机') && cats.includes('连接与网络') && !cats.includes('自动化与团队') && !cats.includes('VS Code') && !cats.includes('上游错误自愈'), '旧的杂物分区不在了');
   ok(await ev(`!!document.querySelector('.settings-tab[data-cat="resume"] .new-dot') && !document.querySelector('.settings-tab[data-cat="network"] .new-dot')`), '没打开过的新分区有「新」，打开过的（第 2 步）没有');
   await ev(`document.querySelector('.settings-tab[data-cat="resume"]').click()`);
   ok(!(await ev(`!!document.querySelector('.settings-tab[data-cat="resume"] .new-dot')`)), '打开分区后「新」消失');
   const scope = await ev(`Object.fromEntries(['autoResume', 'continuePlan'].map((k) => [k, document.querySelector('#settings-panel-resume [data-key="' + k + '"]').closest('.set-row').querySelector('.set-scope')?.textContent]))`);
   // Both are loomd's since FT154-01 (errors in /api/agents/continue/settings).
-  ok(scope.autoResume === '远程端执行，窗口关着也生效' && scope.continuePlan === scope.autoResume, `两个续跑开关的生效范围：${JSON.stringify(scope)}`);
+  ok(scope.autoResume === '由会话所在主机执行，关闭窗口后仍生效' && scope.continuePlan === scope.autoResume, `两个续跑开关的生效范围：${JSON.stringify(scope)}`);
   ok(await ev(`!!document.querySelector('#settings-panel-resume [data-key="healRules"]')`), '自愈规则在同一分区');
   await shot('settings-resume');
   await ev(`document.querySelector('.settings-tab[data-cat="agent"]').click()`);
@@ -315,7 +320,11 @@ try {
   await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '侧栏回车切到 alpha');
   await sleep(400);
   ok(await ev(`!!document.activeElement?.closest('#sidebar')`), '侧栏里用键盘选不抢焦点');
-  await clickAt(`document.querySelector('#sidebar button[aria-label="选择工作目录"]')`);
+  const chooseDirectory = async () => {
+    await clickAt(`document.querySelector('#sidebar .sb-more')`);
+    await clickAt(`[...document.querySelectorAll('.menu [role=menuitem]')].find(e => e.textContent.includes('选择工作目录'))`);
+  };
+  await chooseDirectory();
   await until(`!!document.querySelector('.dialog .directory-option')`, '工作目录对话框');
   const webOpt = `[...document.querySelectorAll('.dialog .directory-option')].find((o) => o.textContent.includes('svc-web') || o.title?.includes(${JSON.stringify(roots.web)}))`;
   // Every element that got the keyboard between the pick and the terminal.
@@ -323,7 +332,7 @@ try {
   await clickAt(webOpt);
   await until(`!document.querySelector('.dialog') && __loom.app.ui.ctx === ${JSON.stringify('root:' + roots.web)} && ${inTerm()} && __loom.term.paneOf(document.activeElement.closest('.pane').dataset.term)?.ctx === ${JSON.stringify('root:' + roots.web)}`, '对话框选中目录后焦点进它的终端，不回到按钮');
   ok(true, '对话框选目录后焦点在终端');
-  ok(!(await ev(`window.__focusLog.includes('选择工作目录')`)), `关掉对话框时焦点没有回到「选择工作目录」按钮（${await ev('window.__focusLog.join(" → ")')}）`);
+  ok(!(await ev(`window.__focusLog.includes('更多工具')`)), `关掉对话框时焦点没有回到「更多工具」按钮（${await ev('window.__focusLog.join(" → ")')}）`);
   // The dialog's other entry: a workspace that follows no repository yet
   // offers the project's ones; 「关注并打开」 (focusProjectRoot) lands the same way.
   const gamma = await createProjectFixture(apiPost, 'gamma', [roots.api, roots.tools], { focus: [] });
@@ -332,14 +341,13 @@ try {
   await until(wsRow('gamma'), '侧栏有 gamma');
   await ev(`__loom.switchWorkspace(${JSON.stringify(gamma.id)}); 0`);
   await until(`__loom.app.wsId === ${JSON.stringify(gamma.id)} && __loom.term.workspaceStatus() === 'ready'`, '切到 gamma');
-  await ev(`document.querySelector('#sidebar').querySelector('button[aria-label="选择工作目录"]')?.focus()`);
-  await clickAt(`document.querySelector('#sidebar button[aria-label="选择工作目录"]')`);
+  await chooseDirectory();
   const toolsOpt = `document.querySelector(${JSON.stringify(`.dialog .directory-option[data-root="${roots.tools}"]`)})`;
   await until(toolsOpt, '没有关注仓库的工作区，对话框列出项目的 tools');
   await ev(`window.__focusLog = []; 0`);
   await clickAt(toolsOpt);
   await until(`!document.querySelector('.dialog') && __loom.app.ui.ctx === ${JSON.stringify('root:' + roots.tools)} && ${inTerm(gammaTerm.id)}`, '「关注并打开」后焦点进它的终端');
-  ok(!(await ev(`window.__focusLog.includes('选择工作目录')`)), `「关注并打开」关对话框时焦点没有回到按钮（${await ev('window.__focusLog.join(" → ")')}）`);
+  ok(!(await ev(`window.__focusLog.includes('更多工具')`)), `「关注并打开」关对话框时焦点没有回到按钮（${await ev('window.__focusLog.join(" → ")')}）`);
   await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)}); 0`);
   await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '回到 alpha');
   // A click on the workspace the user is already in also lands in its terminal.

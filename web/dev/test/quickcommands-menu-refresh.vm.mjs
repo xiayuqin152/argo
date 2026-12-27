@@ -67,7 +67,7 @@ async function page(cached = command()) {
     cachedProfiles: () => [], refreshProfiles: () => profiles.promise.then(list => { order.push('profiles'); return list; }),
     groupProfiles: () => [], RECENT_CLIS: () => 'fixture-recent', PANE_TYPES: new Map(),
     addMenuSnapshots: snapshots, addMenuProviders: providers, taskRepos: () => [],
-    codexRulesOf: new Map(), checkCodexRules: (_ws, _root, changed) => { hintChanged = changed; },
+    codexRulesOf: new HostScopedMap(() => p.app.hostID), checkCodexRules: (_ws, _root, changed) => { hintChanged = changed; },
     checkoutNote: () => '', launchBudget: null, shortcutOf: () => '',
     console: { ...console, warn: (...args) => warnings.push(args.map(String)) },
   });

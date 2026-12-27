@@ -157,8 +157,8 @@ test('session-view-model inline edge cases and zero-alloc lineCount', () => {
 
   // ****a** and escape/unmatched-tick text merging.
   assert.deepEqual(parseInline('****a**'), [
-    { type: 'text', text: '*' },
-    { type: 'strong', children: [{ type: 'text', text: '*a' }] },
+    { type: 'text', text: '**' },
+    { type: 'strong', children: [{ type: 'text', text: 'a' }] },
   ]);
   assert.deepEqual(parseInline('a\\*b``c\\#d'), [{ type: 'text', text: 'a*b``c#d' }]);
 

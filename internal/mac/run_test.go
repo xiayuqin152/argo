@@ -3,6 +3,9 @@ package mac
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,11 +14,8 @@ import (
 	"loom/internal/control"
 )
 
-func TestRunCreditStreamsAndDoesNotBlockOtherCalls(t *testing.T) {
-	e := newEnv(t)
-	host := e.host(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+func runHostIO(t *testing.T, ctx context.Context, host *fakeHost) (func() request, func(map[string]any)) {
+	t.Helper()
 	read := func() request {
 		t.Helper()
 		select {
@@ -33,6 +33,15 @@ func TestRunCreditStreamsAndDoesNotBlockOtherCalls(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return read, send
+}
+
+func TestRunCreditStreamsAndDoesNotBlockOtherCalls(t *testing.T) {
+	e := newEnv(t)
+	host := e.host(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	read, send := runHostIO(t, ctx, host)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) })
@@ -89,44 +98,133 @@ func TestRunCreditStreamsAndDoesNotBlockOtherCalls(t *testing.T) {
 		t.Fatalf("%+v", chunks)
 	}
 }
-func TestRunClientCancelAndBadOutputCancelHost(t *testing.T) {
-	for _, bad := range []bool{false, true} {
-		t.Run(map[bool]string{false: "client", true: "bad-sequence"}[bad], func(t *testing.T) {
+
+func TestRunHostEndsWhileOutputBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		end, message string
+		code         int
+	}{
+		{"timeout", "host timeout", control.CodeFailed},
+		{"off", "host off", control.CodeDisconnected},
+		{"disconnect", "断开", control.CodeDisconnected},
+		{"overflow", "超过接收窗口", control.CodeFailed},
+	} {
+		t.Run(tc.end, func(t *testing.T) {
 			e := newEnv(t)
 			h := e.host(nil)
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
+			read, send := runHostIO(t, ctx, h)
+			entered := make(chan struct{})
 			done := make(chan error, 1)
 			go func() {
-				done <- control.CallStream(ctx, "mac.run", map[string]any{"tool": "/bin/echo", "argv": []string{}}, nil, func(control.Chunk) error { return nil })
+				args := map[string]any{"tool": "/bin/echo", "argv": []string{}}
+				done <- control.CallStreamContext(ctx, "mac.run", args, nil, func(ctx context.Context, c control.Chunk) error {
+					close(entered)
+					<-ctx.Done()
+					return ctx.Err()
+				})
 			}()
-			var r request
-			select {
-			case r = <-h.msgs:
-			case <-time.After(time.Second):
-				t.Fatal("not sent")
+			id := read().ID
+			output := func(seq int) {
+				send(map[string]any{"id": id, "type": "run-output", "seq": seq, "stream": "stderr", "data": []byte("blocked")})
 			}
-			if bad {
-				b, _ := json.Marshal(map[string]any{"type": "run-output", "id": r.ID, "seq": 2, "stream": "stdout", "data": []byte("bad")})
-				h.conn.Write(context.Background(), websocket.MessageText, b)
-			} else {
-				cancel()
+			output(1)
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("output never arrived")
+			}
+			switch tc.end {
+			case "disconnect":
+				h.conn.CloseNow()
+			case "overflow":
+				// A misbehaving host ignores credit and exceeds the four queued replies.
+				for seq := 2; seq <= 6; seq++ {
+					output(seq)
+				}
+			default:
+				send(map[string]any{"id": id, "code": tc.end, "error": tc.message})
 			}
 			select {
 			case err := <-done:
-				if err == nil {
-					t.Fatal("expected failure")
+				if control.ExitCode(err) != tc.code || !strings.Contains(err.Error(), tc.message) {
+					t.Fatalf("lost host %s: %v", tc.end, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("host ended but control is still waiting for output ACK")
+			}
+			if tc.end == "overflow" {
+				if r := read(); r.Type != "cancel" || r.ID != id {
+					t.Fatalf("expected cancel without ACK, got %+v", r)
+				}
+			}
+		})
+	}
+}
+
+func TestRunClientCancelAndBadOutputCancelHost(t *testing.T) {
+	for _, cause := range []string{"client", "bad-sequence", "write-error", "blocked-output"} {
+		t.Run(cause, func(t *testing.T) {
+			e := newEnv(t)
+			h := e.host(nil)
+			ctx, finish := context.WithTimeout(t.Context(), 3*time.Second)
+			defer finish()
+			read, send := runHostIO(t, ctx, h)
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			entered := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				args := map[string]any{"tool": "/bin/echo", "argv": []string{}}
+				done <- control.CallStreamContext(callCtx, "mac.run", args, nil, func(ctx context.Context, c control.Chunk) error {
+					if cause == "write-error" {
+						return io.ErrClosedPipe
+					}
+					close(entered)
+					<-ctx.Done()
+					return ctx.Err()
+				})
+			}()
+			id := read().ID
+			if cause == "client" {
+				cancel()
+			} else {
+				seq := 1
+				if cause == "bad-sequence" {
+					seq = 2
+				}
+				send(map[string]any{"type": "run-output", "id": id, "seq": seq, "stream": "stdout", "data": []byte("output")})
+				if cause == "blocked-output" {
+					select {
+					case <-entered:
+						cancel()
+					case <-ctx.Done():
+						t.Fatal("output never arrived")
+					}
+				}
+			}
+			select {
+			case err := <-done:
+				switch cause {
+				case "bad-sequence":
+					if err == nil || !strings.Contains(err.Error(), "序号") {
+						t.Fatalf("bad sequence: %v", err)
+					}
+				case "write-error":
+					if !errors.Is(err, io.ErrClosedPipe) {
+						t.Fatalf("lost write error: %v", err)
+					}
+				default:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("lost cancellation: %v", err)
+					}
 				}
 			case <-time.After(time.Second):
 				t.Fatal("CLI hung")
 			}
-			select {
-			case c := <-h.msgs:
-				if c.Type != "cancel" || c.ID != r.ID {
-					t.Fatalf("cancel %+v", c)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("Mac not cancelled")
+			if c := read(); c.Type != "cancel" || c.ID != id {
+				t.Fatalf("expected cancel without ACK, got %+v", c)
 			}
 		})
 	}

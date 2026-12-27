@@ -441,12 +441,12 @@ func invocationEngine(inv invocation, scriptPath string, dirs []string, depth in
 	case "sh", "bash", "dash", "zsh", "ksh":
 		return shellInvocation(inv.args, scriptPath, dirs, depth, seen, nonWrapper)
 	}
-	if spec, found := agentCommandSpec(base); found {
-		return spec.Engine, "direct", true
-	}
-	// The script may run another wrapper by name or path. Only regular script
-	// files are read; binaries end the chain and prove nothing.
-	target := resolveInvocation(inv.word, scriptPath, dirs)
+	// The script may run another wrapper by name or path (including a wrapper
+	// named after a catalog CLI such as claude or codex). Resolve the target
+	// before falling back to the catalog name so chained wrappers are reported
+	// as "chain" rather than "direct". Only regular script files are read;
+	// binaries end the chain and prove nothing.
+	target := resolveInvocation(inv.word, scriptPath, dirs, seen)
 	if target != "" {
 		// A link into an official package is the CLI itself, whatever the
 		// link is called.
@@ -459,7 +459,7 @@ func invocationEngine(inv invocation, scriptPath string, dirs []string, depth in
 			return e, "chain", true
 		}
 	}
-	if spec, found := agentCommandSpec(filepath.Base(inv.word)); found {
+	if spec, found := agentCommandSpec(base); found {
 		return spec.Engine, "direct", true
 	}
 	return "", "", false
@@ -525,10 +525,20 @@ func nodeInvocation(args []string) (engine, source string, ok bool) {
 	return "", "", false
 }
 
-// shellInvocation handles sh -c '<script>' strings.
+func isShellCFlag(arg string) bool {
+	if arg == "-c" {
+		return true
+	}
+	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
+		return false
+	}
+	return strings.ContainsRune(arg[1:], 'c')
+}
+
+// shellInvocation handles sh -c '<script>' (and combined short flags like -lc) strings.
 func shellInvocation(args []string, scriptPath string, dirs []string, depth int, seen map[string]bool, nonWrapper map[string]bool) (engine, source string, ok bool) {
 	for i := 0; i < len(args); i++ {
-		if args[i] != "-c" || i+1 >= len(args) {
+		if !isShellCFlag(args[i]) || i+1 >= len(args) {
 			continue
 		}
 		for _, line := range shellLines(args[i+1]) {
@@ -559,24 +569,55 @@ func startsWith(list []string, first string) bool {
 	return len(list) > 0 && list[0] == first
 }
 
+func isSeenInvocationPath(path string, seen map[string]bool) bool {
+	if len(seen) == 0 {
+		return false
+	}
+	if seen[path] {
+		return true
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil && seen[real] {
+		return true
+	}
+	return false
+}
+
 // resolveInvocation resolves a command token the way the shell would within
-// the wrapper's own directory and the detected CLI directories.
-func resolveInvocation(word, scriptPath string, dirs []string) string {
+// the wrapper's own directory and the detected CLI directories. Paths already
+// present in seen are skipped so an outer wrapper named after a catalog CLI
+// (e.g. claude or codex) can resolve the next executable with that name on PATH.
+func resolveInvocation(word, scriptPath string, dirs []string, seen map[string]bool) string {
 	if word == "" || strings.HasPrefix(word, "-") {
 		return ""
 	}
 	if strings.ContainsAny(word, "/\\") {
 		if !filepath.IsAbs(word) {
+			if scriptPath == "" {
+				return ""
+			}
 			word = filepath.Join(filepath.Dir(scriptPath), word)
 		}
 		if info, err := os.Stat(word); err == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0 {
+			if isSeenInvocationPath(word, seen) {
+				return ""
+			}
 			return word
 		}
 		return ""
 	}
-	for _, dir := range append([]string{filepath.Dir(scriptPath)}, dirs...) {
+	candidates := dirs
+	if scriptPath != "" {
+		candidates = append([]string{filepath.Dir(scriptPath)}, dirs...)
+	}
+	for _, dir := range candidates {
+		if dir == "" {
+			continue
+		}
 		p := filepath.Join(dir, word)
 		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0 {
+			if isSeenInvocationPath(p, seen) {
+				continue
+			}
 			return p
 		}
 	}
@@ -593,9 +634,10 @@ func resolveInvocation(word, scriptPath string, dirs []string) string {
 // the name unknown, and an invocation through an unknown name stays
 // unrecognised rather than guessed.
 type scriptVars struct {
-	env     map[string]string // known launch context, below script assignments
-	vals    map[string]string
-	unknown map[string]bool
+	env            map[string]string // known launch context, below script assignments
+	vals           map[string]string
+	unknown        map[string]bool
+	strictExternal bool // when true, ${UNSET:-default}/${UNSET-default} fails for unknown external vars
 }
 
 func newScriptVars() *scriptVars {
@@ -700,14 +742,15 @@ func (v *scriptVars) expand(word string) (string, bool) {
 			if !shellName(name) {
 				return "", false
 			}
-			if val, ok := v.lookup(name); ok && (val != "" || !hasDef) {
+			val, ok := v.lookup(name)
+			if ok && (val != "" || !hasDef) {
 				b.WriteString(val)
 				continue
 			}
-			if !hasDef {
+			if !hasDef || (v.strictExternal && !ok) {
 				return "", false
 			}
-			val, ok := v.expand(def)
+			val, ok = v.expand(def)
 			if !ok {
 				return "", false
 			}

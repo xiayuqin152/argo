@@ -279,11 +279,11 @@ func TestAgentSplitUsesCreationApproval(t *testing.T) {
 	body := map[string]string{"ws": ws, "sourceTerminal": source, "splitDirection": "right"}
 	dispatches := 0
 	var dispatched control.Caller
-	e.s.TerminalSplit = func(_ context.Context, caller control.Caller, id, direction string) (any, error) {
+	e.s.TerminalSplit = func(_ context.Context, caller control.Caller, targetWS, id, direction string) (any, error) {
 		dispatches++
 		dispatched = caller
-		if id != source || direction != "right" {
-			t.Fatalf("approved split changed: %q %q", id, direction)
+		if targetWS != ws || id != source || direction != "right" {
+			t.Fatalf("approved split changed: %q %q %q", targetWS, id, direction)
 		}
 		created, err := e.s.PTY.Create(ptyd.CreateSpec{WS: ws, CWD: root, Command: []string{"/bin/cat"}})
 		return map[string]string{"terminal": created.ID}, err
@@ -327,7 +327,7 @@ func TestAgentSplitUsesCreationApproval(t *testing.T) {
 	assertState(2, 4)
 	// Disconnect/failure after approval records failure and creates no shell.
 	body["sourceTerminal"] = source
-	e.s.TerminalSplit = func(context.Context, control.Caller, string, string) (any, error) {
+	e.s.TerminalSplit = func(context.Context, control.Caller, string, string, string) (any, error) {
 		return nil, control.Disconnected("终端拆分")
 	}
 	pending = agentCLI(t, e, caller, "POST", "/api/terminals", body)

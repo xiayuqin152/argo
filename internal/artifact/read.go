@@ -3,6 +3,7 @@ package artifact
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -68,23 +69,24 @@ func (sc Scope) Resolve(path string) (real string, owned bool, err error) {
 	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
 		return "", false, bad(400, "path 必须是绝对路径")
 	}
-	path = filepath.Clean(path)
-	real, err = filepath.EvalSymlinks(path)
+	// Match workspace.Resolve: follow links before ".." and reject a
+	// missing component whose parent cannot be verified.
+	lookup, err := paths.CleanParentPath(context.Background(), path)
+	if err != nil {
+		return "", false, ErrForbidden
+	}
+	real, err = filepath.EvalSymlinks(lookup)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", false, err
 		}
-		for p := filepath.Dir(path); ; p = filepath.Dir(p) {
-			if ancestor, aerr := filepath.EvalSymlinks(p); aerr == nil {
-				if sc.inRoots(ancestor) {
-					return "", false, os.ErrNotExist
-				}
-				return "", false, ErrForbidden
-			}
-			if p == "/" {
-				return "", false, ErrForbidden
-			}
+		// The first missing component is reported after following links,
+		// including a dangling link whose target is outside the workspace.
+		var missing *os.PathError
+		if errors.As(err, &missing) && sc.inRoots(filepath.Dir(missing.Path)) {
+			return "", false, os.ErrNotExist
 		}
+		return "", false, ErrForbidden
 	}
 	if sc.inRoots(real) {
 		return real, true, nil
@@ -111,11 +113,15 @@ func (sc Scope) Resolve(path string) (real string, owned bool, err error) {
 }
 
 // tempRoots are the canonical directories whose files a terminal's recent
-// output may grant: /tmp, $XDG_RUNTIME_DIR and the uploads directory.
+// output or verified transcript record may grant: /tmp, $XDG_RUNTIME_DIR,
+// Argo's uploads directory, and Persona's ~/.persona/uploads directory.
 func tempRoots() []string {
 	temps := []string{"/tmp", os.Getenv("XDG_RUNTIME_DIR")}
 	if uploads, err := paths.UploadsDir(); err == nil {
 		temps = append(temps, uploads) // POST /api/upload files (BG7-01)
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		temps = append(temps, filepath.Join(home, ".persona", "uploads"))
 	}
 	var out []string
 	for _, root := range temps {
@@ -192,9 +198,6 @@ func ReadReport(path string, scope Scope) (*File, error) {
 }
 
 func read(path string, scope Scope, imageOnly, reportOnly bool) (*File, error) {
-	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
-		return nil, bad(400, "path 必须是绝对路径")
-	}
 	real, owned, err := scope.Resolve(path)
 	if err != nil {
 		return nil, err
@@ -329,11 +332,11 @@ func validateSnapshot(data []byte, expected string) error {
 func documentType(path string, b []byte) (string, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
-	case ".md", ".markdown", ".html", ".htm":
+	case ".md", ".markdown", ".mdx", ".html", ".htm":
 		if bytes.IndexByte(b, 0) >= 0 {
 			break
 		}
-		if ext == ".md" || ext == ".markdown" {
+		if ext == ".md" || ext == ".markdown" || ext == ".mdx" {
 			return "text/markdown; charset=utf-8", nil
 		}
 		return "text/html; charset=utf-8", nil

@@ -164,13 +164,16 @@ async function continueAgent(a) {
 function sameErrorBlock(a, result, render) {
   // The rule data belongs to the host the healed Agent came from, never the
   // host the page happens to focus now.
-  const rule = rulesOf(a.hostID || activeHostID())?.rules.find((r) => r.id === result.rule);
-  const all = [...app.agentsByWs.values()].flat();
+  const hostID = a.hostID || activeHostID();
+  const rule = rulesOf(hostID)?.rules.find((r) => r.id === result.rule);
+  const wsMap = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const all = [...(wsMap?.values() || [])].flat();
   const others = sameErrorAgents(all, a.run, rule, result.started);
   if (!others.length) return null;
-  const off = unpicked.get(a.run) || new Set();
-  unpicked.set(a.run, off);
-  const picked = others.filter((x) => !off.has(x.run));
+  const unpickedMap = typeof unpicked?.bound === 'function' ? unpicked.bound(hostID) : unpicked;
+  const off = unpickedMap.get(a.run) || new Set();
+  unpickedMap.set(a.run, off);
+  const picked = others.filter((x) => !off.has(x.run)).map((x) => (x.hostID ? x : { ...x, hostID }));
   const name = (x) => x.title || x.profile || x.run;
   return h('div.heal-batch', { role: 'group', 'aria-label': '同样出错的 Agent' },
     h('div.heal-batch-head', `同样停在这条错误上的还有 ${others.length} 个 Agent`),
@@ -198,7 +201,8 @@ export async function editHealRulesDialog() {
   const hostID = activeHostID();
   let data;
   try { data = await ensureRules(true, hostID); }
-  catch (e) { toastError('读取自愈规则失败：', e); return false; }
+  catch (e) { if (activeHostID() === hostID) toastError('读取自愈规则失败：', e); return false; }
+  if (activeHostID() !== hostID) return false;
   let nextId = 1;
   const rows = [];
   const list = h('div.heal-edit-list');

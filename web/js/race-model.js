@@ -215,16 +215,18 @@ export const raceOf = (record) => record?.task?.race || null;
 // Race members stay together at the position of the race's first member; the
 // leader (index 0) and everything else keep their order.
 export function groupRaceMembers(records) {
-  const out = [];
-  const placed = new Set();
-  records.forEach((r, i) => {
-    const race = i > 0 ? raceOf(r) : null;
-    if (!race) { out.push(r); return; }
-    if (placed.has(race.id)) return;
-    placed.add(race.id);
-    for (const x of records.slice(1)) if (raceOf(x)?.id === race.id) out.push(x);
+  const groups = new Map(), out = [];
+  records.forEach((record, i) => {
+    const id = i && raceOf(record)?.id;
+    if (!id) { out.push(record); return; }
+    if (!groups.has(id)) {
+      const members = [];
+      groups.set(id, members);
+      out.push(members);
+    }
+    groups.get(id).push(record);
   });
-  return out;
+  return out.flat();
 }
 
 // {key, label, id, count} for the group a record belongs to, else null.

@@ -32,10 +32,10 @@ export function dataPrivacySettings(box) {
   const refresh = h('button.btn.sm', { type: 'button', dataset: { key: 'dp-refresh' }, onclick: () => { if (refresh.getAttribute('aria-busy') !== 'true') load(); } }, '重新统计');
   box.append(...[
     h('h2.settings-h', '数据与隐私'),
-    h('p.settings-desc', '这台远程和这台 Mac 上 Argo 存了什么、存多久、占多大，以及哪些内容会发出这台机器。清理按钮只执行各功能自己的清理，删除前会按原来的方式确认。'),
-    h('div.set-group', h('div.dp-head', h('h3', '这台远程上'), refresh), status, local),
+    h('p.settings-desc', '查看 Argo 保存的数据、占用空间和保留期限。每项数据都有独立的清理规则。'),
+    h('div.set-group', h('div.dp-head', h('h3', '当前主机'), refresh), status, local),
     mac,
-    h('div.set-group', h('div.dp-head', h('h3', '会离开这台机器的'),
+    h('div.set-group', h('div.dp-head', h('h3', '对外发送的数据'),
       h('button.btn.sm', { type: 'button', onclick: () => openSettings('notify') }, '通知设置…')), away),
     h('p.hint.dp-note', CLI_NOTE)].filter(Boolean));
 

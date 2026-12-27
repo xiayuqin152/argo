@@ -703,3 +703,89 @@ func TestClaudeInstanceCommandsCacheLRUEviction(t *testing.T) {
 		t.Fatalf("oversize entry polluted cache: b0=%v b2=%v huge=%v total=%d sum=%d cap=%d len=%d order=%d", hb0, hb2, hasHuge, totalHuge, sumHuge, clirulesMaxInstanceCmdCacheBytes, lenHuge, orderHuge)
 	}
 }
+
+func TestRuleCommandReaderSkipsEnabledForNonMatchingCommands(t *testing.T) {
+	ClearCLIRules()
+	t.Cleanup(ClearCLIRules)
+	RegisterCLIRules(CLIRuleSet{
+		SCMBuilds: []SCMBuildRule{{
+			Binary:      "acme-cli",
+			ValueFlags:  []string{"--site"},
+			Path:        []string{"build", "submit"},
+			RepoPos:     2,
+			BranchFlags: []string{"--branch", "-b"},
+			TypeFlags:   []string{"--type", "-t"},
+			SiteFlags:   []string{"--site"},
+			DefaultType: "test",
+		}},
+		Lanes: []LaneRule{
+			{
+				Binary:     "acme-cli",
+				QuickToken: "lane-log",
+				Path:       []string{"log", "lane-log"},
+				EnvFlag:    "--env",
+				EnvRegex:   `^lane_[a-z0-9_]+$`,
+				PSMPos:     2,
+			},
+			{
+				Binary:     "acme-lane",
+				QuickToken: "",
+				Path:       []string{"use"},
+				EnvFlag:    "--env",
+				EnvRegex:   `^lane_[a-z0-9_]+$`,
+			},
+		},
+	})
+
+	enabled := true
+	enabledCalls := 0
+	reader := RuleCommandReader{
+		Enabled: func() bool {
+			enabledCalls++
+			return enabled
+		},
+	}
+
+	var a model.Agent
+	t0 := time.Date(2026, 10, 14, 6, 0, 0, 0, time.UTC)
+	nonMatching := []string{
+		"git status",
+		"ls -la",
+		"go build ./...",
+		"npm run build",
+		"acme-cli build submit --help",
+		"echo lane-log",
+		"acme-lane status",
+	}
+	for i := 0; i < 10; i++ {
+		for j, cmd := range nonMatching {
+			reader.Started(&a, fmt.Sprintf("nm-%d-%d", i, j), cmd, t0)
+		}
+	}
+	if enabledCalls != 0 {
+		t.Fatalf("Enabled called %d times for non-matching commands, want 0", enabledCalls)
+	}
+	if len(a.SCMBuilds) != 0 || len(a.Lanes) != 0 {
+		t.Fatalf("unexpected matches: builds=%+v lanes=%+v", a.SCMBuilds, a.Lanes)
+	}
+
+	// Matching command when disabled invokes Enabled once and records nothing.
+	enabled = false
+	reader.Started(&a, "c-disabled", "acme-cli --site us build submit org/svc -b feat/x", t0)
+	if enabledCalls != 1 || len(a.SCMBuilds) != 0 {
+		t.Fatalf("disabled match: enabledCalls=%d builds=%+v", enabledCalls, a.SCMBuilds)
+	}
+
+	// Compound command matching BOTH build and lane invokes Enabled at most once.
+	enabled = true
+	reader.Started(&a, "c-both", "acme-cli --site us build submit org/svc -b feat/x && acme-cli log lane-log acme.api.svc --env lane_canary", t0)
+	if enabledCalls != 2 {
+		t.Fatalf("enabledCalls = %d, want 2 (at most once per matching Started call)", enabledCalls)
+	}
+	if len(a.SCMBuilds) != 1 || a.SCMBuilds[0].Repo != "org/svc" {
+		t.Fatalf("SCMBuilds = %+v", a.SCMBuilds)
+	}
+	if len(a.Lanes) != 1 || a.Lanes[0].Env != "lane_canary" || a.Lanes[0].PSM != "acme.api.svc" {
+		t.Fatalf("Lanes = %+v", a.Lanes)
+	}
+}

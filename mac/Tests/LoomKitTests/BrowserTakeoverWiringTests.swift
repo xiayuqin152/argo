@@ -146,4 +146,29 @@ final class BrowserTakeoverWiringTests: XCTestCase {
         XCTAssertTrue(sleeping.contains("takeoverReleases.forget(id)"), "a vanished sleeping tab is forgotten")
         XCTAssertTrue(closed.contains("takeoverReleases.forget(tab)"), "an acknowledged close is forgotten")
     }
+
+    func testUserInputAndTakeoverUseRequireInteractiveHitTarget() throws {
+        let text = try LoomSource.read("BrowserTabs.swift")
+        let use = try LoomSource.slice(text, from: "private func noticeTakeoverUse(", to: "private func noteTabUse(")
+        XCTAssertTrue(use.contains("let target = inputTargetTab(for: event, in: window)"))
+        XCTAssertFalse(use.contains("bounds.contains("), "noticeTakeoverUse must not use raw geometric bounds containment")
+
+        let viewTab = try LoomSource.slice(text, from: "private func viewTab(", to: "/// A help request and a demonstration")
+        XCTAssertTrue(viewTab.contains("!$0.value.parked"))
+        XCTAssertTrue(viewTab.contains("!$0.value.isHidden"))
+        XCTAssertTrue(viewTab.contains("$0.value.previewSurface == nil"))
+
+        let target = try LoomSource.slice(text, from: "private func inputTargetTab(", to: "private func noticeUserInput(")
+        XCTAssertTrue(target.contains("contentView.hitTest(point)"))
+        XCTAssertTrue(target.contains("BrowserTakeover.pointerTargetsView("))
+        XCTAssertTrue(target.contains("parked: view.parked"))
+        XCTAssertTrue(target.contains("hidden: view.isHidden"))
+        XCTAssertTrue(target.contains("hasOverlayHoles: !view.overlayHoles.isEmpty"))
+        XCTAssertTrue(target.contains("inPreview: view.previewSurface != nil"))
+        XCTAssertTrue(target.contains("hitInView: hit.isDescendant(of: view)"))
+
+        let notice = try LoomSource.slice(text, from: "private func noticeUserInput(", to: "// MARK: WKNavigationDelegate")
+        XCTAssertTrue(notice.contains("guard let id = inputTargetTab(for: event, in: window), id != pick?.tab, let view = views[id] else { return }"))
+        XCTAssertFalse(notice.contains("bounds.contains("), "noticeUserInput must not use raw geometric bounds containment")
+    }
 }

@@ -95,3 +95,28 @@ test('a late event from the previous host never recreates its card in the curren
 
   assert.equal(h.pendingCards().length, 0);
 });
+
+test('a superseded refresh failure after a host round-trip cannot overwrite the current snapshot', async () => {
+  const previous = deferred(), current = deferred();
+  const h = approvalHarness([]);
+  let reads = 0;
+  h.setRead((client) => client.hostID === 'self'
+    ? (++reads === 1 ? previous.promise : current.promise)
+    : Promise.resolve({ items: [] }));
+  h.page.sock().up();
+
+  h.setActive({ hostID: 'other' });
+  h.page.bus.emit('host', 'other');
+  h.page.sock().up();
+  await flush();
+  h.setActive({ hostID: 'self' });
+  h.page.bus.emit('host', 'self');
+  current.resolve({ items: [] });
+  await flush();
+  assert.equal(h.emitted.at(-1).snapshot, 2);
+
+  previous.reject(Error('cancelled old request'));
+  await flush();
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.emitted.at(-1).snapshot, 2);
+});

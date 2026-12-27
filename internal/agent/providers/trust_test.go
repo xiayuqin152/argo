@@ -62,10 +62,8 @@ func TestCodexTrustArgEscapesTOMLPath(t *testing.T) {
 func TestForkManifestKeepsTheLeaderMode(t *testing.T) {
 	t.Parallel()
 	for _, leader := range []bool{false, true} {
-		source := model.Manifest{ID: "source-run", CWD: "/example", Leader: leader, Profile: model.Profile{Engine: "codex", Command: "codex"}, Transcript: filepath.Join(t.TempDir(), "root.jsonl")}
-		if err := os.WriteFile(source.Transcript, []byte(`{"type":"session_meta","payload":{"id":"root"}}`+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
+		source := model.Manifest{ID: "source-run", CWD: "/example", Leader: leader, Profile: model.Profile{Engine: "codex", Command: "codex"}, Transcript: filepath.Join(t.TempDir(), "sessions", "rollout-root.jsonl")}
+		writeLines(t, source.Transcript, codexMeta("root", "", ""))
 		m, err := ForkManifest(source)
 		if err != nil {
 			t.Fatal(err)

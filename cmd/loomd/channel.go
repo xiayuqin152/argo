@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -52,13 +53,12 @@ func channelMain(args []string, command string) error {
 	defer cancel()
 	switch args[0] {
 	case "open", "edit":
-		operation, remaining := "channel.open", args[1:]
-		editName := ""
+		operation := "channel.open"
 		if args[0] == "edit" {
 			if len(args) < 2 {
 				return macUsageErr("用法：" + command + " channel edit NAME [映射参数]")
 			}
-			operation, editName, remaining = "channel.update", args[1], args[2:]
+			operation = "channel.update"
 		}
 		f := flag.NewFlagSet(command+" channel "+args[0], flag.ContinueOnError)
 		var p channel.OpenParams
@@ -77,16 +77,20 @@ func channelMain(args []string, command string) error {
 			return nil
 		})
 		asJSON := f.Bool("json", false, "print JSON")
-		if err := parseCommand(f, remaining); err != nil {
+		pos, err := parseInterspersed(f, args[1:])
+		if err != nil {
 			return err
 		}
-		if editName != "" {
+		if args[0] == "edit" {
+			if len(pos) != 1 {
+				return macUsageErr("用法：" + command + " channel edit NAME [映射参数]")
+			}
+			editName := pos[0]
 			if p.Name != "" && p.Name != editName {
 				return macUsageErr("编辑不能修改通道名称")
 			}
 			p.Name = editName
-		}
-		if f.NArg() > 0 {
+		} else if len(pos) > 0 {
 			return macUsageErr("用法：" + command + " channel open --from-mac HOST:PORT | --to-mac PORT")
 		}
 		if _, err := channel.SpecFor(p); err != nil {
@@ -123,13 +127,23 @@ func channelMain(args []string, command string) error {
 		}
 		return nil
 	case "close":
-		if len(args) != 2 {
-			return macUsageErr("用法：" + command + " channel close <name>")
+		f := flag.NewFlagSet(command+" channel close", flag.ContinueOnError)
+		f.SetOutput(io.Discard)
+		pos, err := parseInterspersed(f, args[1:])
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Print(help)
+			return nil
 		}
-		if err := control.Call(ctx, "channel.close", map[string]string{"name": args[1]}, nil); err != nil {
+		if err != nil {
 			return err
 		}
-		fmt.Println("已关闭", args[1])
+		if len(pos) != 1 {
+			return macUsageErr("用法：" + command + " channel close <name>")
+		}
+		if err := control.Call(ctx, "channel.close", map[string]string{"name": pos[0]}, nil); err != nil {
+			return err
+		}
+		fmt.Println("已关闭", pos[0])
 		return nil
 	}
 	return macUsageErr(fmt.Sprintf("未知命令 %s channel %s（%s channel --help）", command, args[0], command))

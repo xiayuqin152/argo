@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"loom/internal/control"
+	"loom/internal/ptyd"
+	"loom/internal/statefile"
 	"loom/internal/worktrees"
 )
 
@@ -132,5 +134,117 @@ func TestWorktreeProtectionControlReadsTheKeepState(t *testing.T) {
 	var ce *control.Error
 	if err == nil || !errors.As(err, &ce) || ce.Code != control.CodeUsage {
 		t.Fatalf("relative path: %v", err)
+	}
+}
+
+// TestWorktreeProtectionScopeEdgeCases covers symlinked roots, bare repos,
+// unmanaged Agent terminals, forged .git files, dangling symlinks, and the
+// read-only workspace state invariant.
+func TestWorktreeProtectionScopeEdgeCases(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a, b := e.repos()
+
+	// Create a symlink alias for repo a, a linked worktree of a, and a bare repo with a linked worktree.
+	aliasA := filepath.Join(e.home, "alias-a")
+	if err := os.Symlink(a, aliasA); err != nil {
+		t.Fatal(err)
+	}
+	wtA := filepath.Join(e.home, "wts", "a-wt")
+	git(t, a, "worktree", "add", "-q", "-b", "a-wt", wtA)
+	aliasWTA := filepath.Join(e.home, "alias-wt-a")
+	if err := os.Symlink(wtA, aliasWTA); err != nil {
+		t.Fatal(err)
+	}
+	bareRepo := filepath.Join(e.home, "bare.git")
+	git(t, e.home, "clone", "-q", "--bare", a, bareRepo)
+	wtBare := filepath.Join(e.home, "wts", "bare-wt")
+	git(t, bareRepo, "worktree", "add", "-q", "-b", "bare-wt", wtBare)
+
+	var wsA wsView
+	e.createProject("wt-scope-a", []string{aliasA, bareRepo}, &wsA)
+	wsB := e.workspace(b)
+	_ = wsB
+
+	// Unmanaged Agent in a plain terminal of wsA: req.Agent=true with req.Terminal set.
+	unmanagedTerm, err := e.s.PTY.Create(ptyd.CreateSpec{WS: wsA.ID, CWD: aliasA, Command: []string{"/bin/cat"}, Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.s.PTY.Kill(unmanagedTerm.ID) })
+
+	warningsBefore := statefile.Warnings()
+	scope, err := e.s.resolveWorktreeProtectionScope(control.Request{Agent: true, Terminal: unmanagedTerm.ID})
+	if err != nil {
+		t.Fatalf("resolveWorktreeProtectionScope(unmanaged Agent terminal): %v", err)
+	}
+	if len(statefile.Warnings()) != len(warningsBefore) {
+		t.Fatalf("resolveWorktreeProtectionScope emitted statefile warnings: %v", statefile.Warnings())
+	}
+
+	// Allowed: canonical repo, symlinked alias, linked worktree (direct and aliased),
+	// non-existent path inside root, and linked worktree of a bare repo.
+	for _, allowed := range []string{
+		a,
+		aliasA,
+		filepath.Join(a, "missing-subdir"),
+		wtA,
+		aliasWTA,
+		bareRepo,
+		wtBare,
+	} {
+		if !scope.allows(allowed) {
+			t.Errorf("expected allowed path %s to pass scope", allowed)
+		}
+	}
+
+	// Rejected: sibling workspace repo, symlink escape, dangling symlink, forged .git.
+	escapeLink := filepath.Join(a, "link-to-b")
+	if err := os.Symlink(b, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(a, "dangling-b")
+	if err := os.Symlink(filepath.Join(b, "nonexistent"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	forged := filepath.Join(e.home, "forged-wt")
+	if err := os.MkdirAll(forged, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(forged, ".git"), "gitdir: "+filepath.Join(a, ".git", "worktrees", "a-wt")+"\n")
+
+	for _, denied := range []string{
+		b,
+		escapeLink,
+		filepath.Join(escapeLink, "missing"),
+		danglingLink,
+		filepath.Join(danglingLink, "sub"),
+		forged,
+		filepath.Join(e.home, "unrelated"),
+	} {
+		if scope.allows(denied) {
+			t.Errorf("expected out-of-scope path %s to be rejected", denied)
+		}
+	}
+
+	// Workspace whose only saved root is a linked worktree still allows its main
+	// checkout (with real .git dir) and sibling linked worktrees, while rejecting b.
+	wtA2 := filepath.Join(e.home, "wts", "a-wt2")
+	git(t, a, "worktree", "add", "-q", "-b", "a-wt2", wtA2)
+	var wsLinkedOnly wsView
+	e.createProject("wt-linked-only", []string{wtA}, &wsLinkedOnly)
+	linkedScope, err := e.s.workspaceWorktreeProtectionScope(wsLinkedOnly.ID)
+	if err != nil {
+		t.Fatalf("workspaceWorktreeProtectionScope(linked-only): %v", err)
+	}
+	for _, allowed := range []string{wtA, wtA2, a} {
+		if !linkedScope.allows(allowed) {
+			t.Errorf("linked-only workspace expected %s allowed", allowed)
+		}
+	}
+	if linkedScope.allows(b) || linkedScope.allows(forged) {
+		t.Errorf("linked-only workspace allowed out-of-scope/forged path")
 	}
 }

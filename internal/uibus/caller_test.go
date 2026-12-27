@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,5 +169,122 @@ func TestPreviewCarriesCandidates(t *testing.T) {
 	}
 	if ev := next(t, pB); ev.WS != b || len(ev.Candidates) != 0 {
 		t.Fatalf("b shown: %+v", ev)
+	}
+}
+
+func TestExternalWSIsolation(t *testing.T) {
+	e := uibustest.New(t)
+	wsB := elsewhere(t, e)
+	otherDir := filepath.Join(e.Base, "home", "other")
+	fileA := filepath.Join(e.Root, "a.go")
+	fileB := filepath.Join(otherDir, "b.go")
+	if err := os.WriteFile(fileB, []byte("package b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.Terminals["term-a"] = e.WS
+	e.Terminals["term-b"] = wsB
+
+	pA := e.Connect(e.WS, nil)
+	pB := e.Connect(wsB, nil)
+	// Make pageB have fresher presence than pageA so an unbound WS="" url event
+	// would wrongly route to pageB.
+	pA.Present()
+	time.Sleep(10 * time.Millisecond)
+	pB.Present()
+
+	extCalls := 0
+	extWS, extOK := e.WS, true
+	e.Bus.ExternalWS = func(peer int) (string, bool) {
+		extCalls++
+		if peer <= 0 {
+			return "", false
+		}
+		return extWS, extOK
+	}
+
+	// 1. Cross-workspace open, diff, changed, Target (used by ui.preview),
+	//    terminal.focus, and terminal.set-title are rejected; own workspace works.
+	if _, err := call("ui.open", uibus.OpenParams{Path: fileB}); err == nil || !strings.Contains(err.Error(), "拒绝访问") {
+		t.Fatalf("external open(fileB): got %v, want forbidden", err)
+	}
+	if _, err := call("ui.diff", uibus.DiffParams{Path: fileB}); err == nil || !strings.Contains(err.Error(), "拒绝访问") {
+		t.Fatalf("external diff(fileB): got %v, want forbidden", err)
+	}
+	if _, err := call("ui.changed", uibus.ChangedParams{Repo: otherDir}); err == nil || !strings.Contains(err.Error(), "拒绝访问") {
+		t.Fatalf("external changed(otherDir): got %v, want forbidden", err)
+	}
+	if _, _, err := e.Bus.Target(control.Request{Method: "ui.preview", Peer: os.Getpid()}, fileB); err == nil || !strings.Contains(err.Error(), "拒绝访问") {
+		t.Fatalf("external Target(fileB): got %v, want forbidden", err)
+	}
+	if _, err := call("ui.terminal.focus", uibus.TerminalEditParams{ID: "term-b"}); err == nil || !strings.Contains(err.Error(), "不在调用方工作区") {
+		t.Fatalf("external focus(term-b): got %v, want workspace mismatch", err)
+	}
+	if _, err := call("ui.terminal.set-title", uibus.TerminalEditParams{ID: "term-b", Title: "pwned"}); err == nil || !strings.Contains(err.Error(), "不在调用方工作区") {
+		t.Fatalf("external set-title(term-b): got %v, want workspace mismatch", err)
+	}
+	quiet(t, pB)
+
+	// Own-workspace operations succeed and dispatch strictly to wsA.
+	if _, err := call("ui.open", uibus.OpenParams{Path: fileA}); err != nil {
+		t.Fatalf("external open(fileA): %v", err)
+	}
+	if ev := next(t, pA); ev.Op != "open" || ev.WS != e.WS {
+		t.Fatalf("external open(fileA) event = %+v, want ws %s", ev, e.WS)
+	}
+	if _, err := call("ui.terminal.set-title", uibus.TerminalEditParams{ID: "term-a", Title: "ok"}); err != nil {
+		t.Fatalf("external set-title(term-a): %v", err)
+	}
+	if ev := next(t, pA); ev.Op != "terminal.set-title" || ev.WS != e.WS {
+		t.Fatalf("external set-title(term-a) event = %+v, want ws %s", ev, e.WS)
+	}
+	if ws, cands, err := e.Bus.Target(control.Request{Method: "ui.preview", Peer: os.Getpid()}, fileA); err != nil || ws != e.WS || len(cands) != 0 {
+		t.Fatalf("external Target(fileA) = (%q, %v, %v), want (%q, nil, nil)", ws, cands, err, e.WS)
+	}
+
+	// 2. ui.url binds WS=e.WS (routing to pageA despite pageB's fresher presence)
+	//    and rate-limits per external caller rather than sharing the "" bucket.
+	for i := range uibus.URLLimit {
+		if _, err := call("ui.url", uibus.URLParams{URL: "https://example.test/ext/" + strconv.Itoa(i)}); err != nil {
+			t.Fatalf("external ui.url #%d: %v", i, err)
+		}
+		if ev := next(t, pA); ev.Op != "url" || ev.WS != e.WS {
+			t.Fatalf("external ui.url #%d event = %+v, want ws %s", i, ev, e.WS)
+		}
+	}
+	quiet(t, pB)
+	if _, err := call("ui.url", uibus.URLParams{URL: "https://example.test/ext/over"}); err == nil || !strings.Contains(err.Error(), "太频繁") {
+		t.Fatalf("external ui.url over limit: got %v, want rate limit", err)
+	}
+	// A non-hosted caller (empty bucket "") must not be rate-limited by the external Agent.
+	extOK = false
+	if _, err := call("ui.url", uibus.URLParams{URL: "https://example.test/human"}); err != nil {
+		t.Fatalf("human ui.url after external rate limit: %v", err)
+	}
+	_ = next(t, pB)
+
+	// 3. External hosted Agent with empty workspace fails closed; Agent=true
+	//    with ExternalWS=nil also fails closed.
+	extWS, extOK = "", true
+	if _, err := call("ui.open", uibus.OpenParams{Path: fileA}); err == nil || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+		t.Fatalf("external empty ws open: got %v, want fail closed", err)
+	}
+	e.Bus.ExternalWS = nil
+	if _, _, err := e.Bus.Target(control.Request{Method: "ui.open", Agent: true, Peer: os.Getpid()}, fileA); err == nil || !strings.Contains(err.Error(), "没有可信的工作区绑定") {
+		t.Fatalf("unwired Agent Target: got %v, want fail closed", err)
+	}
+
+	// 4. ui.terminal.diagnostics never invokes ExternalWS (read-only invariant)
+	//    and still fails closed without Run/Terminal.
+	extCalls = 0
+	extWS, extOK = e.WS, true
+	e.Bus.ExternalWS = func(int) (string, bool) {
+		extCalls++
+		return extWS, extOK
+	}
+	if _, err := call("ui.terminal.diagnostics", map[string]string{"id": "term-a"}); err == nil || !strings.Contains(err.Error(), "诊断需要调用方工作区") {
+		t.Fatalf("external ui.terminal.diagnostics: got %v, want fail closed", err)
+	}
+	if extCalls != 0 {
+		t.Fatalf("ui.terminal.diagnostics called ExternalWS %d times, want 0", extCalls)
 	}
 }

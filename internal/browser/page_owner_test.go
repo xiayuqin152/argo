@@ -457,3 +457,117 @@ func TestForeignTabRefusedBeforeGrantWait(t *testing.T) {
 		t.Fatalf("the user was asked to grant for a foreign page: %d requests", waits)
 	}
 }
+
+// Explicit `open --tab` navigates via goto and must not falsely fail with
+// tab_not_found when the caller has no own session group (fresh granted Agent
+// or User caller on a UI-adopted user group), while still refusing if a page
+// grant is revoked while goto is in flight.
+func TestOpenExplicitTabAfterGotoAuthorization(t *testing.T) {
+	t.Run("fresh_agent_with_granted_user_tab", func(t *testing.T) {
+		e, f := sessionBrowser(t)
+		page := f.adoptTab("w1", "https://user-page/")
+		fresh := mustCaller("w1", "fresh")
+		grantUserPage(t, e, "w1", page.ID, fresh.Run)
+
+		e.h.mu.Lock()
+		hasGroup := e.h.callerGroupLocked(fresh) != nil
+		e.h.mu.Unlock()
+		if hasGroup {
+			t.Fatal("fixture: fresh Agent should not have a group")
+		}
+
+		args, _ := json.Marshal(map[string]any{"url": "https://user-page/after-open"})
+		ch := e.doAsync(fresh, Params{Op: "open", Tab: page.ID, Args: args})
+		m := f.nextCommand()
+		if m.Op != "goto" || messageTabID(m.Tab) != page.ID {
+			t.Fatalf("expected goto on %s, got %+v", page.ID, m)
+		}
+		replySessionPage(f, m)
+		res := <-ch
+		if res.err != nil {
+			t.Fatalf("fresh Agent open --tab on granted page failed: %v", res.err)
+		}
+		got := res.v.(map[string]any)["tab"].(Tab)
+		if got.ID != page.ID || got.URL != "https://user-page/after-open" {
+			t.Fatalf("unexpected tab returned: %+v", got)
+		}
+		e.h.mu.Lock()
+		cur := e.h.state.Current[fresh.key()]
+		e.h.mu.Unlock()
+		if cur != page.ID {
+			t.Fatalf("fresh Agent current = %q, want %s", cur, page.ID)
+		}
+	})
+
+	t.Run("user_caller_on_adopted_user_group", func(t *testing.T) {
+		e, f := sessionBrowser(t)
+		page := f.adoptTab("w1", "https://adopted-user/")
+		user := Caller{WS: "w1", User: true}
+
+		e.h.mu.Lock()
+		g := e.h.groupLocked(page.Group)
+		hasCallerGroup := e.h.callerGroupLocked(user) != nil
+		session := ""
+		if g != nil {
+			session = g.Session
+		}
+		e.h.mu.Unlock()
+		if g == nil || session != "" || hasCallerGroup {
+			t.Fatalf("fixture: expected adopted user group with empty Session, got group=%+v hasCallerGroup=%v", g, hasCallerGroup)
+		}
+
+		args, _ := json.Marshal(map[string]any{"url": "https://adopted-user/next"})
+		ch := e.doAsync(user, Params{Op: "open", Tab: page.ID, Args: args})
+		m := f.nextCommand()
+		if m.Op != "goto" || messageTabID(m.Tab) != page.ID {
+			t.Fatalf("expected goto on %s, got %+v", page.ID, m)
+		}
+		replySessionPage(f, m)
+		res := <-ch
+		if res.err != nil {
+			t.Fatalf("user caller open --tab on adopted user tab failed: %v", res.err)
+		}
+		got := res.v.(map[string]any)["tab"].(Tab)
+		if got.ID != page.ID || got.URL != "https://adopted-user/next" {
+			t.Fatalf("unexpected tab returned: %+v", got)
+		}
+		e.h.mu.Lock()
+		cur := e.h.state.Current[user.key()]
+		e.h.mu.Unlock()
+		if cur != page.ID {
+			t.Fatalf("user current = %q, want %s", cur, page.ID)
+		}
+	})
+
+	t.Run("grant_revoked_mid_goto_refused", func(t *testing.T) {
+		e, f := sessionBrowser(t)
+		a := mustCaller("w1", "a")
+		own, _ := sessionOpenPage(t, e, f, a, "https://agent-a/", false)
+		page := f.adoptTab("w1", "https://user-page/")
+		grantUserPage(t, e, "w1", page.ID, a.Run)
+
+		args, _ := json.Marshal(map[string]any{"url": "https://user-page/revoked"})
+		ch := e.doAsync(a, Params{Op: "open", Tab: page.ID, Args: args})
+		m := f.nextCommand()
+		if m.Op != "goto" || messageTabID(m.Tab) != page.ID {
+			t.Fatalf("expected goto on %s, got %+v", page.ID, m)
+		}
+
+		status, out := userPageRequest(t, e, "DELETE", "/api/browser/grant?ws=w1&tab="+page.ID+"&run="+a.Run, nil)
+		if status != http.StatusOK || out["ok"] != true {
+			t.Fatalf("revoke page grant: %d %+v", status, out)
+		}
+
+		replySessionPage(f, m)
+		res := <-ch
+		if faultCode(res.err) != "forbidden" {
+			t.Fatalf("expected forbidden when grant revoked mid-goto, got err=%v val=%+v", res.err, res.v)
+		}
+		e.h.mu.Lock()
+		cur := e.h.state.Current[a.key()]
+		e.h.mu.Unlock()
+		if cur != own.ID {
+			t.Fatalf("revoked open --tab updated Current[%s] to %q, want %s", a.key(), cur, own.ID)
+		}
+	})
+}

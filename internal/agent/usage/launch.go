@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/model"
@@ -242,12 +243,27 @@ func runChain(run string, input []byte) (string, bool) {
 	if store.Read(run, chainFile, &chain) != nil || chain.Command == "" {
 		return "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), chainTimeout)
+	return runChainCommand(chain.Command, input, chainTimeout)
+}
+
+func runChainCommand(command string, input []byte, timeout time.Duration) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", chain.Command)
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Stdin = bytes.NewReader(input)
 	var out limitedBuffer
 	cmd.Stdout = &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.WaitDelay = 500 * time.Millisecond
 	if err := cmd.Run(); err != nil {
 		return "", false
@@ -256,11 +272,17 @@ func runChain(run string, input []byte) (string, bool) {
 }
 
 // limitedBuffer keeps the first maxChainOutput bytes written to it.
-type limitedBuffer struct{ bytes.Buffer }
+type limitedBuffer struct {
+	// Embedding bytes.Buffer would let io.Copy bypass Write via ReadFrom.
+	buf bytes.Buffer
+}
+
+func (b *limitedBuffer) Len() int       { return b.buf.Len() }
+func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if room := maxChainOutput - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(len(p), room)])
+	if room := maxChainOutput - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }

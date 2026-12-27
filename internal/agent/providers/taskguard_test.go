@@ -275,3 +275,121 @@ func TestTaskGuardBoundsUntrackedFiles(t *testing.T) {
 		t.Fatalf("deadline: %+v", g)
 	}
 }
+
+// Regression for taskguard-ignores-adopted-worktree-live-merge-base:
+// Adopted worktrees always populate w.BaseCommit via planAdoptedWorktree, yet
+// taskGuard must compute the live merge-base under guardTimeout (resolving
+// w.Base in w.Repo so detached-HEAD main checkouts and same-named tags work),
+// fall back to w.BaseCommit when w.Base is deleted, respect guardTimeout without
+// falling back, and leave non-adopted worktrees pinned to w.BaseCommit.
+func TestTaskGuardAdoptedWorktreeUsesLiveMergeBase(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	writeFile := func(dir, name, text string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1) Adopted worktree rebased onto an updated main whose upstream commits
+	// contain guard patterns (t.Skip, // nolint): taskGuard must scan against
+	// the live merge-base, not stale w.BaseCommit, while still flagging real
+	// worker guard hits.
+	repo := newGitRepo(t)
+	gitFixture(t, repo, "branch", "-M", "main")
+	c0 := gitFixture(t, repo, "rev-parse", "refs/heads/main")
+	wt := filepath.Join(t.TempDir(), "adopted-rebase")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/adopt-rebase", wt, "refs/heads/main")
+	adopted, err := planAdoptedWorktree(wt, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.BaseCommit != c0 || !adopted.Adopted {
+		t.Fatalf("planAdoptedWorktree = %+v, want Adopted=true BaseCommit=%s", adopted, c0)
+	}
+	// Advance main with upstream guard lines and create a same-named tag at c0.
+	gitFixture(t, repo, "tag", "main", c0)
+	writeFile(repo, "upstream_test.go", "package u\nfunc TestU(t *testing.T) { t.Skip(\"upstream\") }\n")
+	writeFile(repo, "upstream.go", "package u\nvar x = 1 // nolint\n")
+	gitFixture(t, repo, "add", "-A")
+	gitFixture(t, repo, "commit", "-qm", "upstream commits")
+	// Rebase adopted worktree onto new main and add clean worker change.
+	gitFixture(t, wt, "rebase", "-q", "refs/heads/main")
+	writeFile(wt, "worker.go", "package u\nfunc Clean() int { return 1 }\n")
+	gitFixture(t, wt, "add", "-A")
+	gitFixture(t, wt, "commit", "-qm", "clean worker commit")
+
+	g := taskGuard(adopted)
+	if g.Error != "" || len(g.Hits) != 0 {
+		t.Fatalf("rebased adopted worktree with same-named base tag got false hits: %+v", g)
+	}
+	// Adding a real worker guard hit on top of the rebased branch IS caught.
+	writeFile(wt, "worker_test.go", "package u\nfunc TestW(t *testing.T) { t.Skip(\"worker\") }\n")
+	gitFixture(t, wt, "add", "-A")
+	gitFixture(t, wt, "commit", "-qm", "worker skip")
+	g = taskGuard(adopted)
+	if g.Error != "" || len(g.Hits) != 1 || g.Hits[0].Rule != GuardSkip || g.Hits[0].Path != "worker_test.go" {
+		t.Fatalf("rebased adopted worktree real hit: %+v", g)
+	}
+
+	// 2) Non-adopted worktree stays pinned to w.BaseCommit even when Base moves.
+	nonAdopted := *adopted
+	nonAdopted.Adopted = false
+	gPinned := taskGuard(&nonAdopted)
+	if gPinned.Error != "" || len(gPinned.Hits) < 3 {
+		t.Fatalf("non-adopted worktree must stay pinned to BaseCommit (seeing upstream + worker hits): %+v", gPinned)
+	}
+
+	// 3) Adopted worktree with deleted base ref falls back to w.BaseCommit.
+	gitFixture(t, repo, "branch", "temp-base", "refs/heads/main")
+	wtDel := filepath.Join(t.TempDir(), "adopted-delbase")
+	gitFixture(t, repo, "worktree", "add", "-q", "-b", "feat/delbase", wtDel, "refs/heads/temp-base")
+	adoptedDel, err := planAdoptedWorktree(wtDel, "temp-base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(wtDel, "del_test.go", "package u\nfunc TestD(t *testing.T) { t.Skip(\"del\") }\n")
+	gitFixture(t, wtDel, "add", "-A")
+	gitFixture(t, wtDel, "commit", "-qm", "del skip")
+	gitFixture(t, repo, "branch", "-D", "--", "temp-base")
+	gDel := taskGuard(adoptedDel)
+	if gDel.Error != "" || len(gDel.Hits) != 1 || gDel.Hits[0].Path != "del_test.go" {
+		t.Fatalf("adopted worktree with deleted base ref must fall back to BaseCommit: %+v", gDel)
+	}
+
+	// 4) Adopted worktree whose main repo is detached (w.Base == "HEAD"):
+	// w.Base must resolve in w.Repo (not w.Path) so committed changes are scanned.
+	repoDet := newGitRepo(t)
+	gitFixture(t, repoDet, "checkout", "-q", "--detach", "HEAD")
+	wtDet := filepath.Join(t.TempDir(), "adopted-detached")
+	gitFixture(t, repoDet, "worktree", "add", "-q", "-b", "feat/det", wtDet, "HEAD")
+	adoptedDet, err := planAdoptedWorktree(wtDet, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adoptedDet.Base != "HEAD" {
+		t.Fatalf("expected Base=HEAD on detached main repo, got %q", adoptedDet.Base)
+	}
+	writeFile(wtDet, "det_test.go", "package u\nfunc TestDet(t *testing.T) { t.Skip(\"det\") }\n")
+	gitFixture(t, wtDet, "add", "-A")
+	gitFixture(t, wtDet, "commit", "-qm", "committed skip on detached main")
+	gDet := taskGuard(adoptedDet)
+	if gDet.Error != "" || len(gDet.Hits) != 1 || gDet.Hits[0].Path != "det_test.go" {
+		t.Fatalf("adopted worktree with w.Base=HEAD missed committed guard hit: %+v", gDet)
+	}
+
+	// 5) Timeout on adopted worktree must return timeout error, never silently fall back to BaseCommit.
+	oldTimeout := guardTimeout
+	guardTimeout = time.Nanosecond
+	t.Cleanup(func() { guardTimeout = oldTimeout })
+	if gTO := taskGuard(adopted); !strings.Contains(gTO.Error, "没有扫完") {
+		t.Fatalf("adopted worktree timeout must return timeout error: %+v", gTO)
+	}
+}

@@ -1,7 +1,10 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -172,6 +175,36 @@ func TestTaskTranscriptRecordBoundaries(t *testing.T) {
 	})
 }
 
+func TestTaskTranscriptUnterminatedTail(t *testing.T) {
+	const prefix = "worker diagnostic\n"
+	const truncated = `{"type":"result"`
+	large := truncated + `,"padding":"` + strings.Repeat("x", maxTranscriptChunk) + `"}`
+	for _, tc := range []struct {
+		name, status, tail, want string
+		wantNext                 int
+	}{
+		{"ended-large-json", TaskDone, large, prefix + "■ 结束\n", len(prefix) + len(large)},
+		{"running-large-json", TaskRunning, large, prefix, len(prefix)},
+		{"running-truncated-json", TaskRunning, truncated, prefix, len(prefix)},
+		{"ended-truncated-json", TaskCrashed, truncated, prefix, len(prefix)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, path := transcriptEventsFile(t)
+			meta.Status = tc.status
+			if err := os.WriteFile(path, []byte(prefix+tc.tail), 0600); err != nil {
+				t.Fatal(err)
+			}
+			text, next, err := TaskTranscript(meta, 0)
+			if err != nil || text != tc.want || next != int64(tc.wantNext) {
+				t.Fatalf("tail read: bytes=%d want=%d cursor=%d want=%d err=%v", len(text), len(tc.want), next, tc.wantNext, err)
+			}
+			if text, again, err := TaskTranscript(meta, next); err != nil || text != "" || again != next {
+				t.Fatalf("tail replay: bytes=%d cursor=%d want=%d err=%v", len(text), again, next, err)
+			}
+		})
+	}
+}
+
 func TestTaskTranscriptClaudeSemanticContent(t *testing.T) {
 	meta, path := transcriptEventsFile(t)
 	record := transcriptRecordFixture(t)
@@ -190,4 +223,119 @@ func TestTaskTranscriptClaudeSemanticContent(t *testing.T) {
 	if err != nil || next != int64(len(events)) || text != want {
 		t.Fatalf("semantic content: %q cursor=%d err=%v", text, next, err)
 	}
+}
+
+type repeatByteReader struct {
+	b    byte
+	left int
+}
+
+func (r *repeatByteReader) Read(p []byte) (int, error) {
+	if r.left <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.left)
+	for i := range n {
+		p[i] = r.b
+	}
+	r.left -= n
+	return n, nil
+}
+
+type cancelAfterBytesReader struct {
+	io.Reader
+	limit  int64
+	read   int64
+	cancel context.CancelFunc
+}
+
+func (r *cancelAfterBytesReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.read += int64(n)
+	if r.read >= r.limit && r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	return n, err
+}
+
+func TestReadTaskTranscriptOversizedLines(t *testing.T) {
+	t.Parallel()
+	const prefix = "before oversized\n"
+	const openJSON = `{"type":"assistant","message":{"content":[{"type":"text","text":"must-not-render"}]},"pad":"`
+	const closeJSON = "\"}\n"
+	const padLen = maxTaskStreamRecord + 2<<20
+	const suffix = `{"type":"assistant","message":{"content":[{"type":"text","text":"after oversized"}]}}` + "\n"
+
+	oversizedLen := int64(len(openJSON) + padLen + len(closeJSON))
+
+	t.Run("complete-oversized-line-and-subsequent-lines", func(t *testing.T) {
+		src := io.MultiReader(
+			strings.NewReader(prefix),
+			strings.NewReader(openJSON),
+			&repeatByteReader{b: 'x', left: padLen},
+			strings.NewReader(closeJSON),
+			strings.NewReader(suffix),
+		)
+		text, next, err := readTaskTranscript(context.Background(), TaskMeta{Engine: "claude", Status: TaskRunning}, src, 0)
+		wantText := prefix + oversizedTranscriptPlaceholder
+		wantNext := int64(len(prefix)) + oversizedLen
+		if err != nil || text != wantText || next != wantNext {
+			t.Fatalf("batch 1: text=%q want=%q next=%d want=%d err=%v", text, wantText, next, wantNext, err)
+		}
+		// Next read starting at next parses the subsequent line cleanly.
+		text2, next2, err := readTaskTranscript(context.Background(), TaskMeta{Engine: "claude", Status: TaskRunning}, strings.NewReader(suffix), next)
+		wantEnd := wantNext + int64(len(suffix))
+		if err != nil || text2 != "after oversized\n" || next2 != wantEnd {
+			t.Fatalf("batch 2: text=%q next=%d want=%d err=%v", text2, next2, wantEnd, err)
+		}
+	})
+
+	t.Run("unterminated-oversized-eof-tail", func(t *testing.T) {
+		const tailOpen = `{"type":"result","pad":"`
+		const tailClose = `"}`
+		tailLen := int64(len(tailOpen) + padLen + len(tailClose))
+
+		for _, tc := range []struct {
+			name     string
+			status   string
+			wantText string
+			wantNext int64
+		}{
+			{"running-keeps-partial-unconsumed", TaskRunning, prefix, int64(len(prefix))},
+			{"ended-advances-with-placeholder", TaskDone, prefix + oversizedTranscriptPlaceholder, int64(len(prefix)) + tailLen},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				src := io.MultiReader(
+					strings.NewReader(prefix),
+					strings.NewReader(tailOpen),
+					&repeatByteReader{b: 'x', left: padLen},
+					strings.NewReader(tailClose),
+				)
+				text, next, err := readTaskTranscript(context.Background(), TaskMeta{Engine: "claude", Status: tc.status}, src, 0)
+				if err != nil || text != tc.wantText || next != tc.wantNext {
+					t.Fatalf("tail (%s): text=%q want=%q next=%d want=%d err=%v", tc.status, text, tc.wantText, next, tc.wantNext, err)
+				}
+			})
+		}
+	})
+
+	t.Run("cancel-during-oversized-discard", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		total := int64(maxTaskStreamRecord + 32<<20)
+		cancelAt := int64(maxTaskStreamRecord + 1<<20)
+		src := &cancelAfterBytesReader{
+			Reader: io.MultiReader(&repeatByteReader{b: 'x', left: int(total)}, strings.NewReader("\n")),
+			limit:  cancelAt,
+			cancel: cancel,
+		}
+		text, next, err := readTaskTranscript(ctx, TaskMeta{Engine: "claude", Status: TaskDone}, src, 11)
+		if !errors.Is(err, context.Canceled) || text != "" || next != 11 {
+			t.Fatalf("cancel during discard: text=%q next=%d err=%v", text, next, err)
+		}
+		if src.read >= total {
+			t.Fatalf("discard did not stop promptly on cancel: read=%d/%d", src.read, total)
+		}
+	})
 }

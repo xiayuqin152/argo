@@ -1,6 +1,7 @@
 // The U161 state comparison (web/dev/upgrade-keep-diff.mjs) must report
 // every lost or changed item and only the documented migrations as equal.
 import test from 'node:test';
+import { UI_VERSION } from '../../js/layout-model.js';
 import assert from 'node:assert/strict';
 import { deepDiff, diffState, failing, mirrorDiff, notifyDiff, renderDiff, settingsDiff, storageDiff, walkDiff, BASELINE } from '../upgrade-keep-diff.mjs';
 
@@ -71,14 +72,14 @@ test('migration follows recorded layout/page-state owners and does not drop conf
   assert.ok(storageDiff({ ...before, 'loom.ws.host-a.same': '{"tabs":[2]}' }, after, 'storage', 'host-c').some(failing));
 });
 
-test('editor representation migration preserves manual tabs and continues to report lost terminal tabs or sizes', () => {
+test('retiring editor settings still reports lost terminal tabs or widths', () => {
   const old = { editorState: 1, ctx: 'c', contexts: { c: { tabs: [1, 2], editor: { open: false } } }, sizes: { sidebar: 312 } };
-  const next = { editorState: 2, ctx: 'c', contexts: { c: { tabs: [1, 2] } }, sizes: { sidebar: 312 }, editorTabs: { tabs: [], active: null, manual: true }, codeHidden: true };
+  const next = { editorState: UI_VERSION, ctx: 'c', contexts: { c: { tabs: [1, 2] } }, sizes: { sidebar: 312 } };
   const before = { 'loom.ws.same': JSON.stringify(old) };
   assert.ok(storageDiff(before, { 'loom.ws.host-a.same': JSON.stringify(next) }, 'storage', 'host-a').every((d) => !failing(d)));
-  const lost = { ...next, contexts: { c: { tabs: [1] } }, sizes: { sidebar: 280 }, codeHidden: false };
+  const lost = { ...next, contexts: { c: { tabs: [1] } }, sizes: { sidebar: 280 } };
   const d = storageDiff(before, { 'loom.ws.host-a.same': JSON.stringify(lost) }, 'storage', 'host-a');
-  for (const item of ['tabs[1]', 'sizes.sidebar', 'codeHidden']) assert.ok(d.some((x) => x.item.endsWith(item) && failing(x)));
+  for (const item of ['tabs[1]', 'sizes.sidebar']) assert.ok(d.some((x) => x.item.endsWith(item) && failing(x)));
 });
 
 test('Mac mirror compares migrated tabs and settings on the injected host without accepting a colliding host', () => {

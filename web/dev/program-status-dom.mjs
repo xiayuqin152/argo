@@ -104,7 +104,7 @@ try {
   await until(`!!${unmanaged(t.id)}?.engine`, 'the hand-started CLI is recognised', 8000);
   for (let i = 0; i < 50 && !fs.existsSync(probeFile); i++) await sleep(100);
   const probe = fs.existsSync(probeFile) ? fs.readFileSync(probeFile, 'utf8').trim() : '(none)';
-  ok(probe === '7501-first', `the page answered the OSC 7501 probe before DA1 (${probe})`);
+  ok(probe === '7501-first', `the terminal answered the OSC 7501 probe before DA1 (${probe})`);
   await until(stateIs(t.id, 'done', '空闲'), 'idle report reads 空闲', 8000);
   ok((await ev(signals(t.id, 'done'))) === 0, 'idle posts no completion signal');
 

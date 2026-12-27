@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"sync"
 	"time"
 
 	"loom/internal/agent/store"
@@ -16,6 +18,7 @@ import (
 	"loom/internal/logrotate"
 	"loom/internal/paths"
 	"loom/internal/review"
+	"loom/internal/statefile"
 	"loom/internal/usagestats"
 )
 
@@ -111,15 +114,17 @@ func (s *Server) storageSpecs() ([]storageSpec, error) {
 		item("notes", in(state, "notes"), storageKeep{Limit: review.MaxNotes, Per: "repo"}),
 		item("checkpoints", in(state, "checkpoints"), storageKeep{Newest: ckKeep, Per: "kind"}),
 		item("sessions", sessions, storageKeep{}),
+		item("tasks", in(state, "tasks"), storageKeep{}),
+		item("ledger", in(state, "ledger"), storageKeep{}),
 		item("usage", in(state, "usage-stats.json"), storageKeep{Days: usagestats.HistoryDays}),
 		{storageItem: storageItem{ID: "logs", Path: state,
 			Keep: storageKeep{MaxBytes: logrotate.DefaultMaxSize, Files: logrotate.DefaultFiles, Per: "log"}},
 			match: logName.MatchString},
 		item("diag", in(state, "diag"), storageKeep{Newest: perfDiagKeep}),
 		item("purge", in(state, "purge"), storageKeep{}),
-		item("ledger", in(state, "ledger"), storageKeep{}),
 		// FT28-03: the newest snapshot of each Mac, at most layoutMaxDevices.
 		item("layouts", in(state, "layouts"), storageKeep{Newest: layoutMaxDevices, Per: "workspace"}),
+		item("backups", in(state, "backups"), storageKeep{Newest: statefile.Keep, Per: "reason"}),
 		item("other", state, storageKeep{}),
 		// install.Layout keeps the running version and the one before it.
 		item("programs", in(data, "bin"), storageKeep{Newest: 2, Per: "version"}),
@@ -238,9 +243,129 @@ func sizeMatching(dir string, match func(string) bool, claimed map[string]bool, 
 	return nil
 }
 
+type cachedStorageSubtree struct {
+	dirStamp    fileStamp
+	markerStamp fileStamp
+	cachedAt    time.Time
+	bytes       int64
+	files       int
+}
+
+const storageSubtreeCacheTTL = 60 * time.Second
+
+var storageSubtreeCache = struct {
+	mu      sync.Mutex
+	entries map[string]cachedStorageSubtree
+}{}
+
+const maxStorageSubtreeCacheEntries = 16384
+
+func hasClaimedUnder(dir string, claimed map[string]bool) bool {
+	if len(claimed) == 0 {
+		return false
+	}
+	prefix := dir + string(filepath.Separator)
+	for c := range claimed {
+		if c == dir || strings.HasPrefix(c, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// sizeSettledChildren accelerates sizeTree on state/backups/<id> snapshot
+// directories (60k+ write-once files) while walking fresh (<5s) or modified
+// snapshots live.
+func sizeSettledChildren(ctx context.Context, root, markerName string, claimed map[string]bool, it *storageItem) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	var first error
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p := filepath.Join(root, e.Name())
+		if claimed[p] {
+			continue
+		}
+		if !e.IsDir() {
+			if e.Type().IsRegular() {
+				if info, ierr := e.Info(); ierr == nil {
+					it.Bytes += info.Size()
+					it.Files++
+				}
+			}
+			continue
+		}
+		markerPath := filepath.Join(p, markerName)
+		dirStamp := lstatAnyStamp(p)
+		markerStamp := lstatAnyStamp(markerPath)
+		settled := dirStamp.ok && markerStamp.ok &&
+			now.Sub(time.Unix(0, dirStamp.mod)) >= 5*time.Second &&
+			(dirStamp.ctimeSec == 0 || now.Sub(time.Unix(dirStamp.ctimeSec, dirStamp.ctimeNsec)) >= 5*time.Second) &&
+			now.Sub(time.Unix(0, markerStamp.mod)) >= 5*time.Second &&
+			(markerStamp.ctimeSec == 0 || now.Sub(time.Unix(markerStamp.ctimeSec, markerStamp.ctimeNsec)) >= 5*time.Second) &&
+			!hasClaimedUnder(p, claimed)
+		if settled {
+			storageSubtreeCache.mu.Lock()
+			cached, ok := storageSubtreeCache.entries[p]
+			storageSubtreeCache.mu.Unlock()
+			if ok && cached.dirStamp == dirStamp && cached.markerStamp == markerStamp && now.Sub(cached.cachedAt) < storageSubtreeCacheTTL {
+				it.Bytes += cached.bytes
+				it.Files += cached.files
+				continue
+			}
+		}
+		var sub storageItem
+		subErr := sizeTreeRaw(ctx, p, claimed, &sub)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		it.Bytes += sub.Bytes
+		it.Files += sub.Files
+		if subErr != nil {
+			if first == nil {
+				first = subErr
+			}
+			continue
+		}
+		if settled && lstatAnyStamp(p) == dirStamp && lstatAnyStamp(markerPath) == markerStamp {
+			storageSubtreeCache.mu.Lock()
+			if storageSubtreeCache.entries == nil || len(storageSubtreeCache.entries) >= maxStorageSubtreeCacheEntries {
+				storageSubtreeCache.entries = make(map[string]cachedStorageSubtree, 256)
+			}
+			storageSubtreeCache.entries[p] = cachedStorageSubtree{
+				dirStamp:    dirStamp,
+				markerStamp: markerStamp,
+				cachedAt:    now,
+				bytes:       sub.Bytes,
+				files:       sub.Files,
+			}
+			storageSubtreeCache.mu.Unlock()
+		}
+	}
+	return first
+}
+
 // sizeTree adds the regular files under root (a file root counts itself),
 // skipping claimed paths. Unreadable subtrees are skipped and reported once.
 func sizeTree(ctx context.Context, root string, claimed map[string]bool, it *storageItem) error {
+	if claimed[root] {
+		return nil
+	}
+	if it.ID == "backups" {
+		return sizeSettledChildren(ctx, root, "manifest.json", claimed, it)
+	}
+	return sizeTreeRaw(ctx, root, claimed, it)
+}
+
+func sizeTreeRaw(ctx context.Context, root string, claimed map[string]bool, it *storageItem) error {
 	if claimed[root] {
 		return nil
 	}

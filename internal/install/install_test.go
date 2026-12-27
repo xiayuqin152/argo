@@ -111,3 +111,59 @@ func TestReinstallSameIsNoop(t *testing.T) {
 		t.Fatal("reinstall replaced the file or added a directory")
 	}
 }
+
+func TestInstallRetriesAfterLinkSwitchFailure(t *testing.T) {
+	for _, existing := range []string{"none", "directory", "binary"} {
+		t.Run(existing, func(t *testing.T) {
+			const version, contents = "0.1.0", "argo executable"
+			l := layout(t)
+			src := binary(t, contents)
+			sha, err := FileSHA(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, err := DirName(version, sha)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(l.Base, name)
+			bin := filepath.Join(dir, "argo")
+			if existing != "none" {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if existing == "binary" {
+				if err := os.WriteFile(bin, []byte(contents), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A directory at the link path forces the rename to fail even as root.
+			if err := os.MkdirAll(l.Link, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.Install(src, version); err == nil {
+				t.Fatal("switched link over a directory")
+			}
+			if existing == "binary" {
+				if data, err := os.ReadFile(bin); err != nil || string(data) != contents {
+					t.Fatalf("existing binary changed: %q, %v", data, err)
+				}
+			} else if _, err := os.Lstat(bin); !os.IsNotExist(err) {
+				t.Fatalf("failed install left an unpublished binary: %v", err)
+			}
+			if _, err := os.Stat(dir); (existing == "none" && !os.IsNotExist(err)) || (existing != "none" && err != nil) {
+				t.Fatalf("unexpected version directory state: %v", err)
+			}
+			if err := os.Remove(l.Link); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := l.Install(src, version); err != nil || got != dir {
+				t.Fatalf("retry: %s, %v", got, err)
+			}
+			if got := target(t, l); got != bin {
+				t.Fatalf("retry linked %s instead of %s", got, bin)
+			}
+		})
+	}
+}

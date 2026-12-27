@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
+	"loom/internal/paths"
+	"loom/internal/statefile"
 	"loom/internal/statefile/statefiletest"
 )
 
@@ -64,5 +67,73 @@ func TestPurgeRewritesTheLedgerUnderItsLock(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPurgeRewritesLedgerCopiesUnderOwnerLock(t *testing.T) {
+	isolate(t)
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := Path(a2Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statefiletest.Install(t, "state/ledger/"+a2Run+".json", path)
+	// Trigger a real v0 -> v2 upgrade so statefile creates a .pre-v2-* backup copy.
+	if _, err := Load(a2Run); err != nil {
+		t.Fatal(err)
+	}
+	if b := statefiletest.Siblings(t, path, ".pre-v2-"); len(b) != 1 {
+		t.Fatalf("expected 1 .pre-v2- backup copy, got %v", b)
+	}
+	// Add quarantine copies alongside the live ledger and upgrade backup.
+	for _, suffix := range []string{
+		".invalid-20261104T100000.000000000Z-abc123",
+		".invalid-items-20261104T100000.000000000Z-def456",
+	} {
+		statefiletest.Write(t, path+suffix, []byte(`{"version":2}`))
+	}
+
+	dirs := statefile.Dirs{State: stateDir}
+	files, err := dirs.Files(ledgerKind, true)
+	if err != nil || len(files) != 4 {
+		t.Fatalf("ledger files = %v, %v (want 4)", files, err)
+	}
+	ownerLock := strings.TrimSuffix(path, ".json") + ".lock"
+	for _, p := range files {
+		ran := false
+		if err := ledgerKind.WithTextLock(p, func() error {
+			ran = true
+			f, err := os.OpenFile(ownerLock, os.O_RDWR, 0600)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+				t.Errorf("owner lock %s was free during rewrite of %s", ownerLock, p)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithTextLock(%s): %v", p, err)
+		}
+		if !ran {
+			t.Errorf("WithTextLock(%s) did not execute callback", p)
+		}
+	}
+
+	after, err := dirs.Files(ledgerKind, true)
+	if err != nil || !slices.Equal(after, files) {
+		t.Fatalf("dirs.Files changed after WithTextLock: before=%v after=%v err=%v", files, after, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".lock") && e.Name() != filepath.Base(ownerLock) {
+			t.Errorf("unexpected copy lock file created: %s", e.Name())
+		}
 	}
 }

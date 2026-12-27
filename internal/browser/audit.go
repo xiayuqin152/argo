@@ -61,7 +61,8 @@ func auditOrigin(raw string) string {
 }
 
 func (h *Hub) loadAudit() error {
-	doc, err := auditKind.Load(filepath.Join(h.layout.State, "audit.json"))
+	path := filepath.Join(h.layout.State, "audit.json")
+	doc, err := auditKind.Load(path)
 	if err != nil {
 		return err
 	}
@@ -71,10 +72,82 @@ func (h *Hub) loadAudit() error {
 	}
 	var f auditFile
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		return fmt.Errorf("browser audit: %w", err)
+		w, rerr := auditKind.Reject(path, doc, err)
+		if rerr != nil {
+			return fmt.Errorf("browser audit: %w", rerr)
+		}
+		h.auditWarning = w
+		return nil
 	}
-	h.audit = slices.Clone(f.Items[max(0, len(f.Items)-MaxAuditEvents):])
+	h.audit = trimAuditEvents(f.Items, "", "", MaxAuditEvents)
 	return nil
+}
+
+// trimAuditEvents enforces maxEvents while preventing reconnect-only lifecycle
+// churn (completed epochs containing exclusively global ws="*" grant/revoke
+// events and zero tab/run activity) from evicting real browsing audit history.
+func trimAuditEvents(items []AuditEvent, liveHostID, liveEpoch string, maxEvents int) []AuditEvent {
+	if len(items) <= maxEvents {
+		return slices.Clone(items)
+	}
+	type epochKey struct{ hostID, epoch string }
+	live := epochKey{liveHostID, liveEpoch}
+	onlyLifecycle := map[epochKey]bool{}
+	var order []epochKey
+	for _, e := range items {
+		if e.HostID == "" || e.Epoch == "" {
+			continue
+		}
+		k := epochKey{e.HostID, e.Epoch}
+		if k == live {
+			continue
+		}
+		isPureLifecycle := e.WS == AllWorkspaces && e.Tab == "" && e.Run == "" && (e.Action == "grant" || e.Action == "revoke")
+		if _, seen := onlyLifecycle[k]; !seen {
+			order = append(order, k)
+			onlyLifecycle[k] = isPureLifecycle
+		} else if !isPureLifecycle {
+			onlyLifecycle[k] = false
+		}
+	}
+	excess := len(items) - maxEvents
+	dropEpochs := map[epochKey]bool{}
+	if excess > 0 && len(order) > 0 {
+		counts := map[epochKey]int{}
+		for _, e := range items {
+			k := epochKey{e.HostID, e.Epoch}
+			if onlyLifecycle[k] {
+				counts[k]++
+			}
+		}
+		dropped := 0
+		for _, k := range order {
+			if !onlyLifecycle[k] {
+				continue
+			}
+			dropEpochs[k] = true
+			dropped += counts[k]
+			if dropped >= excess {
+				break
+			}
+		}
+	}
+	var filtered []AuditEvent
+	if len(dropEpochs) == 0 {
+		filtered = slices.Clone(items)
+	} else {
+		filtered = make([]AuditEvent, 0, len(items))
+		for _, e := range items {
+			if dropEpochs[epochKey{e.HostID, e.Epoch}] {
+				continue
+			}
+			filtered = append(filtered, e)
+		}
+	}
+	if len(filtered) > maxEvents {
+		filtered = slices.Clone(filtered[len(filtered)-maxEvents:])
+	}
+	return filtered
 }
 
 // AuditEvents is the read source of /api/activity, including ended runs and
@@ -118,15 +191,10 @@ func (h *Hub) appendAuditLocked(hs *host, events ...AuditEvent) {
 	if hs == nil || h.host != hs || !hs.ready || hs.hostID == "" || len(events) == 0 {
 		return
 	}
-	ev := events
-	if len(ev) > MaxAuditEvents {
-		ev = ev[len(ev)-MaxAuditEvents:]
-	}
-	keep := min(len(h.audit), MaxAuditEvents-len(ev))
-	items := make([]AuditEvent, keep+len(ev))
-	copy(items, h.audit[len(h.audit)-keep:])
-	copy(items[keep:], ev)
-	h.audit = items
+	combined := make([]AuditEvent, len(h.audit)+len(events))
+	copy(combined, h.audit)
+	copy(combined[len(h.audit):], events)
+	h.audit = trimAuditEvents(combined, hs.hostID, hs.epoch, MaxAuditEvents)
 	h.auditDirtySeq++
 }
 

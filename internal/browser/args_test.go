@@ -29,7 +29,7 @@ func TestActionArgs(t *testing.T) {
 		{"click", `{"ref":"e1","timeout":"5s"}`},
 		{"select", `{"ref":"e1","value":"a","timeout":600001}`},
 		{"click", `{"ref":"g1e1"}`},
-		{"type", `{"text":"a","timeout":10}`},
+		{"type", `{"text":"a","timeout":0}`},
 		{"reload", `{"hard":"true"}`},
 		{"reload", `{"hard":1}`},
 		{"reload", `{"hard":null}`},

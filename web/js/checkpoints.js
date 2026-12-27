@@ -12,7 +12,7 @@ import { fileURL } from './images-model.js';
 import { mediaURL } from './page-key.js';
 import { isImagePath } from './image-diff-core.js';
 import { createImageDiff } from './image-diff-view.js';
-import { app } from './state.js';
+import { app, focusRef, isFocusedWs, stillFocused } from './state.js';
 import { noRepoToast } from './repo-hint.js';
 import { syncCheckpointSettings, updateCheckpointSettings } from './checkpoint-settings.js';
 import { hostState } from './host-settings.js';
@@ -25,7 +25,6 @@ import { errorLine } from './error-model.js';
 import { rootKey, contextRoots } from './contexts.js';
 import { openReview } from './review.js';
 import { openCheckpointComparison, snapshotPicker } from './checkpoint-compare.js';
-import { hasCap, CAP } from './caps.js';
 import { originText, sizeText, driftLines, agentMessage, stagedRefs, pruneSummary, timeText, deltaText, restoreLabel, userNote, costText, groupByDir, restorePaths, skippedDirsText, autoHintRun, untrackedText, confirmedFiles, unconfirmedReason } from './checkpoints-model.js';
 import { isDeliveryUnknown, queuedMessage, nativeLabel } from './delivery-model.js';
 
@@ -88,10 +87,24 @@ export async function createManualCheckpoint(ws = app.ws) {
   try { return await createCheckpoint(ws); } catch { return null; }
 }
 
+const openingCheckpoints = new Set();
+
 export async function openCheckpoints(ws = app.ws) {
   ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
   const hostID = ws?.hostID || activeHostID(), hostApi = apiFor(hostID);
   if (!ws) { toast('先选择一个工作区', 'warn'); return; }
+  const focus = focusRef();
+  const openKey = `${hostID}\0${ws.id}`;
+  if (openingCheckpoints.has(openKey)) return;
+  openingCheckpoints.add(openKey);
+  let closed = false;
+  let pruning = false;
+  let removing = false;
+  const removeGuard = {
+    isOpen: () => !closed && stillFocused(focus),
+    canStart: () => !removing && !closed && stillFocused(focus),
+    setBusy: (on) => { removing = on; },
+  };
   const list = h('div.ck-list');
   const err = h('div.error-text', { role: 'alert' });
   const hint = h('p.hint', '按这个工作区关注的所有仓库整体创建。创建不改动 HEAD、分支、暂存区或 stash；恢复只改工作树文件（可选同时重置暂存区），不移动 HEAD、不切换分支、不撤销提交。' + IGNORED);
@@ -106,11 +119,13 @@ export async function openCheckpoints(ws = app.ws) {
   // The list and the automatic switch (its state and last failure) load
   // together, so the first paint already says whether auto is off.
   const paint = async () => {
+    if (closed) return;
     err.textContent = '';
     let checkpoints, settings = null;
     try {
       [checkpoints, settings] = await Promise.all([wsApi(ws).checkpoints(ws.id), syncCheckpointSettings(ws.id, hostID).catch(() => null)]);
-    } catch (e) { list.replaceChildren(); showError(err, e, '读取检查点失败：'); return; }
+    } catch (e) { if (!closed) { list.replaceChildren(); showError(err, e, '读取检查点失败：'); } return; }
+    if (closed) return;
     if (!Array.isArray(checkpoints)) { list.replaceChildren(); err.textContent = '检查点列表格式异常'; return; }
     picker.set(checkpoints);
     const autoErr = settings?.autoError?.message;
@@ -120,7 +135,7 @@ export async function openCheckpoints(ws = app.ws) {
     offLine.replaceChildren(...(off ? [AUTO_OFF, enableButton()] : []));
     autoLine.hidden = !autoErr;
     autoLine.textContent = autoErr ? `上次自动创建检查点失败（${timeText(settings.autoError.at)}）：${autoErr}` : '';
-    paintUsage();
+    if (!closed && stillFocused(focus)) paintUsage();
     if (!checkpoints.length) {
       list.replaceChildren(emptyState(settings));
       return;
@@ -132,7 +147,7 @@ export async function openCheckpoints(ws = app.ws) {
       on.disabled = true;
       try { await enableAutoCheckpoints(hostID); toast('已开启自动检查点（对所有工作区生效）'); }
       catch (e) { on.disabled = false; toastError('开启自动检查点失败：', e); return; }
-      await paint();
+      if (!closed) await paint();
     } }, '开启自动检查点');
     return on;
   };
@@ -142,7 +157,7 @@ export async function openCheckpoints(ws = app.ws) {
     const now = h('button.btn.sm', { type: 'button', dataset: { createNow: '1' }, onclick: async () => {
       now.disabled = true;
       await createManualCheckpoint(ws);
-      await paint();
+      if (!closed) await paint();
     } }, '现在创建一个');
     const auto = !!settings?.auto;
     return h('div.ck-empty',
@@ -154,6 +169,7 @@ export async function openCheckpoints(ws = app.ws) {
   // Disk usage is measured after the list shows (a git walk per repository).
   let usageGen = 0;
   const paintUsage = async () => {
+    if (closed) return;
     const gen = ++usageGen;
     // A repaint (pin, note, cleanup) keeps the last figures and their
     // 清理 button until the new ones arrive: no flash, no button that
@@ -161,8 +177,8 @@ export async function openCheckpoints(ws = app.ws) {
     if (!usage.childElementCount) usage.replaceChildren('正在统计占用…');
     let u;
     try { u = await wsApi(ws).checkpointUsage(ws.id); }
-    catch (e) { if (gen === usageGen) usage.replaceChildren(errorView(e, '统计占用失败：')); return; }
-    if (gen !== usageGen) return;
+    catch (e) { if (gen === usageGen && !closed) usage.replaceChildren(errorView(e, '统计占用失败：')); return; }
+    if (gen !== usageGen || closed) return;
     const failed = (u.repos || []).filter((r) => r.error);
     usage.replaceChildren(...[
       h('span', u.refs ? `约占用 ${sizeText(u.bytes)}（${u.refs} 个引用）` : '没有检查点引用'),
@@ -172,39 +188,46 @@ export async function openCheckpoints(ws = app.ws) {
     ].filter(Boolean));
   };
   const cleanup = async () => {
-    const v = await promptDialog('清理旧检查点', {
-      value: '5', label: '每类保留最近几个（0 = 全部删除）',
-      validate: (x) => (/^\d+$/.test(x) && Number(x) <= 200 ? '' : '请输入 0–200 的整数'),
-    });
-    if (v === null) return;
-    const keep = Number(v);
-    let plan;
-    try { plan = await wsApi(ws).pruneCheckpoints(ws.id, { keep, preview: true }); }
-    catch (e) { toastError('读取清理计划失败：', e); return; }
-    if (!plan.remove?.length && !plan.otherRefs) { toast('没有可清理的检查点'); return; }
-    const shown = plan.remove.slice(0, 8);
-    const ok = await modal({
-      title: '确认清理旧检查点',
-      body: h('div.ck-dialog.ck-prune', { dataset: { remove: String(plan.remove.length) } },
-        ...pruneSummary(plan).map((l) => h('p', l)),
-        shown.length ? h('ul.ck-prune-list', shown.map((c) => h('li', `${timeText(c.created)} · ${triggerText(c.trigger)}${c.note ? ` · ${c.note}` : ''}${c.agent ? ` · ${c.agent}` : ''}`))) : null,
-        plan.remove.length > shown.length ? h('p.hint', `…另有 ${plan.remove.length - shown.length} 个`) : null),
-      buttons: [{ label: '取消', value: null }, { label: plan.remove.length ? `删除 ${plan.remove.length} 个` : '删除引用', value: 'ok', primary: true }],
-      init: (c) => c.box.classList.add('ck-narrow'),
-    });
-    if (ok !== 'ok') return;
-    if (keep === 0) {
-      const all = await modal({
-        title: '全部删除？',
-        body: h('div.ck-dialog', h('p', `保留数为 0：这个工作区的 ${plan.remove.length} 个手动和自动检查点会全部删除，删除后无法再恢复到它们。`)),
-        buttons: [{ label: '取消', value: null }, { label: '全部删除', value: 'all', primary: true }],
+    if (pruning || closed || !stillFocused(focus)) return;
+    pruning = true;
+    try {
+      const v = await promptDialog('清理旧检查点', {
+        value: '5', label: '每类保留最近几个（0 = 全部删除）',
+        validate: (x) => (/^\d+$/.test(x) && Number(x) <= 200 ? '' : '请输入 0–200 的整数'),
+      });
+      if (v === null || closed || !stillFocused(focus)) return;
+      const keep = Number(v);
+      let plan;
+      try { plan = await wsApi(ws).pruneCheckpoints(ws.id, { keep, preview: true }); }
+      catch (e) { if (!closed && stillFocused(focus)) toastError('读取清理计划失败：', e); return; }
+      if (closed || !stillFocused(focus)) return;
+      if (!plan.remove?.length && !plan.otherRefs) { toast('没有可清理的检查点'); return; }
+      const shown = plan.remove.slice(0, 8);
+      const ok = await modal({
+        title: '确认清理旧检查点',
+        body: h('div.ck-dialog.ck-prune', { dataset: { remove: String(plan.remove.length) } },
+          ...pruneSummary(plan).map((l) => h('p', l)),
+          shown.length ? h('ul.ck-prune-list', shown.map((c) => h('li', `${timeText(c.created)} · ${triggerText(c.trigger)}${c.note ? ` · ${c.note}` : ''}${c.agent ? ` · ${c.agent}` : ''}`))) : null,
+          plan.remove.length > shown.length ? h('p.hint', `…另有 ${plan.remove.length - shown.length} 个`) : null),
+        buttons: [{ label: '取消', value: null }, { label: plan.remove.length ? `删除 ${plan.remove.length} 个` : '删除引用', value: 'ok', primary: true }],
         init: (c) => c.box.classList.add('ck-narrow'),
       });
-      if (all !== 'all') return;
+      if (ok !== 'ok' || closed || !stillFocused(focus)) return;
+      if (keep === 0) {
+        const all = await modal({
+          title: '全部删除？',
+          body: h('div.ck-dialog', h('p', `保留数为 0：这个工作区的 ${plan.remove.length} 个手动和自动检查点会全部删除，删除后无法再恢复到它们。`)),
+          buttons: [{ label: '取消', value: null }, { label: '全部删除', value: 'all', primary: true }],
+          init: (c) => c.box.classList.add('ck-narrow'),
+        });
+        if (all !== 'all' || closed || !stillFocused(focus)) return;
+      }
+      try { await hostApi.pruneCheckpoints(ws.id, { keep, ids: plan.remove.map((c) => c.id), all: keep === 0 }); toast('已清理旧检查点'); }
+      catch (e) { toastError('清理失败：', e); }
+      if (!closed) await paint();
+    } finally {
+      pruning = false;
     }
-    try { await wsApi(ws).pruneCheckpoints(ws.id, { keep, ids: plan.remove.map((c) => c.id), all: keep === 0 }); toast('已清理旧检查点'); }
-    catch (e) { toastError('清理失败：', e); }
-    await paint();
   };
   const row = (cp, all) => {
     const skipped = cp.skipped || [];
@@ -229,91 +252,121 @@ export async function openCheckpoints(ws = app.ws) {
         skippedFiles.length ? h('div.ck-skipped', `跳过大文件：${skippedFiles.slice(0, 3).join('、')}${skippedFiles.length > 3 ? ` 等 ${skippedFiles.length} 个` : ''}`) : null,
         dirs ? h('div.ck-skipped', dirs) : null,
         secrets.length ? h('div.ck-skipped.ck-secrets', `未收录：疑似密钥文件 ${secrets.slice(0, 3).join('、')}${secrets.length > 3 ? ` 等 ${secrets.length} 个` : ''}（未跟踪的这类文件检查点不记录）`) : null,
-        untracked.length ? untrackedEl(hostApi, untracked, paint) : null),
+        untracked.length ? untrackedEl(hostApi, untracked, paint, removeGuard) : null),
       h('div.ck-actions',
         h('button.btn.sm', { type: 'button', dataset: { pin: cp.pinned ? '1' : '0' }, title: cp.pinned ? '取消固定后按保留数量参与清理' : '固定后不会被自动清理或「清理旧检查点」删除', onclick: async () => {
-          try { await hostApi.pinCheckpoint(ws.id, cp.id, !cp.pinned); await paint(); }
+          try { await hostApi.pinCheckpoint(ws.id, cp.id, !cp.pinned); if (!closed) await paint(); }
           catch (e) { toast((cp.pinned ? '取消固定' : '固定') + '失败：' + e.message, 'err'); }
         } }, icon('pin'), cp.pinned ? '取消固定' : '固定'),
         h('button.btn.sm', { type: 'button', onclick: async () => {
           const note = await promptDialog('检查点备注', { value: userNote(cp), label: '备注（可不填）', placeholder: '例如：改造前', maxLength: 200 });
-          if (note === null) return;
-          try { await wsApi(ws).updateCheckpointNote(ws.id, cp.id, note); await paint(); }
+          if (note === null || closed || !stillFocused(focus)) return;
+          try { await wsApi(ws).updateCheckpointNote(ws.id, cp.id, note); if (!closed) await paint(); }
           catch (e) { toastError('保存备注失败：', e); }
         } }, '备注'),
-        hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => compare(ws, cp), title: '把检查点快照和当前工作区在内嵌 VS Code 中对比' }, icon('diff'), '与当前对比') : null,
+        h('button.btn.sm', { type: 'button', onclick: () => compare(ws, cp), title: '比较检查点快照与当前工作区' }, icon('diff'), '与当前对比'),
         h('button.btn.sm', { type: 'button', onclick: () => openPlan(ws, cp), title: '先查看将改写和删除的文件，确认后恢复' }, icon('restore'), '恢复…')));
   };
   const body = h('div.ck-dialog', picker.el, hint, autoLine, offLine, err, list, usage);
-  await paint();
+  try {
+    await paint();
+  } finally {
+    openingCheckpoints.delete(openKey);
+  }
+  if (!stillFocused(focus)) { closed = true; return null; }
   await modal({
     title: `检查点 · ${ws.name}`,
     body,
     buttons: [
       { label: '创建检查点', onClick: async () => {
         await createManualCheckpoint(ws);
-        await paint();
+        if (!closed) await paint();
         return false;
       } },
       { label: '关闭', value: null, primary: true },
     ],
     init: (c) => { ctl = c; c.box.classList.add('ck-wide'); },
+    onDispose: () => { closed = true; usageGen++; },
   });
   return ctl;
 }
 
 // FT14-03 ②③: the untracked files a checkpoint recorded, each removable
 // from every checkpoint (a secret that should never have been saved).
-function untrackedEl(hostApi, repos, repaint) {
+function untrackedEl(hostApi, repos, repaint, guard = null) {
   const box = h('div.ck-untracked', { hidden: true });
   const toggle = h('button.ck-untracked-toggle', { type: 'button', 'aria-expanded': 'false', onclick: () => {
     box.hidden = !box.hidden;
     toggle.setAttribute('aria-expanded', String(!box.hidden));
     if (!box.hidden && !box.childElementCount) {
       box.append(...repos.map((r) => h('div.ck-files',
-        r.untracked?.map((rel) => h('div.ck-file', { dataset: { untracked: rel } },
-          h('span.ck-file-path', repos.length > 1 ? `${r.name}/${rel}` : rel),
-          h('button.btn.sm', { type: 'button', title: '从这台主机上全部检查点中移除这个文件', onclick: () => removeFromAll(hostApi, r.path, rel).then((done) => done && repaint()) }, '移除…'))) || [],
+        r.untracked?.map((rel) => {
+          const btn = h('button.btn.sm', { type: 'button', title: '从这台主机上全部检查点中移除这个文件', onclick: async () => {
+            if (guard && !guard.canStart()) return;
+            btn.disabled = true;
+            try {
+              const done = await removeFromAll(hostApi, r.path, rel, guard);
+              if (done && (!guard || guard.isOpen())) await repaint();
+            } finally {
+              btn.disabled = false;
+            }
+          } }, '移除…');
+          return h('div.ck-file', { dataset: { untracked: rel } },
+            h('span.ck-file-path', repos.length > 1 ? `${r.name}/${rel}` : rel), btn);
+        }) || [],
         r.untrackedCount > (r.untracked?.length || 0) ? h('div.hint', `…另有 ${r.untrackedCount - (r.untracked?.length || 0)} 个未列出`) : null)));
     }
   } }, repos.map(untrackedText).join('；'));
   return h('div.ck-note', toggle, box);
 }
 
-async function removeFromAll(hostApi, repo, rel) {
-  let preview;
-  try { preview = await hostApi.removeCheckpointPath({ repo, path: rel, preview: true }); }
-  catch (e) { toastError('读取失败：', e); return false; }
-  const ok = await modal({
-    title: '从全部检查点中移除',
-    body: h('div.ck-dialog',
-      h('p', `将改写 ${preview.checkpoints} 个检查点（${preview.workspaces} 个工作区），去掉 ${rel}。工作树里的文件不受影响。`),
-      h('p.hint', '这份内容如果没有别的分支、标签、stash 或暂存区再引用，会同时从仓库的对象库里删除，无法撤销。')),
-    buttons: [{ label: '取消', value: null }, { label: '移除', value: 'ok', primary: true }],
-    init: (c) => c.box.classList.add('ck-narrow'),
-  });
-  if (ok !== 'ok') return false;
-  let res;
-  try { res = await hostApi.removeCheckpointPath({ repo, path: rel, confirm: true }); }
-  catch (e) { toastError('移除失败：', e); return true; }
-  const lines = [`已从 ${res.checkpoints} 个检查点中移除 ${rel}。`];
-  if (res.objectDeleted) lines.push('它的内容已从仓库对象库删除。');
-  if (res.stillReachable) lines.push('仓库里的分支、标签、stash、reflog 或暂存区仍然引用这份内容，所以对象保留。');
-  if (res.unknown) lines.push('没能及时确认这份内容是否还被引用，对象保留。');
-  await modal({
-    title: '已移除',
-    body: h('div.ck-dialog', ...lines.map((l) => h('p', l)),
-      res.packed ? h('p.hint', '这份内容在仓库的打包文件里，只有 git gc --prune=now 才能彻底删除；它会同时删除仓库里其他所有不再被引用的对象（例如已经 drop 的 stash），执行期间不要在这个仓库里运行 git 或 Agent。') : null),
-    buttons: res.packed
-      ? [{ label: '以后再说', value: null }, { label: '执行 git gc --prune=now', primary: true, onClick: async (c) => {
-          try { await hostApi.gcRepo({ repo, confirm: true }); toast('已执行 git gc --prune=now'); c.close(null); }
-          catch (e) { toastError('git gc 失败：', e); }
-          return false;
-        } }]
-      : [{ label: '关闭', value: null, primary: true }],
-    init: (c) => c.box.classList.add('ck-narrow'),
-  });
-  return true;
+async function removeFromAll(hostApi, repo, rel, guard = null) {
+  const isOpen = () => !guard || guard.isOpen();
+  if (guard && !guard.canStart()) return false;
+  guard?.setBusy(true);
+  try {
+    let preview;
+    try { preview = await hostApi.removeCheckpointPath({ repo, path: rel, preview: true }); }
+    catch (e) { if (isOpen()) toastError('读取失败：', e); return false; }
+    if (!isOpen()) return false;
+    const ok = await modal({
+      title: '从全部检查点中移除',
+      body: h('div.ck-dialog',
+        h('p', `将改写 ${preview.checkpoints} 个检查点（${preview.workspaces} 个工作区），去掉 ${rel}。工作树里的文件不受影响。`),
+        h('p.hint', '这份内容如果没有别的分支、标签、stash 或暂存区再引用，会同时从仓库的对象库里删除，无法撤销。')),
+      buttons: [{ label: '取消', value: null }, { label: '移除', value: 'ok', primary: true }],
+      init: (c) => c.box.classList.add('ck-narrow'),
+    });
+    if (ok !== 'ok' || !isOpen()) return false;
+    let res;
+    try { res = await hostApi.removeCheckpointPath({ repo, path: rel, confirm: true }); }
+    catch (e) { toastError('移除失败：', e); return true; }
+    if (!isOpen()) {
+      toast(`已从 ${res.checkpoints} 个检查点中移除 ${rel}`);
+      return true;
+    }
+    const lines = [`已从 ${res.checkpoints} 个检查点中移除 ${rel}。`];
+    if (res.objectDeleted) lines.push('它的内容已从仓库对象库删除。');
+    if (res.stillReachable) lines.push('仓库里的分支、标签、stash、reflog 或暂存区仍然引用这份内容，所以对象保留。');
+    if (res.unknown) lines.push('没能及时确认这份内容是否还被引用，对象保留。');
+    await modal({
+      title: '已移除',
+      body: h('div.ck-dialog', ...lines.map((l) => h('p', l)),
+        res.packed ? h('p.hint', '这份内容在仓库的打包文件里，只有 git gc --prune=now 才能彻底删除；它会同时删除仓库里其他所有不再被引用的对象（例如已经 drop 的 stash），执行期间不要在这个仓库里运行 git 或 Agent。') : null),
+      buttons: res.packed
+        ? [{ label: '以后再说', value: null }, { label: '执行 git gc --prune=now', primary: true, onClick: async (c) => {
+            if (!isOpen()) { c.close(null); return false; }
+            try { await hostApi.gcRepo({ repo, confirm: true }); toast('已执行 git gc --prune=now'); c.close(null); }
+            catch (e) { if (!isOpen()) c.close(null); toastError('git gc 失败：', e); }
+            return false;
+          } }]
+        : [{ label: '关闭', value: null, primary: true }],
+      init: (c) => c.box.classList.add('ck-narrow'),
+    });
+    return true;
+  } finally {
+    guard?.setBusy(false);
+  }
 }
 
 // D73/FT16-04: one prompt in the pane head of the first Agent that changed a
@@ -364,23 +417,34 @@ async function pickRepo(cp, title) {
 }
 
 async function compare(ws, cp) {
-  if (ws.id !== app.wsId) { toast('先切换到这个工作区，再打开对比', 'warn'); return false; }
+  if (!isFocusedWs(ws)) { toast('先切换到这个工作区，再打开对比', 'warn'); return false; }
+  const origin = { hostID: ws.hostID || activeHostID(), wsID: ws.id };
   let repo = null;
   if (cp.repos.length > 1) {
     repo = await pickRepo(cp, '与当前对比：选择仓库');
-    if (!repo) return false;
+    if (!repo || !stillFocused(origin)) return false;
   } else {
     repo = cp.repos[0];
   }
   try {
-    const cmp = await wsApi(ws).compareCheckpoint(ws.id, cp.id, { repo: repo.root });
+    const cmp = await apiFor(origin.hostID).compareCheckpoint(ws.id, cp.id, { repo: repo.root });
+    const reviewFields = { mode: 'refs', base: cmp.spec.base, head: cmp.spec.head, repo: cmp.repo };
+    if (!stillFocused(origin)) {
+      toast('对比结果已就绪', '', {
+        action: {
+          label: '切回查看',
+          run: () => bus.emit('open-in-workspace', { hostID: origin.hostID, ws: origin.wsID, ctx: rootKey(cmp.repo), then: () => openReview(rootKey(cmp.repo), reviewFields) }),
+        },
+      });
+      return false;
+    }
     const ctx = app.ui.ctx && contextRoots(app.ws, app.ui.ctx).includes(cmp.repo) ? app.ui.ctx : rootKey(cmp.repo);
     lastCompare = {
       checkpoint: cp.id,
-      message: { type: 'review', context: ctx, mode: 'refs', base: cmp.spec.base, head: cmp.spec.head, repo: cmp.repo },
+      message: { type: 'review', context: ctx, ...reviewFields },
       response: cmp,
     };
-    if (!await openReview(ctx, { mode: 'refs', base: cmp.spec.base, head: cmp.spec.head, repo: cmp.repo })) return false;
+    if (!await openReview(ctx, reviewFields)) return false;
     return true;
   } catch (e) {
     toastError('打开对比失败：', e);
@@ -520,13 +584,18 @@ function skippedList(items) {
 export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = false, note = null } = {}) {
   ensureStylesheet('checkpoints', asset('/css/checkpoints.css'));
   ensureStylesheet('image-diff', asset('/css/image-diff.css'));
+  const focus = focusRef();
+  const hostID = ws?.hostID || activeHostID();
+  const hostApi = apiFor(hostID);
+  const pinnedWs = ws?.hostID ? ws : { ...ws, hostID };
   let plan;
   try {
-    plan = await wsApi(ws).checkpointPlan(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(paths ? { paths } : {}) });
+    plan = await hostApi.checkpointPlan(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(paths ? { paths } : {}) });
   } catch (e) {
-    toastError('读取恢复计划失败：', e);
+    if (stillFocused(focus)) toastError('读取恢复计划失败：', e);
     return false;
   }
+  if (!stillFocused(focus)) return false;
   const total = plan.files || 0;
   const skippedTotal = plan.skipped || 0;
   const staged = plan.staged || 0;
@@ -604,19 +673,32 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
             if (send && !send.length) { toast('没有选择要恢复的文件', 'warn'); return false; }
             ctl.close(null);
             let res;
-            try { res = await wsApi(ws).restoreCheckpoint(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(send ? { paths: send } : {}), confirm: true, resetIndex: reset, files: confirmedFiles(plan, sel.selected), ...(reset ? { staged: stagedRefs(plan, send) } : {}) }); }
+            try { res = await hostApi.restoreCheckpoint(ws.id, cp.id, { ...(repo ? { repo } : {}), ...(send ? { paths: send } : {}), confirm: true, resetIndex: reset, files: confirmedFiles(plan, sel.selected), ...(reset ? { staged: stagedRefs(plan, send) } : {}) }); }
             catch (e) {
               // The index changed after this dialog listed it: show the new
               // plan for the same selection and let the user confirm again.
               if (e.status === 409 && e.body?.code === 'plan_changed') {
+                if (!stillFocused(focus)) {
+                  toast('恢复计划已变化，请切回原工作区重新确认恢复', 'warn');
+                  return false;
+                }
                 toastError('', e, { kind: 'warn', suffix: '。已重新读取恢复计划' });
-                openPlan(ws, cp, { repo, paths: send, resetIndex: reset, note });
+                openPlan(pinnedWs, cp, { repo, paths: send, resetIndex: reset, note });
                 return false;
               }
-              toastError('恢复失败：', e);
+              if (stillFocused(focus)) toastError('恢复失败：', e);
+              else toast(`检查点恢复失败：${e?.message || e}`, 'err');
               return false;
             }
-            await showResult(res, cp, ws);
+            if (!stillFocused(focus)) {
+              const failedCount = res?.failed?.length || 0;
+              const suffix = pinnedWs?.name ? `（${pinnedWs.name}）` : '';
+              if (failedCount) toast(`检查点恢复完成，但有 ${failedCount} 个文件失败${suffix}`, 'warn');
+              else if (res?.empty) toast(`没有需要恢复的文件${suffix}`);
+              else toast(`检查点已恢复${suffix}`);
+              return false;
+            }
+            await showResult(res, cp, pinnedWs, hostID, focus);
             return false;
           } },
         ]
@@ -630,10 +712,10 @@ export async function openPlan(ws, cp, { repo = '', paths = null, resetIndex = f
 
 // tellAgent sends the restore summary through the one Agent delivery path
 // (queued by loomd while the Agent works, docs/api.md v1.22 #6).
-async function tellAgent(a, res, cp, btn) {
+async function tellAgent(a, res, cp, btn, hostID = activeHostID()) {
   btn.disabled = true;
   try {
-    const out = await apiFor(a.hostID || activeHostID()).enqueue(a.run, { text: agentMessage(res, cpLabel(cp)), submit: true, source: 'checkpoint', when: 'auto' });
+    const out = await apiFor(a.hostID || hostID || activeHostID()).enqueue(a.run, { text: agentMessage(res, cpLabel(cp)), submit: true, source: 'checkpoint', when: 'auto' });
     toast(out.delivered ? `已告诉 Agent「${a.title || 'Agent'}」` : queuedMessage(out, a.title || 'Agent'));
     btn.textContent = out.item?.native ? nativeLabel(out.item) : isDeliveryUnknown(out) ? '接收结果未知' : out.delivered ? '已告诉' : '已排队';
   } catch (e) {
@@ -654,7 +736,8 @@ function unconfirmedEl(list) {
     h('p.hint', '这些文件在确认之后才出现或才有改动，恢复没有动它们；需要的话重新打开恢复确认。')];
 }
 
-async function showResult(res, cp, ws) {
+async function showResult(res, cp, ws, hostID = ws?.hostID || activeHostID(), focus = focusRef()) {
+  if (!stillFocused(focus)) return;
   const failed = res?.failed || [];
   const skipped = res?.skipped || [];
   const unconfirmed = unconfirmedEl(res?.unconfirmed);
@@ -671,13 +754,14 @@ async function showResult(res, cp, ws) {
     });
     return;
   }
-  const agents = ws ? (app.agentsByWs.get(ws.id) || []).filter((a) => a.run && a.terminal) : [];
+  const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const agents = ws ? (byWs?.get(ws.id) || []).filter((a) => a.run && a.terminal) : [];
   const changed = (res.rewritten?.length || 0) + (res.deleted?.length || 0) + (res.unstaged?.length || 0);
   const tell = changed && agents.length
     ? h('div.ck-tell', h('span.hint', '本工作区的 Agent 不会自动知道文件被恢复：'),
         agents.map((a) => {
           const btn = h('button.btn.sm', { type: 'button', dataset: { tell: a.run }, title: '把改写、删除的文件清单发给它，请它重新读取' }, icon('send'), `告诉 Agent${a.title ? `「${a.title}」` : ''}`);
-          btn.onclick = () => tellAgent(a, res, cp, btn);
+          btn.onclick = () => tellAgent(a, res, cp, btn, hostID);
           return btn;
         }))
     : null;
@@ -694,10 +778,11 @@ async function showResult(res, cp, ws) {
   // Undo is the pre-restore checkpoint, narrowed to exactly the paths this
   // restore changed, through the same confirmation as any restore.
   const undoPaths = [...new Set([...(res.rewritten || []), ...(res.deleted || []), ...(res.unstaged || [])].map((f) => f.path))];
+  const pinnedWs = ws?.hostID ? ws : (ws ? { ...ws, hostID } : ws);
   const undo = res.preCheckpoint && undoPaths.length
     ? { label: '撤销这次恢复', primary: true, onClick: (ctl) => {
         ctl.close(null);
-        openPlan(ws, res.preCheckpoint, { paths: undoPaths, resetIndex: !!res.unstaged?.length });
+        openPlan(pinnedWs, res.preCheckpoint, { paths: undoPaths, resetIndex: !!res.unstaged?.length });
         return false;
       } }
     : null;

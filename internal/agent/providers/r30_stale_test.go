@@ -59,12 +59,20 @@ func TestCodexAndClaudeEmptyWithDim(t *testing.T) {
 		{"borderless Ask Codex to do anything", []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, nil, true},
 		{"borderless Ask Codex anything", []string{"", "› Ask Codex anything", "", "  ? for shortcuts"}, nil, true},
 		{"borderless empty", []string{"", "› ", "", "  ? for shortcuts"}, nil, true},
+		{"borderless empty newer codex status bar", []string{"", "› ", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"}, nil, true},
+		{"borderless placeholder newer codex status bar", []string{"", "› Ask Codex anything", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"}, nil, true},
+		{"borderless custom model % used footer", []string{"", "› ", "", "  acme-model · 51% used · Standard"}, nil, true},
+		{"borderless context window footer", []string{"", "› ", "", "  acme-model · 475K window · Context loading"}, nil, true},
 		{"boxed empty", []string{rule, "› ", rule, "  ? for shortcuts"}, nil, true},
 		{"boxed placeholder", []string{rule, "› Ask Codex anything", rule, "  ? for shortcuts"}, nil, true},
 		{"dim custom placeholder", []string{"", "› Try asking about tests", "", "  ? for shortcuts"}, []int{1}, true},
 		{"wrapped dim placeholder", []string{"", "› Try asking about", "  tests in server", "", "  ? for shortcuts"}, []int{1, 2}, true},
 		{"real single-line draft rejected", []string{"", "› fix the bug", "", "  ? for shortcuts"}, nil, false},
+		{"real single-line draft with newer footer rejected", []string{"", "› fix the bug", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"}, nil, false},
 		{"real continuation row rejected", []string{"", "› Try asking about", "  real user line", "", "  ? for shortcuts"}, []int{1}, false},
+		{"multi-line draft mentioning context window rejected", []string{"› ", "  check context window", "", "  ? for shortcuts"}, nil, false},
+		{"multi-line draft mentioning percent used rejected", []string{"› ", "  usage is 50% used", "", "  ? for shortcuts"}, nil, false},
+		{"multi-line draft mentioning context window before real footer rejected", []string{"› why does the", "  context window overflow", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"}, nil, false},
 		{"dialog rejected", []string{"› Ask Codex anything", "› 1. Yes", "Esc to cancel"}, nil, false},
 	} {
 		if got := CodexInputBoxEmptyWithDim(tc.lines, tc.dimRows); got != tc.want {
@@ -88,6 +96,15 @@ func TestCodexAndClaudeEmptyWithDim(t *testing.T) {
 		{"single empty row", []string{rule, "❯ ", rule, "  status"}, nil, true},
 		{"single dim ghost row", []string{rule, "❯ Try \"fix lint\"", rule, "  status"}, []int{1}, true},
 		{"wrapped dim ghost rows", []string{rule, "❯ Try \"fix lint in", "  internal/server\"", rule, "  status"}, []int{1, 2}, true},
+		{"clear tokens hint without dim", []string{rule, "❯ new task? /clear to save 831.3k tokens", rule, "  status"}, nil, true},
+		{"right-aligned clear tokens hint without dim", []string{rule, "❯                             /clear to save 831.3k tokens", rule, "  status"}, nil, true},
+		{"wrapped clear tokens hint without dim", []string{rule, "❯ new task? /clear to save", "  831.3k tokens", rule, "  status"}, nil, true},
+		{"wrapped clear tokens hint with trailing user line rejected", []string{rule, "❯ new task? /clear to save 831.3k tokens", "  real user draft", rule, "  status"}, nil, false},
+		{"clear to save tokens without count rejected without panic", []string{rule, "❯ /clear to save tokens", rule, "  status"}, nil, false},
+		{"clear to save token without count rejected without panic", []string{rule, "❯ /clear to save token", rule, "  status"}, nil, false},
+		{"new task clear to save tokens without count rejected without panic", []string{rule, "❯ new task? /clear to save tokens", rule, "  status"}, nil, false},
+		{"new task clear to save token without count rejected without panic", []string{rule, "❯ new task? /clear to save token", rule, "  status"}, nil, false},
+		{"plain /clear draft rejected", []string{rule, "❯ /clear", rule, "  status"}, nil, false},
 		{"multi-line blank Shift+Enter draft still rejected", []string{rule, "❯ ", "  ", rule, "  status"}, nil, false},
 		{"real draft rejected", []string{rule, "❯ fix lint", rule, "  status"}, nil, false},
 		{"real second line after dim first rejected", []string{rule, "❯ Try \"fix\"", "  my note", rule, "  status"}, []int{1}, false},
@@ -125,9 +142,29 @@ func TestComposerDraftFullHardening(t *testing.T) {
 		{"wrapped dim ghost suggestion on narrow PTY", "claude", []string{rule, "❯ Try \"fix lint", "  errors now\"", rule}, 12, 2, false, []int{1, 2}, false},
 		{"real single-line draft", "claude", []string{rule, "❯ real draft", rule}, 12, 1, false, nil, true},
 		{"real multi-line draft", "claude", []string{rule, "❯ line 1", "  line 2", rule}, 8, 2, false, nil, true},
+		{"codex multi-line draft mentioning context window", "codex", []string{"› why does the", "  context window overflow"}, 25, 1, false, nil, true},
+		{"codex multi-line draft mentioning percent used", "codex", []string{"› why is memory", "  90% used right now"}, 20, 1, false, nil, true},
+		{"codex multi-line draft mentioning context window above real footer", "codex", []string{"› why does the", "  context window overflow", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"}, 25, 1, false, nil, true},
+		{"cursor on codex custom percent used footer with middle dot", "codex", []string{"› hello", "  acme-model · 51% used · Standard"}, 10, 1, false, nil, false},
+		{"claude draft /clear to save tokens without panic", "claude", []string{rule, "❯ /clear to save tokens", rule}, 23, 1, false, nil, true},
+		{"claude draft /clear to save token without panic", "claude", []string{rule, "❯ /clear to save token", rule}, 22, 1, false, nil, true},
+		{"claude draft new task? /clear to save tokens without panic", "claude", []string{rule, "❯ new task? /clear to save tokens", rule}, 33, 1, false, nil, true},
+		{"claude draft new task? /clear to save token without panic", "claude", []string{rule, "❯ new task? /clear to save token", rule}, 32, 1, false, nil, true},
 	} {
 		if got := ComposerDraftFull(tc.engine, tc.lines, tc.x, tc.y, tc.cursorHidden, tc.dimRows); got != tc.want {
 			t.Errorf("%s: ComposerDraftFull = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		x, y  int
+	}{
+		{"codex multi-line context window", []string{"› why does the", "  context window overflow"}, 25, 1},
+		{"codex multi-line percent used", []string{"› why is memory", "  90% used right now"}, 20, 1},
+	} {
+		if !ComposerInBox("codex", tc.lines, tc.x, tc.y) {
+			t.Errorf("%s: ComposerInBox = false, want true", tc.name)
 		}
 	}
 	if !PromptEmptyCursor("claude", []string{rule, "❯ Try \"ghost\"", rule}, 2, 1) {
@@ -156,6 +193,22 @@ func TestR30ComposerNewHelpersZeroAllocs(t *testing.T) {
 	codexLines[77] = ""
 	codexLines[78] = "  ? for shortcuts"
 
+	codexNewFooterLines := make([]string, 80)
+	copy(codexNewFooterLines, codexLines)
+	codexNewFooterLines[78] = "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"
+
+	codexCustomFooterLines := make([]string, 80)
+	copy(codexCustomFooterLines, codexLines)
+	codexCustomFooterLines[78] = "  acme-model · 475K window · Context 51% used · 718K used"
+
+	claudeClearHintLines := make([]string, 80)
+	copy(claudeClearHintLines, lines)
+	claudeClearHintLines[76] = "❯ new task? /clear to save 831.3k tokens"
+
+	claudeAcceptHintLines := make([]string, 80)
+	copy(claudeAcceptHintLines, lines)
+	claudeAcceptHintLines[76] = "❯ Run go test ./...      tab to accept · ↵ send"
+
 	promptless := make([]string, 80)
 	copy(promptless, lines)
 	promptless[76] = "● Done. Do you want to run tests?"
@@ -168,7 +221,13 @@ func TestR30ComposerNewHelpersZeroAllocs(t *testing.T) {
 		{"HasPromptRow", func() { _ = HasPromptRow("claude", lines) }},
 		{"DialogShown(promptless)", func() { _ = DialogShown("claude", promptless) }},
 		{"ClaudeInputBoxEmptyWithDim", func() { _ = ClaudeInputBoxEmptyWithDim(lines, dim) }},
+		{"ClaudeInputBoxEmptyWithDim(clearHint,nilDim)", func() { _ = ClaudeInputBoxEmptyWithDim(claudeClearHintLines, nil) }},
 		{"CodexInputBoxEmptyWithDim", func() { _ = CodexInputBoxEmptyWithDim(codexLines, dim) }},
+		{"CodexInputBoxEmptyWithDim(newFooter)", func() { _ = CodexInputBoxEmptyWithDim(codexNewFooterLines, nil) }},
+		{"CodexInputBoxEmptyWithDim(customFooter)", func() { _ = CodexInputBoxEmptyWithDim(codexCustomFooterLines, nil) }},
+		{"SuggestionBoxIdleWithoutDim(claude,cursor)", func() { _ = SuggestionBoxIdleWithoutDim("claude", lines, 2, 76) }},
+		{"SuggestionBoxIdleWithoutDim(claude,acceptHint)", func() { _ = SuggestionBoxIdleWithoutDim("claude", claudeAcceptHintLines, 0, 78) }},
+		{"SuggestionBoxIdleWithoutDim(codex,newFooter)", func() { _ = SuggestionBoxIdleWithoutDim("codex", codexNewFooterLines, 2, 76) }},
 		{"ComposerDraftFull", func() { _ = ComposerDraftFull("claude", lines, 2, 76, false, dim) }},
 		{"PromptEmptyCursor", func() { _ = PromptEmptyCursor("claude", lines, 2, 76) }},
 	} {

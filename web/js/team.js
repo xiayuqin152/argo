@@ -1,3 +1,4 @@
+import { copyText } from './clipboard.js';
 // Team orchestration (docs/api.md v1.23, borrowed from herdr-hybrid):
 // 「设置 › Agent › 团队角色」 edits the role table and checks CLI connectivity; the
 // Agents drawer shows each background task as a card (process state, the
@@ -17,14 +18,14 @@ import { navigationIntent } from './navigation.js';
 import { bindXtermTheme } from './term-scheme.js';
 import { addSettingsSection } from './settings.js';
 import { memberExtras, memberOrder, teamHeaderExtras, contextOfRun, openChange } from './agents.js';
-import { memberModel, teamMembers, teamExecutionById } from './team-workspace.js';
+import { memberModel, teamMembers, teamExecutionById } from './team-search-model.js';
 import { openAction, reportedScope } from './changes-model.js';
-import { registerPaneType, addPane, revealPane, notePaneFocus, paneOf, allPanes, focusTerminal, openTerminal, visiblePane, closePane } from './terminals.js';
+import { registerPaneType, addPane, revealPane, notePaneFocus, paneOf, allPanes, focusTerminal, visiblePane, closePane } from './terminals.js';
 import { createPaneCloseButton } from './pane-close.js';
 import { toast, modal, confirmDialog, contextMenu, toastError } from './ui.js';
 import { sourceLabel, sessionHomeLabel, levelBlocked } from './clis.js';
 import { addCliDialog } from './add-cli.js';
-import { hasCap, CAP } from './caps.js';
+import { refreshProfiles, editProfile } from './profiles-cache.js';
 import { previewArtifact } from './images.js';
 import { queuedMessage } from './delivery-model.js';
 import { sendSummary } from './multisend-model.js';
@@ -47,19 +48,19 @@ import './model-tiers.js';
 // ---------- settings: roles ----------
 function rolesSection() {
   // The section reads and saves the host it was opened for (L1).
-  const hostApi = apiFor(activeHostID());
+  const host = activeHostID(), hostApi = apiFor(host);
   const box = h('div.set-group', { role: 'group', 'aria-labelledby': 'team-roles-h' }, h('h3#team-roles-h', '团队角色'),
     h('p.team-note', '角色定义职责与权限，Lead 另按任务难度从「模型档位」选 CLI 和模型，用 argo task start --role <角色> --tier <档位ID> 派发。派发时读当前表；实现与评审使用独立会话，优先不同 CLI。'));
   const body = h('div', h('div.team-msg', '正在读取…'));
   box.append(body);
-  let roles = [], profiles = [], custom = false, msg = null, saving = false, isolation = '';
+  let roles = [], profiles = [], custom = false, msg = null, saving = false, sending = false, isolation = '';
   let draftVersion = 0;
   let undo = null, undoTimer = null; // FT46-03: the table 「恢复默认」 replaced
   const known = () => new Set([...profiles.flatMap((p) => [p.name, p.command]),
     ...roles.filter((r) => r.profile && profiles.some((p) => p.name === r.profile)).map((r) => r.cli)]);
   const load = async () => {
     try {
-      const [r, p] = await Promise.all([hostApi.roles(), hostApi.profiles()]);
+      const [r, p] = await Promise.all([hostApi.roles(), refreshProfiles(host)]);
       profiles = p || []; roles = T.editRoles(r.roles || []); custom = !!r.custom; isolation = r.isolation || '';
       msg = null;
     } catch (e) { msg = { text: '读取失败：' + errorLine(e), cls: 'err' }; }
@@ -88,18 +89,34 @@ function rolesSection() {
     msgEl.textContent = m.text;
     if (undo && m.undo) msgEl.append(' ', h('button.btn.sm', { type: 'button', title: '写回恢复默认之前的角色表', onclick: undoReset }, '撤销'));
     // FT150-02: a running Leader keeps the table it started with.
-    const leaders = m.leaders ? T.liveLeaders(app.agents?.values()) : [];
+    const leaders = m.leaders && activeHostID() === host ? T.liveLeaders(app.agents?.values()) : [];
     if (leaders.length) msgEl.append(h('span', ` · ${T.rolesNotice(leaders.length)} `),
-      h('button.btn.sm', { type: 'button', title: '给每个正在跑的主 Agent 发一条只含新角色表的说明（正忙的排队，不打断）', onclick: () => tellLeaders(leaders) }, '发给它们'));
+      h('button.btn.sm', { type: 'button', disabled: sending || undefined, title: '给每个正在跑的主 Agent 发一条只含新角色表的说明（正忙的排队，不打断）', onclick: () => tellLeaders(leaders) }, '发给它们'));
   };
+  const visibleBox = () => activeHostID() === host && box.isConnected && !box.closest?.('[hidden]');
   const tellLeaders = async (leaders) => {
-    let table;
-    try { table = (await hostApi.runLeadPrompt(leaders[0].run)).roles; } catch (e) { msg = { text: '读取角色表失败：' + errorLine(e), cls: 'err' }; renderMsg(); return; }
-    const all = [];
-    for (const a of leaders) all.push({ key: a.run, run: a.run, r: await deliver({ run: a.run, text: T.rolesMessage(table), submit: true, source: 'roles', when: 'auto', focus: false, notify: false }) });
-    const summary = sendSummary(all, run => run);
-    msg = { text: summary.state, cls: all.every(x => x.r.ok && !x.r.unknown && !x.r.pasted && (!x.r.native || x.r.native.state === 'accepted')) ? '' : 'warn' };
+    if (sending || !visibleBox()) return;
+    const focus = focusRef();
+    sending = true;
     renderMsg();
+    const stillHere = () => stillFocused(focus) && visibleBox();
+    try {
+      let table;
+      try { table = (await hostApi.runLeadPrompt(leaders[0].run)).roles; }
+      catch (e) { if (stillHere()) msg = { text: '读取角色表失败：' + errorLine(e), cls: 'err' }; return; }
+      if (!stillHere()) return;
+      const all = [];
+      for (const a of leaders) {
+        if (!stillHere()) return;
+        all.push({ key: a.run, run: a.run, r: await deliver({ run: a.run, hostID: host, valid: stillHere, text: T.rolesMessage(table), submit: true, source: 'roles', when: 'auto', focus: false, notify: false }) });
+      }
+      if (!stillHere()) return;
+      const summary = sendSummary(all, run => run);
+      msg = { text: summary.state, cls: all.every(x => x.r.ok && !x.r.unknown && !x.r.pasted && (!x.r.native || x.r.native.state === 'accepted')) ? '' : 'warn' };
+    } finally {
+      sending = false;
+      if (box.isConnected) renderMsg();
+    }
   };
   const save = async () => {
     const version = draftVersion;
@@ -132,7 +149,8 @@ function rolesSection() {
   };
   const preview = async () => {
     let d;
-    try { d = await hostApi.defaultRoles(); } catch (e) { msg = { text: '读取默认角色表失败：' + errorLine(e), cls: 'err' }; renderMsg(); return; }
+    try { d = await hostApi.defaultRoles(); } catch (e) { if (visibleBox()) { msg = { text: '读取默认角色表失败：' + errorLine(e), cls: 'err' }; renderMsg(); } return; }
+    if (!visibleBox()) return;
     modal({ title: '默认角色表（只看，不会改动）', center: true,
       body: h('table.role-table', h('caption.sr-only', '默认角色表'),
         h('thead', h('tr', ...['角色', 'CLI', '自主级别', '用途'].map((t) => h('th', { scope: 'col' }, t)))),
@@ -216,9 +234,10 @@ function rolesSection() {
 
 // ---------- settings: CLI connectivity ----------
 function cliSection() {
-  const hostApi = apiFor(activeHostID()); // the host the section was opened for (L1)
+  const host = activeHostID();
+  const hostApi = apiFor(host);
   const box = h('div.set-group', { role: 'group', 'aria-labelledby': 'team-cli-h' }, h('h3#team-cli-h', 'Agent CLI'),
-    h('p.team-note', '全部发现项：PATH 上的公开 CLI、包装脚本、登录 shell 的 alias、实际用过的命令和手动配置。隐藏只影响 Argo 的 ＋ 菜单，不改远程。'),
+    h('p.team-note', '全部发现项：PATH 上的公开 CLI、包装脚本、登录 shell 的 alias、实际用过的命令和手动配置。隐藏后不在新会话和启动菜单里显示。'),
     h('p.team-note', '会话目录按声明的 native_home 优先，否则使用引擎默认目录。wrapper 改了 CLAUDE_CONFIG_DIR / CODEX_HOME 时要填写 native_home（例如 wrapper 把会话写到 ~/.my-claude，就填 ~/.my-claude）。'));
   const actions = h('div.cli-actions',
     h('button.btn.sm', { type: 'button', onclick: () => addManual() }, '手动添加…'));
@@ -227,17 +246,6 @@ function cliSection() {
   const results = new Map();
   const busy = new Set();
   let profiles = [];
-  let editTail = null;
-  // Every edit returns the whole catalog. Keep hide/show and fallback edits
-  // in request order, including the edits queued after a failed request.
-  const editProfile = (body) => {
-    const run = () => hostApi.editProfile(body);
-    const next = editTail ? editTail.then(run, run) : run();
-    editTail = next;
-    const done = () => { if (editTail === next) editTail = null; };
-    next.then(done, done);
-    return next;
-  };
   const render = (next) => {
     if (next) profiles = next;
     list.textContent = '';
@@ -261,12 +269,12 @@ function cliSection() {
           buttons: [{ label: '取消', value: null }, { label: '保存', primary: true, onClick: () => T.fallbackList(input.value) }],
         }).then(async (v) => {
           if (!v) return;
-          try { render(await editProfile({ action: 'fallback', command: p.command, fallbackModels: v })); toast(v.length ? '已设置备用模型' : '已清除备用模型'); }
+          try { render(await editProfile(host, { action: 'fallback', command: p.command, fallbackModels: v })); toast(v.length ? '已设置备用模型' : '已清除备用模型'); }
           catch (e) { toastError('未保存：', e); }
         });
       };
       const toggle = async () => {
-        try { render(await editProfile({ action: p.hidden ? 'show' : 'hide', command: p.command })); }
+        try { render(await editProfile(host, { action: p.hidden ? 'show' : 'hide', command: p.command })); }
         catch (e) { toastError((p.hidden ? '显示' : '隐藏') + '失败：', e); }
       };
       list.append(h('div.cli-row' + (p.hidden ? '.hidden' : ''), { role: 'listitem' },
@@ -280,8 +288,8 @@ function cliSection() {
         h('button.btn.sm', { type: 'button', 'aria-label': `${p.hidden ? '显示' : '隐藏'} ${p.name}`, onclick: toggle }, p.hidden ? '显示' : '隐藏')));
     }
   };
-  const addManual = () => { addCliDialog().then((list) => { if (list) render(list); }); };
-  hostApi.profiles().then(render, (e) => { list.textContent = ''; list.append(h('div.team-msg.err', errorView(e, '读取失败：'))); });
+  const addManual = () => { addCliDialog(host).then((list) => { if (list) render(list); }); };
+  refreshProfiles(host).then(render, (e) => { list.textContent = ''; list.append(h('div.team-msg.err', errorView(e, '读取失败：'))); });
   return box;
 }
 addSettingsSection('agent', rolesSection);
@@ -362,12 +370,18 @@ function ledgerRow(item, refresh, hostApi, close = () => {}) {
   const reason = h('input.text', { type: 'text', value: item.reason || '', placeholder: '原因', 'aria-label': `台账 ${item.id} 的原因` });
   const by = h('input.text', { type: 'text', value: item.supersededBy || '', placeholder: '取代项，如 3', spellcheck: 'false', 'aria-label': `台账 ${item.id} 的取代项` });
   let saving = false;
+  const trimVal = (v) => (typeof v === 'string' ? v.trim() : '');
   const showHint = (text) => { hint.textContent = text; hint.className = 'ledger-hint' + (text ? ' err' : ''); };
   const save = async () => {
     if (saving) return;
+    const values = { evidence: evidence.value, task: task.value, reason: reason.value, supersededBy: by.value };
+    if (status.value === item.status && ledgerFields(status.value).every((k) => trimVal(values[k]) === trimVal(item[k]))) {
+      showHint('');
+      return;
+    }
     let body;
     try {
-      body = ledgerChange(status.value, { evidence: evidence.value, task: task.value, reason: reason.value, supersededBy: by.value });
+      body = ledgerChange(status.value, values);
     } catch (e) { showHint(errorLine(e)); return; }
     showHint('');
     saving = true;
@@ -376,7 +390,10 @@ function ledgerRow(item, refresh, hostApi, close = () => {}) {
   };
   const bind = (input) => {
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
-    input.addEventListener('blur', () => save());
+    input.addEventListener('blur', (e) => {
+      if (e?.relatedTarget && fields.contains(e.relatedTarget)) return;
+      save();
+    });
     input.addEventListener('input', () => showHint(''));
   };
   for (const input of [evidence, task, reason, by]) bind(input);
@@ -417,7 +434,10 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
   let configured = false, roles = [];
   const controls = [prompt, role, tier, worktree, confirmed];
   const showError = (text) => { hint.textContent = text; hint.className = 'ledger-hint err'; };
-  const open = () => draft.handlers.openExecution(draft.receipt.execution);
+  const open = () => {
+    if (p.ledgerDispatchDraft === draft && !draft.receipt?.associationError) p.ledgerDispatchDraft = null;
+    draft.handlers.openExecution(draft.receipt.execution);
+  };
   const showReceipt = () => {
     const r = draft.receipt, task = r.execution;
     receipt.replaceChildren(h('p', `负责人：${task.role} / ${task.cli} · 模型：${task.model || 'CLI 默认（模型未知）'} · 状态：${T.stateLabel(task.state)} · ${task.id}`),
@@ -427,12 +447,17 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
     else { hint.className = 'ledger-hint'; hint.textContent = '已派发并关联；完成状态与证据仍需另行确认。'; }
   };
   const update = () => {
-    for (const el of controls) el.disabled = draft.pending || !!draft.payload;
+    for (const el of controls) el.disabled = draft.pending || !!draft.payload || !!draft.receipt;
     submit.disabled = !configured || draft.pending || !!draft.receipt;
     submit.textContent = draft.pending ? '正在派发…' : draft.payload ? '重试原请求' : '确认并派发';
     repair.hidden = !draft.receipt?.associationError;
     repair.disabled = draft.pending;
-    cancel.disabled = draft.pending || !!draft.receipt || !!draft.payload;
+    cancel.disabled = draft.pending || !!draft.receipt?.associated;
+    cancel.textContent = draft.receipt ? '关闭' : '取消编辑';
+    if (draft.element) {
+      if (draft.receipt) draft.element.dataset.draft = 'off';
+      else delete draft.element.dataset.draft;
+    }
   };
   const send = async () => {
     if (draft.pending || draft.receipt) return;
@@ -479,8 +504,9 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
     }
   } }, '仅补关联');
   const cancel = h('button.btn.sm', { type: 'button', onclick: () => {
-    if (draft.pending || draft.payload) return;
-    p.ledgerDispatchDraft = null; draft.element.remove();
+    if (draft.pending || draft.receipt?.associated) return;
+    if (p.ledgerDispatchDraft === draft) p.ledgerDispatchDraft = null;
+    draft.element.remove();
   } }, '取消编辑');
   draft.element = h('section.ledger-dispatch', { 'aria-label': '分派待办给worker' }, h('h3', `分派 ${items.length} 项待办`),
     h('ul', items.map((it) => h('li', `[${it.id}] ${it.text || it.summary}`))),
@@ -561,6 +587,12 @@ export async function openLedger(p) {
     if (!current()) return;
     data = next;
     open.textContent = `共 ${data.items.length} 项 · 待办 ${data.open} 项`;
+    const active = document.activeElement;
+    const heldFocus = active && body.contains(active) ? {
+      label: active.getAttribute?.('aria-label') || '',
+      item: active.closest?.('.ledger-row')?.dataset?.item || '',
+      assignment: !!active.classList?.contains?.('ledger-assignment'),
+    } : null;
     assignmentButtons.clear();
     body.replaceChildren(...data.items.map((it) => {
       const row = ledgerRow({ ...it, _run: run }, refresh, hostApi, () => closeLedger?.(null));
@@ -569,13 +601,24 @@ export async function openLedger(p) {
         assignmentButtons.set(button, it.assignment.family);
         row.append(button);
       } else if (['open', 'doing'].includes(it.status)) {
-        const pick = h('input', { type: 'checkbox', checked: selected.has(it.id), 'aria-label': `选择台账 ${it.id}`,
+        const pick = h('input', { type: 'checkbox', checked: selected.has(it.id), 'aria-label': `选择台账 ${it.id}`, dataset: { draft: 'off' },
           onchange: () => { if (pick.checked) selected.add(it.id); else selected.delete(it.id); assign.disabled = selected.size === 0; } });
         row.querySelector('.ledger-line').prepend(pick);
       }
       return row;
     }));
     updateAssignments();
+    if (heldFocus && (!document.activeElement || document.activeElement === document.body)) {
+      const rows = body.querySelectorAll('.ledger-row');
+      const targetRow = heldFocus.item ? [...rows].find((r) => r.dataset?.item === heldFocus.item) : null;
+      const byAria = heldFocus.label
+        ? [...body.querySelectorAll('input, select, button, textarea')].find((el) => el.getAttribute?.('aria-label') === heldFocus.label)
+        : null;
+      const restore = byAria
+        || (heldFocus.assignment && targetRow?.querySelector('.ledger-assignment'))
+        || targetRow?.querySelector('.ledger-status');
+      restore?.focus?.();
+    }
     for (const id of selected) if (!data.items.some((it) => it.id === id && !it.assignment && ['open', 'doing'].includes(it.status))) selected.delete(id);
     assign.disabled = selected.size === 0;
     if (!data.items.length) body.append(h('div.team-msg', '还没有用户消息。主 Agent 收到真实用户消息后会自动记在这里。'));
@@ -714,8 +757,12 @@ function historyToggle(m, a, refresh) {
 // UT-11: another CLI takes over the family in the same worktree, with a
 // handoff of the work so far (loomd task start --again <id> --handoff).
 async function handoffDialog(c) {
-  const hostApi = apiFor(activeHostID());
-  if (!app.profiles?.length) { try { app.profiles = await hostApi.profiles(); } catch (e) { toastError('读取 Agent 配置失败：', e); return; } }
+  const focus = focusRef();
+  const hostApi = apiFor(focus.hostID);
+  if (!app.profiles?.length) {
+    try { await refreshProfiles(focus.hostID); } catch (e) { toastError('读取 Agent 配置失败：', e); return; }
+    if (!stillFocused(focus)) return;
+  }
   const clis = (app.profiles || []).filter((p) => (p.engine === 'claude' || p.engine === 'codex') && p.available !== false && !p.hidden);
   if (!clis.length) { toast('没有可用的 Claude/Codex 系 CLI', 'warn'); return; }
   const sel = h('select.text', { id: 'handoff-cli', 'aria-label': '接手的 CLI' }, clis.map((p) => h('option', { value: p.name, selected: p.command === c.cli }, p.name)));
@@ -948,8 +995,9 @@ async function bulkResumeDialog(pane, a, target) {
     && ['failed', 'crashed'].includes(m.task.state)).map(m => [m.task.id, m])).values()];
   const area = h('textarea.text.code', { id: 'bulk-resume-text', rows: '8', 'aria-label': '共同的原会话续跑提示' }, RESUME_TEXT);
   const err = h('div.error-text', { role: 'alert' });
+  let bodyEl = null;
   const rows = candidates.map((member, i) => {
-    const check = h('input', { type: 'checkbox', id: 'bulk-resume-' + i, disabled: true, onchange: () => sync() });
+    const check = h('input', { type: 'checkbox', id: 'bulk-resume-' + i, disabled: true, dataset: { draft: 'off' }, onchange: () => sync() });
     const meta = h('div'), state = h('p', { role: 'status' }, '正在读取原执行详情…'), actions = h('div.tc-acts');
     return { id: member.task.id, check, meta, state, actions, problem: '', record: null,
       el: h('section', h('label', { for: 'bulk-resume-' + i }, check, member.name || member.task.id), h('p', member.task.id), meta, state, actions) };
@@ -962,6 +1010,10 @@ async function bulkResumeDialog(pane, a, target) {
       submitButton.disabled = busy || !left;
     }
     area.readOnly = !!frozen;
+    if (bodyEl) {
+      if (frozen && !left) bodyEl.dataset.draft = 'off';
+      else delete bodyEl.dataset.draft;
+    }
   }
   function paint(row) {
     const c = row.record?.task, sent = taskSends.get(taskSendKey({ id: row.id }, scope));
@@ -1041,10 +1093,11 @@ async function bulkResumeDialog(pane, a, target) {
   }
   try {
     if (!current()) return;
+    bodyEl = h('div', h('p.hint', '仅当前宿主、工作区和Lead团队；默认全不选。勾选并确认后逐项重读、串行发送；关闭永久取消尚未发送项，已发请求仍可能受理。'),
+      h('p.hint', '沿用每项原session、profile、模型、角色、权限与工作树；非零自动续跑预算会按原send语义续期。额度是否恢复由你判断。'),
+      ...rows.map(r => r.el), !rows.length ? h('p', '当前团队没有最新失败或崩溃执行') : null, area, err);
     await modal({ title: '选择失败成员续跑', center: true,
-      body: h('div', h('p.hint', '仅当前宿主、工作区和Lead团队；默认全不选。勾选并确认后逐项重读、串行发送；关闭永久取消尚未发送项，已发请求仍可能受理。'),
-        h('p.hint', '沿用每项原session、profile、模型、角色、权限与工作树；非零自动续跑预算会按原send语义续期。额度是否恢复由你判断。'),
-        ...rows.map(r => r.el), !rows.length ? h('p', '当前团队没有最新失败或崩溃执行') : null, area, err),
+      body: bodyEl,
       buttons: [{ label: '关闭', value: null }, { label: '续跑选中0项', primary: true, onClick: () => {
         // Deliberately not a Modal background job: closing cancels the unsent
         // suffix immediately; an already sent request keeps only its receipt.
@@ -1086,7 +1139,7 @@ function guardList(c, ctx) {
     ...(g.hits || []).map((hit) => {
       const path = T.changedPath(hit.path, c.worktree?.path || c.workdir);
       const go = () => bus.emit('code-diff', { ctx, path });
-      return h('div.list-row', { role: 'listitem', tabindex: '0', title: `${path}\n点击在 VS Code 里查看 diff`,
+      return h('div.list-row', { role: 'listitem', tabindex: '0', title: `${path}\n查看文件改动`,
         onclick: (e) => { e.stopPropagation(); go(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
       h('span.nm', T.guardRowText(hit)), h('span.sub', hit.text));
     }));
@@ -1141,9 +1194,11 @@ function syncButton(c, a) {
 // dialog names the command and the branch commit; the server refuses (409)
 // when either changed, or the task did, since it opened.
 async function confirmMutation(c) {
-  const hostApi = apiFor(activeHostID());
+  const focus = focusRef();
+  const hostApi = apiFor(focus.hostID);
   let offer;
-  try { offer = await hostApi.taskMutation(c.id); } catch (e) { toastError('读取变异验证失败：', e); return; }
+  try { offer = await hostApi.taskMutation(c.id); } catch (e) { if (stillFocused(focus)) toastError('读取变异验证失败：', e); return; }
+  if (!stillFocused(focus)) return;
   if (offer.reason) { toast('不能做变异验证：' + offer.reason, 'warn'); return; }
   const ok = await modal({
     title: '变异验证：去掉修复再跑 check？', center: true,
@@ -1153,9 +1208,9 @@ async function confirmMutation(c) {
       h('p.hint', '测试文件按 _test.*、*.test.*、test_*.py、tests/ 与 testdata/ 目录识别；测试写在源文件里的语言（如 Rust 的 #[cfg(test)]）拆不开。会占一个重活名额（heavy），跑完删除临时工作树。')),
     buttons: [{ label: '取消', value: false }, { label: '开始', value: true, primary: true }],
   });
-  if (!ok) return;
-  try { await hostApi.startTaskMutation(c.id, offer.command, offer.commit); bus.emit('agents'); }
-  catch (e) { toastError('没有开始变异验证：', e); }
+  if (!ok || !stillFocused(focus)) return;
+  try { await hostApi.startTaskMutation(c.id, offer.command, offer.commit); if (stillFocused(focus)) bus.emit('agents'); }
+  catch (e) { if (stillFocused(focus)) toastError('没有开始变异验证：', e); }
 }
 function taskParentItem(m, a, { open, pane }, scope) {
   if (!pane) return null;
@@ -1183,15 +1238,17 @@ function taskDependencyItem(m, pane, scope) {
   const c = m.task, after = Array.isArray(c.after) ? [...c.after] : [];
   if (!pane || !after.length) return null;
   const run = pane.run, selected = String(m.id), visit = pane.memberOpenIntent;
-  const intent = navigationIntent(), signature = JSON.stringify(after);
-  const current = () => intent() && stillFocused(scope) && !pane.disposed && pane.run === run
+  const signature = JSON.stringify(after);
+  const sameTask = () => stillFocused(scope) && !pane.disposed && pane.run === run
     && String(pane.selected) === selected && pane.memberOpenIntent === visit
     && pane.member?.data?.task?.id === c.id
     && JSON.stringify(pane.member.data.task.after) === signature;
   return {
     label: `查看前置任务（${after.length}）`, icon: 'agents',
     onClick: () => {
-      if (!current()) { toast('当前任务或团队已变化，请重新打开前置任务', 'warn'); return; }
+      if (!sameTask()) { toast('当前任务或团队已变化，请重新打开前置任务', 'warn'); return; }
+      const intent = navigationIntent();
+      const current = () => intent() && sameTask();
       let closed = false, ctl = null;
       const body = h('div.tc-confirm');
       const cancel = () => { closed = true; ctl?.close(null, { restoreFocus: false }); };
@@ -1224,7 +1281,7 @@ function taskDependencyItem(m, pane, scope) {
           h('p.hint', '以下是登记的前置执行；当前排队原因以这条任务的记录为准。'), h('ol', rows)].filter(Boolean));
         if (scroll) scroll.scrollTop = top;
       };
-      modal({ title: '前置任务', body,
+      modal({ title: '前置任务', body, navigationIntent: intent,
         buttons: [{ label: '刷新列表', onClick: () => { render(); return false; } }, { label: '关闭', value: null }],
         init(controller) { ctl = controller; render(); },
         onDispose() { closed = true; offHost(); offWorkspace(); offLayout(); offPanes(); offAgents(); },
@@ -1254,7 +1311,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   if (!detail) {
     // UT-13: one fixed-height line in the list; everything else is in the
     // member's detail, one click away (the row above opens it).
-    const line = T.compactLine(c, m.history ? [] : preflightLines(c.taskID || c.id));
+    const line = T.compactLine(c, m.history ? [] : preflightLines(c.taskID || c.id, sendScope.hostID));
     return h('div.task-card.compact', { role: 'listitem', 'aria-label': `任务 ${c.id} 的状态与汇报`, title: line.text,
       onclick: () => open(taskMember(c.id)) },
       round ? h('span.tc-badge', { title: familyHint + (c.round === c.rounds ? `这个任务共 ${c.rounds} 轮，这是最新一轮` : `这个任务共 ${c.rounds} 轮，最新一轮是 ${c.latest}`) }, round) : null,
@@ -1280,8 +1337,6 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       guard ? h('span.tc-badge.' + guard.tone, { title: guard.title }, guard.text) : null,
       mutation ? h('span.tc-badge.tc-mutation.' + mutation.tone, { title: mutation.title }, mutation.text) : null,
       h('button.btn.sm.tc-more', { type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); taskMoreMenu(c, e.currentTarget); } }, '更多'),
-      // AG-21 (next's list card): the question is the Lead's to answer.
-      c.question && a.terminal ? h('button.btn.sm', { type: 'button', title: '由 Lead 回答（argo task reply）：切到 Lead 的终端', onclick: (e) => { e.stopPropagation(); return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }); } }, '切到 Lead') : null,
       h('span.tc-line' + (line.tone ? '.' + line.tone : ''), line.text),
       c.model ? h('span.tc-badge', { title: '任务选择的模型' }, c.model) : null,
       historyToggle(m, a, refresh),
@@ -1331,7 +1386,8 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       c.role ? h('span.tc-badge', { title: '角色' }, c.role) : null,
       c.model ? h('span.tc-badge', { title: '任务选择的模型' }, c.model) : null,
       h('span.tc-badge', { title: T.autonomyTitle(c) }, autonomyLabel(c.autonomy) + (T.unisolated(c) ? ' · 未隔离' : '')),
-      h('span.tc-badge', { title: '任务 id' }, c.id),
+      h('button.tc-badge.team-id-copy', { type: 'button', title: '复制执行 ID', 'aria-label': '复制执行 ID ' + c.id,
+        onclick: () => copyText(c.id, '已复制执行 ID：' + c.id) }, c.id),
       base ? h('span.tc-badge' + (c.worktree.distance.behind > 0 || c.worktree.distance.error ? '.warn' : ''), { title: '与任务基线的距离：只比本地引用，不 fetch' }, base) : null));
   if (workspace) {
     card.replaceChildren(h('details.tc-execution', { dataset: { key: 'execution:' + c.id } },
@@ -1349,17 +1405,14 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   }
   if (guardOpen) card.append(guardList(c, contextOfRun(a.run)));
   if (c.progress && !T.stateEnded(c.state)) card.append(h('div.tc-sum', '进展：' + c.progress));
-  // AG-21: a worker's question is the Lead's to answer (loomd task reply).
-  if (c.question) card.append(h('div.tc-hint', { title: c.question.id }, '待答复：' + c.question.question.text),
-    h('div.tc-hint.tc-who', '由 Lead 回答（argo task reply）',
-      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到 Lead 的终端', onclick: (e) => { e.stopPropagation(); return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }); } }, '切到 Lead') : null));
+  if (c.question) card.append(h('div.tc-hint', '等待主会话处理'));
   if (c.blockers?.length) card.append(h('div.tc-hint', '阻塞：' + c.blockers.join('；')));
   if (c.blockedReason) card.append(h('div.tc-hint', '依赖阻塞：' + c.blockedReason));
   if (c.queueMessage && !c.blockedReason) card.append(h('div.tc-hint', '排队：' + c.queueMessage));
   const auto = T.autoLine(c);
   if (auto) card.append(h('div.tc-hint', { title: 'argo task stop <id> 停止自动续跑' }, auto));
   if (r?.summary) card.append(h('div.tc-sum', 'worker 汇报：' + r.summary));
-  if (!m.history) for (const l of preflightLines(c.taskID || c.id)) card.append(h('div.tc-hint.' + l.tone, { title: '审阅台「合并预检」的结果，分支有新提交后重新预检' }, l.text));
+  if (!m.history) for (const l of preflightLines(c.taskID || c.id, sendScope.hostID)) card.append(h('div.tc-hint.' + l.tone, { title: '审阅台「合并预检」的结果，分支有新提交后重新预检' }, l.text));
   if (c.protocolError) card.append(h('div.tc-err.tc-protocol-error', errorView({ message: '报告格式错误', detail: c.protocolError }, '', null, {
     compact: true, copyDetail: c.protocolError,
     copySource: { hostID: sendScope.hostID, workspace: sendScope.wsID, run: c.run, task: c.id },
@@ -1393,7 +1446,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
     card.append(refs);
   }
   let workspaceFiles = null;
-  if (r?.changed?.length && hasCap(CAP.editor)) {
+  if (r?.changed?.length) {
     const files = h('div.tc-list', { role: 'list', 'aria-label': '汇报的改动文件' });
     r.changed.slice(0, detail ? 100 : 8).forEach((f, i) => {
       // FT84-01: loomd says whether HEAD has the file; a new file opens as itself.
@@ -1402,7 +1455,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       const go = () => openChange(ch, ctx, a.terminal);
       files.append(h('div.list-row', { role: 'listitem', tabindex: '0', 'data-open': action,
         'data-key': 'reported-file:' + JSON.stringify([sendScope.hostID, sendScope.wsID, a.run, c.id, action, ch.path]),
-        title: `${ch.path}\n${action === 'diff' ? '点击在 VS Code 里查看 diff' : action === 'markdown' ? '点击打开 Markdown 预览' : '点击打开文件'}`,
+        title: `${ch.path}\n${action === 'diff' ? '查看文件改动' : action === 'markdown' ? '点击打开 Markdown 预览' : '点击打开文件'}`,
         'aria-label': action === 'diff' ? `查看 ${f} 的 diff` : `打开 ${f}`,
         onclick: (e) => { e.stopPropagation(); go(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } },
       icon(action === 'diff' ? 'diff' : 'files'), h('span.nm', basename(f)), h('span.sub', f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '')));
@@ -1454,13 +1507,13 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
     }
     card.append(scope);
   }
-  const viewChanges = hasCap(CAP.editor) && c.worktree ? h('button.btn.sm', {
+  const viewChanges = c.worktree ? h('button.btn.sm', {
     type: 'button',
     title: '查看登记工作树当前相对基线的差量（含已提交和未提交文件）；report 交付覆盖未知',
     onclick: async (e) => {
       e.stopPropagation();
       const intent = navigationIntent();
-      const current = () => intent() && stillFocused(sendScope) && hasCap(CAP.editor);
+      const current = () => intent() && stillFocused(sendScope);
       if (!current()) { toast('当前页面或编辑器权限已变化，请重新打开成员改动', 'warn'); return; }
       if (!c.worktree.path) { toast('这个任务没有工作树路径，无法查看登记工作树差量', 'warn'); return; }
       try {
@@ -1649,7 +1702,20 @@ progressExtras.push(async (ws, root) => {
   try { list = (await req).tasks; }
   catch (e) { return { key: 'check', text: '复核未知', tone: 'none', need: '', title: errorLine(e), unknown: { what: '复核', why: errorLine(e) } }; }
   const cell = T.progressCheckCell(list, root);
-  return cell && { ...cell, onClick: () => openTaskProcess(cell.task) };
+  const target = { hostID, wsID: ws.id };
+  const ctxKey = root ? 'root:' + root : null;
+  return cell && {
+    ...cell,
+    onClick: () => {
+      if (stillFocused(target)) { openTaskProcess(cell.task); return; }
+      bus.emit('open-in-workspace', {
+        hostID,
+        ws: ws.id,
+        ctx: ctxKey,
+        then: () => { if (stillFocused(target)) openTaskProcess(cell.task); },
+      });
+    },
+  };
 });
 function openTaskProcess(id) {
   const key = 'transcript:' + id;

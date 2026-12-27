@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"loom/internal/gitx"
+	"loom/internal/watch"
 )
 
 func gitIn(t *testing.T, dir string, args ...string) {
@@ -89,14 +90,19 @@ func fakeWorkTree(t *testing.T) string {
 // S2: one git process group per root at a time, and a cached answer that a
 // watch event invalidates.
 func TestGitStatusCacheCoalescesAndInvalidates(t *testing.T) {
+	t.Run("full coverage", func(t *testing.T) { checkConcurrentGitStatus(t, true) })
+	t.Run("incomplete coverage", func(t *testing.T) { checkConcurrentGitStatus(t, false) })
+}
+
+func checkConcurrentGitStatus(t *testing.T, cacheable bool) {
 	c := newGitStatusCache()
 	root := fakeWorkTree(t)
 	var calls atomic.Int32
-	started := make(chan struct{})
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	compute := func(context.Context) gitStatusResult {
 		if calls.Add(1) == 1 {
-			close(started)
 			<-release
 		}
 		return gitStatusResult{found: true, status: &repoStatus{Root: root, Branch: "main"}}
@@ -105,15 +111,17 @@ func TestGitStatusCacheCoalescesAndInvalidates(t *testing.T) {
 	const n = 8
 	out := make(chan gitStatusResult, n)
 	for i := 0; i < n; i++ {
-		go func() { out <- c.get(context.Background(), root, true, compute) }()
+		go func() { out <- c.get(t.Context(), root, cacheable, compute) }()
 	}
-	<-started
-	// Let the other callers join the in-flight read, then release it.
-	deadline := time.Now().Add(2 * time.Second)
-	for calls.Load() != 1 && time.Now().Before(deadline) {
-		runtime.Gosched()
-	}
-	close(release)
+	// A cache hit could hide a failure to coalesce. Wait until every caller
+	// has actually joined the shared read, including uncacheable requests.
+	eventually(t, "all status callers in the same flight", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		f := c.entry(root).flight
+		return f != nil && f.callers == n
+	})
+	unblock()
 	for i := 0; i < n; i++ {
 		res := <-out
 		if res.err != nil || !res.found || res.status.Branch != "main" {
@@ -123,14 +131,20 @@ func TestGitStatusCacheCoalescesAndInvalidates(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("concurrent reads ran %d git computations, want 1", got)
 	}
+	c.get(t.Context(), root, cacheable, compute)
+	if !cacheable {
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("uncacheable read reused a completed result: %d computations", got)
+		}
+		return
+	}
 	// A cached answer costs no process.
-	c.get(context.Background(), root, true, compute)
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("cached read ran git again: %d", got)
 	}
 	// A watch event drops it.
 	c.invalidate(root)
-	c.get(context.Background(), root, true, compute)
+	c.get(t.Context(), root, cacheable, compute)
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("after invalidation reads ran %d computations, want 2", got)
 	}
@@ -234,27 +248,20 @@ func TestGitStatusStampCoversUpstreamRef(t *testing.T) {
 	}
 }
 
-// A root without event coverage is coalesced but never cached.
 func TestGitStatusCacheSkipsUncacheableRoots(t *testing.T) {
 	c := newGitStatusCache()
-	root := fakeWorkTree(t)
+	root := t.TempDir()
 	var calls atomic.Int32
 	compute := func(context.Context) gitStatusResult {
 		calls.Add(1)
 		return gitStatusResult{found: true, status: &repoStatus{Root: root}}
 	}
-	c.get(context.Background(), root, false, compute)
-	c.get(context.Background(), root, false, compute)
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("uncacheable root was cached: %d computations, want 2", got)
-	}
 	// A root with no .git has no stamp, so even a caller that says cacheable
 	// cannot make it cacheable.
-	plain := t.TempDir()
-	c.get(context.Background(), plain, true, compute)
-	c.get(context.Background(), plain, true, compute)
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("a root without a work tree stamp was cached: %d computations, want 4", got)
+	c.get(context.Background(), root, true, compute)
+	c.get(context.Background(), root, true, compute)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("a root without a work tree stamp was cached: %d computations, want 2", got)
 	}
 }
 
@@ -335,16 +342,14 @@ func TestGitStatusCacheWaiterHonoursContext(t *testing.T) {
 // F3: the cache is only used where the watcher covers the root and the
 // repository has no submodules (nested checkouts the hub skips).
 func TestGitStatusCacheableConditions(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnv(t)
+	s := &Server{watches: watch.NewHub()}
+	defer s.watches.Close()
 	root := t.TempDir()
 	gitIn(t, root, "init", "-q")
-	if e.s.gitStatusCacheable(root) {
+	if s.gitStatusCacheable(root) {
 		t.Fatal("an unwatched root must not be cacheable")
 	}
-	sub, err := e.s.watches.Subscribe([]string{root})
+	sub, err := s.watches.Subscribe([]string{root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,13 +357,13 @@ func TestGitStatusCacheableConditions(t *testing.T) {
 	if err := sub.Ready(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !e.s.gitStatusCacheable(root) {
+	if !s.gitStatusCacheable(root) {
 		t.Fatal("a watched work tree root must be cacheable")
 	}
 	if err := os.WriteFile(filepath.Join(root, ".gitmodules"), []byte("[submodule \"x\"]\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if e.s.gitStatusCacheable(root) {
+	if s.gitStatusCacheable(root) {
 		t.Fatal("a repository with submodules must not be cacheable")
 	}
 }

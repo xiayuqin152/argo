@@ -2,9 +2,7 @@ import Foundation
 
 /// One remote connection attempt's budget (multihost design §4, U049): the control
 /// stream's connect and hello, the loomd token and the health check share 15 s, each
-/// step keeping its own shorter limit, so the layers' limits do not add up. A loomd
-/// upgrade (confirmation, upload, re-exec) is outside it: the attempt after it starts
-/// a new budget. Running out is one retryable timeout.
+/// step keeping its own shorter limit. Running out is one retryable timeout.
 public struct ConnectAttemptDeadline: Equatable, Sendable {
     public static let total: TimeInterval = 15
     /// `MonotonicClock` seconds; sleep counts, like the U049 gate.

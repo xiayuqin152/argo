@@ -13,7 +13,7 @@ async function fixture(w = worktree, editor = true, report) {
   if (report) member.task.report = report;
   const f = await teamFixture({ members: [member], editor });
   f.app.ws.roots = [{ path: metadata.repo }];
-  const p = f.createPane(); await settle(); await settle();
+  const p = f.createPane({ memberId: member.id }); await settle(); await settle();
   const button = p.body.querySelectorAll('button').find((el) => el.textContent === '查看登记工作树改动');
   return { ...f, p, button, open: () => f.dispatch(button, 'click') };
 }
@@ -102,13 +102,12 @@ test('missing path or denied workspace stat never open another comparison', asyn
   assert.match(denied.calls.find((c) => c[0] === 'toastError')[2], /拒绝访问/); denied.p.dispose();
 });
 
-test('host, workspace or editor permission changes during stat cannot redirect the member action', async () => {
-  for (const change of ['host', 'workspace', 'permission']) {
+test('host or workspace changes during stat cannot redirect the member action', async () => {
+  for (const change of ['host', 'workspace']) {
     const f = await fixture(), pending = deferred(); f.state.stat = () => pending.promise;
     const opening = f.open();
     if (change === 'host') f.state.hostID = 'other-host';
-    else if (change === 'workspace') f.app.wsId = 'other-ws';
-    else f.state.editor = false;
+    else f.app.wsId = 'other-ws';
     pending.resolve({ dir: true }); await opening;
     assert.equal(reviewCalls(f).length, 0, change);
     assert.deepEqual(f.calls.find((c) => c[0] === 'stat').slice(1, 3), ['fixture', 'fixture-ws']);
@@ -139,8 +138,9 @@ for (const phase of ['stat', 'import']) test(`navigation A → B → A retires a
   f.p.dispose();
 });
 
-test('editor capability is required both for the button and a retained click handler', async () => {
-  const f = await fixture(worktree, false); assert.equal(f.button, undefined); f.p.dispose();
-  const retained = await fixture(); retained.state.editor = false; await retained.open();
-  assert.equal(retained.calls.some((c) => c[0] === 'stat' || c[0] === 'openReview'), false); retained.p.dispose();
+test('opening a worktree review requires no external editor capability', async () => {
+  const f = await fixture(worktree, false);
+  await f.open();
+  assert.equal(reviewCalls(f).length, 1);
+  f.p.dispose();
 });

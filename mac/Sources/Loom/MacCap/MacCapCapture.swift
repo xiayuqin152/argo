@@ -1,7 +1,9 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import LoomKit
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 
 /// Screenshots of a single window with ScreenCaptureKit (L1): a
 /// desktop-independent window filter captures the window even when it is
@@ -65,7 +67,16 @@ enum MacCapCapture {
     static func boundedPNG(_ image: CGImage, maxBytes: Int) -> PNG? {
         var current = image
         for _ in 0..<8 {
-            guard let data = NSBitmapImageRep(cgImage: current).representation(using: .png, properties: [:]) else { return nil }
+            let data: Data? = autoreleasepool {
+                let out = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+                    return nil
+                }
+                CGImageDestinationAddImage(dest, current, nil)
+                guard CGImageDestinationFinalize(dest) else { return nil }
+                return out as Data
+            }
+            guard let data else { return nil }
             if data.count <= maxBytes { return PNG(data: data, width: current.width, height: current.height) }
             let w = max(1, Int(Double(current.width) * 0.7)), h = max(1, Int(Double(current.height) * 0.7))
             guard let space = current.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),

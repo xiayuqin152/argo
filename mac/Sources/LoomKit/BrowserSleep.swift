@@ -47,9 +47,12 @@ public enum BrowserSleep {
         }
     }
 
-    public static func hold(_ f: Facts) -> Hold? {
-        if !f.enabled { return .disabled }
-        if f.agentGranted || f.agentActing || f.takeover || f.demoOrPick || f.renderHeld { return .agent }
+    public static func hold(_ f: Facts, underMemoryPressure: Bool = false) -> Hold? {
+        if !underMemoryPressure {
+            if !f.enabled { return .disabled }
+            if f.agentGranted { return .agent }
+        }
+        if f.agentActing || f.takeover || f.demoOrPick || f.renderHeld { return .agent }
         if f.downloading { return .download }
         if f.dialogOpen { return .dialog }
         if f.recording { return .recording }

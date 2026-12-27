@@ -554,3 +554,28 @@ export function fallbackText(f) {
   const why = f.trigger === 'overloaded' ? '过载' : '不可用';
   return `已改用备用模型 ${f.to}（${f.from || '主模型'} ${why}），下一轮开头会再试主模型`;
 }
+
+export function usageTokenTotal(usage) {
+  if (!usage || typeof usage !== 'object') return 0;
+  const t = usage.telemetry;
+  if (t && typeof t === 'object') {
+    const sum = Number(t.inputTokens || 0) + Number(t.outputTokens || 0)
+      + Number(t.cacheReadTokens || 0) + Number(t.cacheCreationTokens || 0);
+    if (Number.isFinite(sum) && sum > 0) return sum;
+  }
+  const explicit = Number(usage.total || 0);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const legacy = Number(usage.input || 0) + Number(usage.output || 0)
+    + Number(usage.cacheRead || 0) + Number(usage.cacheWrite || 0);
+  if (Number.isFinite(legacy) && legacy > 0) return legacy;
+  const ctx = Number(usage.context || 0);
+  return Number.isFinite(ctx) && ctx > 0 ? ctx : 0;
+}
+
+export function formatCompactTokens(usage) {
+  const total = typeof usage === 'number' ? usage : usageTokenTotal(usage);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(total >= 10_000_000 ? 1 : 2)}M`;
+  if (total >= 1_000) return `${Math.round(total / 1_000)}k`;
+  return String(Math.round(total));
+}

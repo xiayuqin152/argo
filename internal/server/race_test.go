@@ -5,13 +5,93 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/testisolate"
+	"loom/internal/workspace"
+	"loom/internal/worktreesetup"
 )
+
+func TestRaceStartKeepsSelectedWorkspace(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("PATH", testisolate.Path(dir))
+	t.Setenv("LOOM_RUN_ID", "lead")
+	t.Setenv("LOOM_TASK_ID", "")
+	// Exercise the real start and worktree creation with all runners queued.
+	write(t, filepath.Join(dir, "config/loom/config.json"), `{"profiles":[
+{"name":"one","command":"one","engine":"claude"},
+{"name":"two","command":"two","engine":"claude"}],"tasks":{"limit":1}}`)
+	for _, cli := range []string{"one", "two", "systemd-run"} {
+		writeExec(t, filepath.Join(dir, cli), "#!/bin/sh\nexit 1\n")
+	}
+	putTaskMeta(t, providers.TaskMeta{ID: "holder", ProtocolVersion: providers.TaskProtocolVersion,
+		Status: providers.TaskRunning, Created: time.Now(), RunnerPID: os.Getpid(), Autonomy: providers.AutonomyReadonly})
+	git(t, dir, "init", "-q", "repo")
+	repo := git(t, filepath.Join(dir, "repo"), "rev-parse", "--show-toplevel")
+	git(t, repo, "commit", "--allow-empty", "-qm", "base")
+	allocations := map[string]worktreesetup.Allocation{}
+	for _, name := range []string{"first", "second"} {
+		for _, cli := range []string{"one", "two"} {
+			allocations[workspace.WorktreeDest(repo, "race/"+name+"/"+cli)] = worktreesetup.Allocation{Repo: repo}
+		}
+	}
+	writeSetupAllocations(t, allocations)
+	db := filepath.Join(dir, "workspaces.json")
+	s := &Server{WS: workspace.OpenAt(db)}
+	_, a := createTestProject(t, s.WS, "a", repo)
+	_, b := createTestProject(t, s.WS, "b", repo)
+	if err := store.Create(model.Manifest{Version: 1, ID: "lead", WorkspaceID: a.ID, CWD: repo, Leader: true}); err != nil {
+		t.Fatal(err)
+	}
+	start := func(name, ws, run string, want int) []string {
+		t.Helper()
+		w := boundaryRequest(http.HandlerFunc(s.startRace), http.MethodPost, "/api/tasks/race", map[string]any{
+			"workspace": ws, "repo": repo, "name": name, "run": run, "prompt": "compare",
+			"clis": []string{"one", "two"}, "autonomy": "readonly",
+		}, "")
+		if w.Code != want {
+			t.Fatalf("start %s: got %d, want %d: %s", name, w.Code, want, w.Body)
+		}
+		if want != http.StatusOK {
+			return nil
+		}
+		var race providers.RaceView
+		if err := json.Unmarshal(w.Body.Bytes(), &race); err != nil || race.Run != run || len(race.Members) != 2 {
+			t.Fatalf("race %s: %s", name, w.Body)
+		}
+		return []string{race.Members[1].Task, race.Members[0].Task}
+	}
+	first := start("first", a.ID, "lead", http.StatusOK)
+	start("second", b.ID, "lead", http.StatusForbidden)
+	second := start("second", b.ID, "", http.StatusOK)
+	s = &Server{WS: workspace.OpenAt(db)}
+	checkTaskLists(t, s, a.ID, first...)
+	checkTaskLists(t, s, b.ID, second...)
+	notices := s.attentionRaces(time.Now())
+	if notices == nil || len(*notices) != 2 || (*notices)[0].WS != a.ID || (*notices)[1].WS != b.ID || (*notices)[1].Workspace != "default" {
+		t.Fatalf("workspace notices: %+v", notices)
+	}
+	if err := providers.StopTask(second[0]); err != nil {
+		t.Fatal(err)
+	}
+	next, err := providers.AgainTask(second[0], providers.TaskSpec{}, "/bin/false")
+	if err != nil || next.WorkspaceID != b.ID || next.Run != "" || next.Worktree == nil || next.Worktree.GitDir == "" {
+		t.Fatalf("restarted member: workspace=%q run=%q worktree=%+v (%v)", next.WorkspaceID, next.Run, next.Worktree, err)
+	}
+}
 
 // A pick refused for ignored files must be distinguishable by code, so the
 // page can confirm and retry with force instead of matching text.

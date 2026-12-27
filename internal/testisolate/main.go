@@ -129,6 +129,17 @@ func Main(run func() int) int {
 	return code
 }
 
+// CreateNativeHomes supplies the directories a real CLI would have populated
+// by the time a fake reports a resumable session. Use the fixture's own HOME.
+func CreateNativeHomes(t testing.TB, home string) {
+	t.Helper()
+	for _, name := range []string{".claude", ".codex"} {
+		if err := os.MkdirAll(filepath.Join(home, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // RequirePrivate fences tests that deliberately exercise default state paths.
 // If a TestMain is accidentally removed, fail before attempting any write.
 func RequirePrivate(t *testing.T) {

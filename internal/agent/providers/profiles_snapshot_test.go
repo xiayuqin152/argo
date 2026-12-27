@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 )
@@ -47,7 +46,7 @@ func TestCachedCatalogDoesNotRefresh(t *testing.T) {
 		detector.key, detector.clis, detector.scanned, detector.finished = oldKey, oldCLIs, oldScanned, oldFinished
 		detector.Unlock()
 	})
-	key := strings.Join(CLIDirs(), string(filepath.ListSeparator)) + "|" + cache
+	key := cliDetectionKey(CLIDirs(), cache, aliasHints())
 	for _, state := range []string{"stale-memory", "disk-only", "missing"} {
 		t.Run(state, func(t *testing.T) {
 			stale := time.Now().Add(-2 * rescanEvery)

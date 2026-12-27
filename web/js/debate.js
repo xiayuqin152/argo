@@ -103,11 +103,19 @@ function fields(c, suffix = '') {
   };
 }
 
+const openingDebates = new Set();
+
 async function openDebate(pane) {
   const hostID = pane.hostID, ws = pane.ws, api = apiFor(hostID);
+  const startHost = activeHostID(), startWs = app.wsId;
+  const inflightKey = `${hostID}\0${pane.id}`;
+  if (openingDebates.has(inflightKey)) return;
+  openingDebates.add(inflightKey);
+  const stillValid = () => !pane.released && activeHostID() === startHost && (pane.floating || app.wsId === startWs);
   try {
     const [{ items }, defaults, profiles] = await Promise.all([api.reviewDebates(ws), api.debateSettings(), api.profiles()]);
     for (const d of items) receive(d, hostID);
+    if (!stillValid()) return;
     const current = latestFor(items, pane.id);
     if (current && !ended(current)) { if (['briefing', 'brief-ready'].includes(current.status)) await editBrief(current, hostID); else toast('这次对抗审阅已在进行，状态栏在作者标签顶部'); return; }
     const picker = h('select', { 'aria-label': '审阅方 CLI 配置' }, profiles.filter((p) => p.available && !p.hidden).map((p) =>
@@ -132,7 +140,8 @@ async function openDebate(pane) {
           return item;
         } catch (e) { error.textContent = e.message; return false; }
       } }] });
-  } catch (e) { toastError('读取对抗审阅失败：', e); }
+  } catch (e) { if (stillValid()) toastError('读取对抗审阅失败：', e); }
+  finally { openingDebates.delete(inflightKey); }
 }
 
 async function editBrief(d, hostID) {

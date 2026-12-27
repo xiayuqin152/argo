@@ -5,7 +5,6 @@
 //   * a failed read is not an empty list;
 //   * only layout-shaped UI data leaves the page, never terminal output,
 //     transcripts or credentials.
-import { DEFAULT_PERFORMANCE_MODE, performanceProfile } from './performance-model.js';
 
 export const LAYOUT_VERSION = 1;
 // Versioned shapes are upgraded by numbered one-shot steps (D68): step N turns
@@ -13,55 +12,9 @@ export const LAYOUT_VERSION = 1;
 // code reads only the current version. A version above the current one was
 // written by a newer Argo: it is not read and must not be overwritten.
 //   LAYOUT_STEPS: the native snapshot ({version, hostID, workspaces, …}).
-//   UI_STEPS: one workspace's UI record (`loom.ws.<id>`, also each record in
-//   the native snapshot); its version is the `editorState` field, absent
-//   meaning 0. A2 wrote 1.
 export const LAYOUT_STEPS = Object.freeze({});
-export const UI_VERSION = 2;
-const plainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-export const UI_STEPS = Object.freeze({
-  // v0 (before 760a0346): one codeHidden for every context. v1 keeps the
-  // editor per context (`contexts[k].editor = {open, root}`); a v0 close
-  // becomes a close of every stored context and of the current one.
-  0: (ui) => {
-    const out = { ...ui, editorState: 1 };
-    if (ui.codeHidden !== true) return out;
-    const contexts = {};
-    for (const [k, c] of Object.entries(plainObject(ui.contexts) ? ui.contexts : {})) {
-      contexts[k] = plainObject(c) && !plainObject(c.editor) ? { ...c, editor: { open: false } } : c;
-    }
-    if (typeof ui.ctx === 'string' && ui.ctx && !contexts[ui.ctx]) contexts[ui.ctx] = { tabs: [], active: null, lastRoot: null, editor: { open: false } };
-    out.contexts = contexts;
-    return out;
-  },
-  // v1 → v2 (edb412c3, A2): the editor is a workspace list of durable tabs
-  // (`editorTabs`, null = defaults); per-context `editor` records go away.
-  // An A2 record already has `editorTabs` and keeps it. Otherwise the current
-  // context's record decides: closed → no tabs and the column hidden; open
-  // with a directory → one tab for it; open without one → the defaults.
-  1: (ui) => {
-    const contexts = {};
-    const src = plainObject(ui.contexts) ? ui.contexts : {};
-    for (const [k, c] of Object.entries(src)) {
-      if (plainObject(c) && 'editor' in c) { const { editor, ...rest } = c; contexts[k] = rest; } else contexts[k] = c;
-    }
-    const out = { ...ui, contexts, editorState: 2 };
-    if ('editorTabs' in ui) return out;
-    const ctx = typeof ui.ctx === 'string' && ui.ctx ? ui.ctx : null;
-    const legacy = ctx && plainObject(src[ctx]?.editor) ? src[ctx].editor : null;
-    out.editorTabs = null;
-    if (legacy && legacy.open !== true) {
-      out.editorTabs = { tabs: [], active: null, manual: true };
-      out.codeHidden = true;
-    } else if (legacy && typeof legacy.root === 'string' && legacy.root.startsWith('/')) {
-      const id = 'v1-editor';
-      out.editorTabs = { tabs: [{ id, title: legacy.root.split('/').filter(Boolean).pop() || '/', context: ctx, roots: [legacy.root] }], active: id, manual: true };
-      out.codeHidden = false;
-    }
-    return out;
-  },
-});
-
+export const UI_VERSION = 3;
+const plainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
 // Runs steps[from] … steps[to-1]. {value} on success; {newer: true} for a
 // version above `to`; null when a step is missing or fails.
 export function upgradeVersioned(value, from, to, steps) {
@@ -77,11 +30,69 @@ export function upgradeVersioned(value, from, to, steps) {
   return { value: v };
 }
 
+// Older layouts put each file in the same strip as terminals. Keep the
+// location of the first file pane, including a split, and retain the rest
+// as named documents so restoring a layout never loses an open file.
+function groupFileTabs(context, ctx) {
+  if (!Array.isArray(context?.tabs)) return context;
+  let group, owner, active = context.active;
+  function visit(node, tab) {
+    if (!node || node.k && node.k !== 'file' || node.t) return node;
+    if (!node.k) {
+      const a = visit(node.a, tab), b = visit(node.b, tab);
+      if (a === node.a && b === node.b) return node;
+      return a && b ? { ...node, a, b } : a || b;
+    }
+    const { ws, path, terminal, session, engine, source, skill } = node;
+    if (typeof ws !== 'string' || typeof path !== 'string' || !path.startsWith('/')) return null;
+    const first = !group;
+    if (first) {
+      owner = tab.id;
+      group = { k: 'file', id: ws + '@' + ctx, ws, files: [], current: path };
+    }
+    if (ws !== group.ws) return null;
+    group.files.push({ path, terminal, session, engine, source, skill });
+    if (tab.id === context.active && (tab.tree === node || tab.focus === 'file:' + node.id)) {
+      group.current = path;
+      active = owner;
+    }
+    return first ? group : null;
+  }
+  const tabs = [];
+  for (const tab of context.tabs) {
+    const tree = visit(tab?.tree, tab);
+    if (tree === tab?.tree) tabs.push(tab);
+    else if (tree) {
+      const focus = tab.id === owner && tab.focus?.startsWith('file:') ? 'file:' + group.id : tab.focus;
+      tabs.push({ ...tab, tree, focus });
+    }
+  }
+  if (!group) return context;
+  if (active === owner && context.active !== owner) tabs.find(t => t.id === owner).focus = 'file:' + group.id;
+  return { ...context, tabs, active };
+}
+
 // One workspace UI record as stored, upgraded to UI_VERSION.
 export function upgradeUi(saved) {
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null;
   const from = saved.editorState === undefined ? 0 : saved.editorState;
-  return upgradeVersioned(saved, from, UI_VERSION, UI_STEPS);
+  if (!Number.isInteger(from) || from < 0) return null;
+  if (from > UI_VERSION) return { newer: true };
+  // The old schema versions only differed in how they stored the IDE.
+  // Keep the terminal and file layout, including tabs added by newer panes.
+  const { editorTabs, codeFocused, codeHidden, codeFocusRestore, ...ui } = saved;
+  ui.editorState = UI_VERSION;
+  if (codeFocused && typeof codeFocusRestore?.sidebarHidden === 'boolean') ui.sidebarHidden = codeFocusRestore.sidebarHidden;
+  if (ui.sizes) ui.sizes = Number.isFinite(ui.sizes.sidebar) ? { sidebar: ui.sizes.sidebar } : {};
+  if (from < 3 && ui.contexts && typeof ui.contexts === 'object' && !Array.isArray(ui.contexts)) {
+    ui.contexts = { ...ui.contexts };
+    for (const [key, context] of Object.entries(ui.contexts)) {
+      const clean = context?.editor ? { ...context } : context;
+      if (clean?.editor) delete clean.editor;
+      ui.contexts[key] = groupFileTabs(clean, key);
+    }
+  }
+  return { value: ui };
 }
 const MAX_LAYOUT_BYTES = 1 << 20;
 const MAX_WORKSPACES = 200;
@@ -91,8 +102,8 @@ const MAX_STRING = 8192;
 const WS_ID_RE = /^[A-Za-z0-9_-]{1,200}$/;
 const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const UI_KEYS = new Set([
-  'ctx', 'contexts', 'sizes', 'codeHidden', 'codeFocused', 'codeFocusRestore', 'sidebarHidden', 'selected', 'moreOpen',
-  'moreTouched', 'collapsed', 'follow', 'browser', 'wsCollapsed', 'editorState', 'editorTabs', 'floatingTerminal',
+  'ctx', 'contexts', 'sizes', 'sidebarHidden', 'selected', 'moreOpen',
+  'moreTouched', 'collapsed', 'follow', 'browser', 'wsCollapsed', 'editorState', 'floatingTerminal',
 ]);
 const SENSITIVE = new Set([
   'token', 'cookie', 'cookies', 'authorization', 'password', 'passwd', 'secret',
@@ -100,13 +111,6 @@ const SENSITIVE = new Set([
   'scrollback', 'apikey', 'api_key', 'accesstoken', 'refreshtoken', 'access_token',
   'refresh_token', 'id_token', 'sessiontoken', 'session_token',
 ]);
-
-export const MAX_EDITOR_TABS = performanceProfile(DEFAULT_PERFORMANCE_MODE).editorTabs;
-export const MAX_EDITOR_FRAMES = performanceProfile(DEFAULT_PERFORMANCE_MODE).editorFrames;
-export function editorLimits(mode = DEFAULT_PERFORMANCE_MODE) {
-  const profile = performanceProfile(mode);
-  return { tabs: profile.editorTabs, frames: profile.editorFrames };
-}
 
 // One borrowed pane, with its original placement left in contexts[]. No PTY
 // contents or runtime identities belong in the layout (including native saves).
@@ -130,17 +134,6 @@ export function floatingRect(rect, bounds) {
     y: Math.min(bounds.y + bounds.height - height, Math.max(bounds.y, rect?.y ?? bounds.y + bounds.height - height)), width, height };
 }
 
-// Below this window width the editor column opens collapsed. It is a
-// view-time default: the stored visibility is untouched (persistableUi writes
-// the real choice back), and any explicit user choice in this page session
-// ends the default.
-export const NARROW_EDITOR_PX = 1000;
-export function collapseEditorWhenNarrow(ui, width, userChose) {
-  if (!ui || userChose || width >= NARROW_EDITOR_PX || ui.codeHidden || ui.codeFocused) return false;
-  ui.codeHidden = true;
-  ui.codeNarrowAuto = true;
-  return true;
-}
 // WOW-10: the default sidebar width gives way on a narrow window (22% of it,
 // never below the 208px that keeps the Agent logos, see app.css
 // @container sidebar); a width the user dragged to is kept as is. The stored
@@ -156,39 +149,6 @@ export function sidebarWidth(saved, viewport) {
 // client's layout). Local edits still win (last writer wins).
 export function staleLayoutWrite({ storedAt = 0, lastWriteAt = 0, fingerprint = '', lastFingerprint = '' } = {}) {
   return !!lastFingerprint && fingerprint === lastFingerprint && storedAt > lastWriteAt;
-}
-
-export function persistableUi(ui) {
-  if (!ui?.codeNarrowAuto) return ui;
-  const { codeNarrowAuto, ...rest } = ui;
-  return { ...rest, codeHidden: false };
-}
-// The editor column is rendered only when at least one Project exists. The
-// zero-project first screen has one 「新建项目」 state in the center; the right
-// column is not rendered at all. With projects it returns to the stored
-// layout, and nothing here writes codeHidden.
-export function codeColumnVisible(ui, projectCount) {
-  return !!projectCount && !ui?.codeHidden;
-}
-// Only durable tab layout crosses origins. Actual iframe/native identities
-// and document contents stay in the page/VS Code, never in this record.
-// One unusable tab (or a duplicate id, or one past MAX_EDITOR_TABS) is
-// skipped; the others are kept. null only when the container itself is not a
-// tab list.
-export function sanitizeEditorTabs(raw) {
-  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.tabs)) return null;
-  const tabs = [], ids = new Set();
-  for (const t of raw.tabs) {
-    if (tabs.length >= MAX_EDITOR_TABS) break;
-    if (!t || typeof t.id !== 'string' || !WS_ID_RE.test(t.id) || ids.has(t.id)
-      || typeof t.title !== 'string' || !t.title.trim() || t.title.length > 200 || /[\x00-\x1f\x7f]/.test(t.title)
-      || typeof t.context !== 'string' || !t.context || t.context.length > MAX_STRING || /[\x00-\x1f\x7f]/.test(t.context)
-      || !Array.isArray(t.roots) || !t.roots.length || t.roots.length > MAX_ARRAY
-      || t.roots.some(p => typeof p !== 'string' || !p.startsWith('/') || p.length > MAX_STRING || /[\x00-\x1f\x7f]/.test(p))) continue;
-    ids.add(t.id);
-    tabs.push({ id: t.id, title: t.title, context: t.context, roots: [...new Set(t.roots)] });
-  }
-  return { tabs, active: ids.has(raw.active) ? raw.active : tabs[0]?.id || null, manual: raw.manual === true };
 }
 
 // A successful list must be an array and every entry must be a terminal for
@@ -236,23 +196,19 @@ function cloneValue(value, depth = 0) {
   return undefined;
 }
 
-// Keep the existing UI shape and every field other branches add (editor,
-// non-terminal pane metadata, …) while dropping secrets and unbounded data.
+// Preserve non-terminal pane metadata, dropping secrets and unbounded data.
 export function sanitizeUi(ui) {
   if (!ui || typeof ui !== 'object' || Array.isArray(ui)) return null;
   const out = {};
   for (const key of UI_KEYS) if (Object.prototype.hasOwnProperty.call(ui, key)) {
-    if (key === 'editorTabs' && ui[key] == null) continue;
-    const v = key === 'editorTabs' ? sanitizeEditorTabs(ui[key]) : key === 'floatingTerminal' ? sanitizeFloatingTerminal(ui[key]) : cloneValue(ui[key]);
-    // An unusable editor tab list is left out; the rest of the record stays.
-    if (key === 'editorTabs' && v === null) continue;
+    const v = key === 'floatingTerminal' ? sanitizeFloatingTerminal(ui[key]) : cloneValue(ui[key]);
     if (v !== undefined) out[key] = v;
   }
   if (out.contexts !== undefined && (!out.contexts || typeof out.contexts !== 'object' || Array.isArray(out.contexts))) out.contexts = {};
   if (out.sizes !== undefined) {
     const sizes = out.sizes && typeof out.sizes === 'object' && !Array.isArray(out.sizes) ? out.sizes : {};
     const clean = {};
-    for (const k of ['sidebar', 'code']) if (Number.isFinite(sizes[k])) clean[k] = sizes[k];
+    if (Number.isFinite(sizes.sidebar)) clean.sidebar = sizes.sidebar;
     out.sizes = clean;
   }
   return out;

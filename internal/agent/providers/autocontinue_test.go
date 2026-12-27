@@ -34,7 +34,8 @@ func autoFake(t *testing.T, dir string, rounds ...string) (runner string) {
 	write("gateway.jsonl", line(map[string]any{"type": "result", "is_error": true, "result": "API Error: 503 service unavailable"})+"\n")
 	write("done.jsonl", assistant(done)+"\n"+line(map[string]any{"type": "result", "is_error": false, "result": done})+"\n")
 	t.Setenv("FAKE_DIR", dir)
-	taskTestScript(t, filepath.Join(dir, "claude"), `n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
+	taskTestScript(t, filepath.Join(dir, "claude"), `FAKE_DIR="`+dir+`"
+n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$FAKE_DIR/count"
 printf "%s\n" "$*" > "$FAKE_DIR/argv.$n"
 cat > "$FAKE_DIR/stdin.$n"
@@ -104,6 +105,38 @@ func TestAutoContinueReason(t *testing.T) {
 	}{
 		{"text only", base(func(*TaskMeta) {}), autoUnreported},
 		{"gateway", base(func(t *TaskMeta) { t.Status, t.Gateway = TaskFailed, true }), autoGateway},
+		{"gateway after blocked", base(func(t *TaskMeta) {
+			t.Status, t.Gateway = TaskFailed, true
+			t.Coordination.Messages = []TaskMessage{{TaskFrame: TaskFrame{Kind: "blocked", Blockers: []string{"permission"}}}}
+		}), ""},
+		{"gateway after earlier retry blocked", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Attempts = TaskFailed, true, 1
+			t.Coordination.Messages = []TaskMessage{{TaskFrame: TaskFrame{Kind: "blocked"}}}
+		}), autoGateway},
+		{"gateway after protocol error", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Coordination.Error = TaskFailed, true, "bad frame"
+		}), ""},
+		{"gateway after blocked report", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "blocked"}
+		}), ""},
+		{"gateway after partial report", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "partial"}
+		}), ""},
+		{"gateway after done with blockers", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "done", Verified: done.Verified, Blockers: []string{"permission"}}
+		}), ""},
+		{"gateway after done without verification", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "done"}
+		}), ""},
+		{"gateway after done with failed verification", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, &TaskReport{Status: "done", Verified: []VerifiedStep{{Cmd: "x", OK: false}}}
+		}), ""},
+		{"gateway after verified done", base(func(t *TaskMeta) {
+			t.Status, t.Gateway, t.Report = TaskFailed, true, done
+		}), autoGateway},
+		{"result without native completion", base(func(t *TaskMeta) {
+			t.Coordination.NativeComplete, t.Report = false, done
+		}), ""},
 		{"other failure", base(func(t *TaskMeta) { t.Status = TaskFailed }), ""},
 		{"reported_done", base(func(t *TaskMeta) { t.Report = done }), ""},
 		{"partial", base(func(t *TaskMeta) { t.Report = &TaskReport{Status: "partial"} }), ""},
@@ -129,6 +162,112 @@ func TestAutoContinueReason(t *testing.T) {
 		if err := checkAutoContinue(n); err == nil {
 			t.Errorf("accepted --auto-continue %d", n)
 		}
+	}
+}
+
+func waitAutoPair(dir, id string) (TaskMeta, TaskMeta) {
+	parent := TaskMeta{ID: id, TaskID: id, Name: "same", Status: TaskDone, Created: time.Now(),
+		Workdir: dir, NativeHome: dir, SessionID: id, AutoPending: true, AutoContinue: 1}
+	next := parent
+	next.ID, next.Prev, next.Resume, next.AutoReason = id+"-next", id, true, autoUnreported
+	next.Status, next.AutoPending, next.AutoContinue = TaskStarting, false, 0
+	return parent, next
+}
+
+func TestTaskWaitAutomaticFamily(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	parent, next := waitAutoPair(taskTestEnvironment(t), "parent")
+	parent.TaskID, next.TaskID = "family", "family"
+	other := next
+	other.ID, other.TaskID, other.Status = "other", "another-family", TaskQueued
+	writeTaskFixture(t, other, "")
+	next.Status = TaskDone
+	next.Coordination = &TaskCoordination{NativeComplete: true}
+	next.Report = &TaskReport{Status: "partial"}
+	writeTaskFixture(t, next, "")
+
+	// A conflicting family must neither obscure the real handoff before
+	// AutoNext is published nor become authoritative through a stale index.
+	for _, index := range []string{"", other.ID} {
+		parent.AutoNext = index
+		writeTaskFixture(t, parent, "")
+		rows, err := WaitTaskResults([]string{parent.ID}, time.Nanosecond)
+		if len(rows) != 1 {
+			t.Fatalf("index %q: got %d rows, err=%v", index, len(rows), err)
+		}
+		if err != nil || rows[0].ID != next.ID || rows[0].Outcome != OutcomePartial {
+			t.Errorf("index %q lost partial successor: id=%q outcome=%q err=%v", index, rows[0].ID, rows[0].Outcome, err)
+		}
+	}
+	if err := StopTask(parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRead(t, other.ID); got.Status != TaskQueued || got.StopRequested {
+		t.Errorf("stop crossed family: %s", got.Status)
+	}
+}
+
+func TestTaskWaitInvalidIndexAfterScan(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	first, a := waitAutoPair(dir, "scan")
+	second, b := waitAutoPair(dir, "bad")
+	second.AutoNext = "invalid/index"
+	for _, m := range []TaskMeta{first, a, second, b} {
+		writeTaskFixture(t, m, "")
+	}
+	_, err := WaitAnyTask([]string{first.ID, second.ID}, time.Nanosecond, false)
+	if err == nil || !strings.Contains(err.Error(), "invalid task id") {
+		t.Fatalf("invalid index was masked by an earlier scan: %v", err)
+	}
+}
+
+// Measure one wait poll without the 100 ms sleep, including the publication
+// gap where the successor exists but its parent has no AutoNext yet.
+func BenchmarkTaskWaitAutoContinue(b *testing.B) {
+	for _, mode := range []string{"indexed", "unindexed"} {
+		b.Run(mode, func(b *testing.B) {
+			dir := b.TempDir()
+			b.Setenv("XDG_STATE_HOME", dir)
+			save := func(m TaskMeta) {
+				m.ProtocolVersion = TaskProtocolVersion
+				if _, _, err := createTaskDir(func() string { return m.ID }); err != nil {
+					b.Fatal(err)
+				}
+				if err := writeTask(m); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for i := range 128 {
+				save(TaskMeta{ID: fmt.Sprintf("old-%d", i), Status: TaskDone})
+			}
+			ids := make([]string, 8)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("worker-%d", i)
+				parent, next := waitAutoPair(dir, ids[i])
+				if mode == "indexed" {
+					parent.AutoNext, parent.AutoPending = next.ID, false
+				}
+				save(parent)
+				save(next)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := WaitAnyTask(ids, time.Nanosecond, false)
+				if err != ErrWaitTimeout || len(rows) != len(ids) {
+					b.Fatalf("wait: %d rows, err=%v", len(rows), err)
+				}
+				for i, row := range rows {
+					if row.ID != ids[i]+"-next" || row.Status != TaskStarting {
+						b.Fatalf("row %d: %s %s", i, row.ID, row.Status)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -286,7 +425,8 @@ func TestAutoContinueCodexCapacity(t *testing.T) {
 	dir := taskTestEnvironment(t)
 	t.Setenv("LOOM_TASK_TEST_AUTO_BACKOFF", "1h")
 	t.Setenv("FAKE_DIR", dir)
-	taskTestScript(t, filepath.Join(dir, "codex"), `n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
+	taskTestScript(t, filepath.Join(dir, "codex"), `FAKE_DIR="`+dir+`"
+n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$FAKE_DIR/count"
 cat > "$FAKE_DIR/stdin.$n"
 if [ "$n" -eq 1 ]; then
@@ -307,6 +447,7 @@ EOF`)
 	runner := testRunner(t, dir)
 	first := TaskMeta{ID: "codex-capacity-auto", CLI: "codex", Engine: "codex", Autonomy: AutonomyReadonly,
 		Workdir: dir, Status: TaskStarting, Created: time.Now(), Executable: runner,
+		RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid()),
 		AutoLimit: 1, AutoContinue: 1, Attempts: maxTaskRetries}
 	writeTaskFixture(t, first, "prompt")
 	if err := RunTask(first.ID); err != nil {

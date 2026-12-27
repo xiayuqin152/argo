@@ -106,7 +106,18 @@ const STUBS = {
   './api.js': `export const apiFor = (host) => globalThis.__wnApis[host];`,
   './host-client.js': `export const activeHostID = () => 'local';`,
   './state.js': `export const app = globalThis.__wnApp;`,
-  './ui.js': `export const toastError = (...args) => (globalThis.__wnToasts ||= []).push(args);`,
+  './ui.js': `
+    const stack = [];
+    export const toastError = (...args) => (globalThis.__wnToasts ||= []).push(args);
+    export const menuOpen = () => !!globalThis.__wnMenuOpen;
+    export const registerDialog = (d) => {
+      stack.push(d);
+      return {
+        isTop: () => stack[stack.length - 1] === d,
+        remove: () => { const i = stack.indexOf(d); if (i >= 0) stack.splice(i, 1); },
+      };
+    };
+  `,
   './workspace-status.js': `export async function setWorkspaceStatus(ws, status) { ws.status = status; return true; }`,
   './workspace-lineage.js': `export const workspaceLineageDetails = () => document.createElement('section');`,
   './file-markdown.js': `export const renderFileMarkdown = (text, opts) => {
@@ -115,6 +126,7 @@ const STUBS = {
     return [document.createTextNode(text)];
   };`,
   './bridge.js': `export const openExternal = () => {};`,
+  './link-actions.js': `export const openSystem = (...args) => (globalThis.__wnOpenSystem ||= []).push(args);`,
 };
 
 export async function resolve(specifier, context, nextResolve) {

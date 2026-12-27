@@ -41,7 +41,7 @@ test('stateBucket promotes done leads with active workflows or native subagents 
   const zero = '0001-01-01T00:00:00Z';
   assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, workflows: [{ id: 'wf1', status: 'running' }] }), 'working');
   assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'active', ended: zero }] }), 'working');
-  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'waiting', ended: zero }] }), 'waiting');
+  assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'waiting', ended: zero }] }), 'done');
   assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'c1', status: 'active', ended: ago }] }), 'done');
   assert.equal(stateBucket({ state: 'done', stateStartedAt: ago, members: [{ id: 'task:t1', status: 'active', ended: zero, task: { id: 't1', state: 'running' } }] }), 'done');
   assert.equal(stateBucket({ state: 'error', stateStartedAt: ago, members: [{ id: 'c1', status: 'active', ended: zero }] }), 'error');

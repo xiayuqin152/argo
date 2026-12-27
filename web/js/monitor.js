@@ -11,7 +11,9 @@ import { h, icon, bus, asset, ensureStylesheet } from './util.js';
 import { app } from './state.js';
 import { activeHostID, pageHostID, hostDirectory, sameHostID } from './host-client.js';
 import { register } from './commands.js';
-import { FOCUSABLE, captureFocusTarget, restoreFocus } from './focus.js';
+import { registerDialog, menuOpen } from './ui.js';
+import { isImeOwned } from './ime.js';
+import { FOCUSABLE, focusableElements, captureFocusTarget, restoreFocus } from './focus.js';
 import { createChart } from './chart.js';
 import { subscribeHostMetrics } from './hostmetrics.js';
 import { hostResources } from './hostres.js';
@@ -82,13 +84,15 @@ function mountMachine(container, initialHost) {
   }, r.label)));
   // FT37-03: the link's round trip, only inside the Mac shell (it measures).
   const isHidden = () => typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden');
+  let host = initialHost;
   const rttChart = createChart();
   const rttNote = h('div.hm-rtt-note');
   const rttCard = h('section.hm-rtt', { hidden: true, dataset: { key: 'rtt' } }, h('h3', '链路往返（Mac 壳测量，近 10 分钟，毫秒）'), rttChart.el, rttNote);
   function renderRtt(e) {
     if (isHidden()) return;
-    if (e?.hostID && !sameHostID(e.hostID, activeHostID())) return;
-    const pts = rttPoints();
+    if (!host || host.kind === 'local') { rttCard.hidden = true; return; }
+    if (e?.hostID && !sameHostID(e.hostID, host.id)) return;
+    const pts = rttPoints(host.id);
     rttCard.hidden = !pts.length;
     if (!pts.length) return;
     const vals = pts.map((p) => p[1]);
@@ -112,7 +116,6 @@ function mountMachine(container, initialHost) {
   let lastSparkHistory = null, lastSparkKey = '';
   let lastChartHistory = null, lastChartKey = '';
   let off = null;
-  let host = initialHost;
 
   // `draw` is false until the first metrics answer: the frame then paints
   // with the cards and empty chart boxes only, and the curves come with the
@@ -229,6 +232,7 @@ function mountMachine(container, initialHost) {
       lastSparkHistory = null; lastSparkKey = '';
       for (const c of chartObjs.values()) { c.chart.destroy(); c.card.remove(); }
       chartObjs.clear();
+      renderRtt();
       subscribe();
     },
     destroy() {
@@ -249,6 +253,7 @@ export function closeMonitor(restore = true) {
   if (!panel) return;
   const p = panel;
   panel = null;
+  p.dialog.remove();
   p.mounted?.destroy();
   p.offWs();
   p.root.remove();
@@ -310,10 +315,14 @@ export function openMonitor(tabId = 'machine') {
       },
     }, t.label)))
     : null;
-  const box = h('section.monitor-panel', { role: 'dialog', 'aria-modal': 'false', 'aria-label': '监控', tabindex: '-1' },
+  const box = h('section.monitor-panel', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '监控', tabindex: '-1' },
     h('header.monitor-head', h('h2', '监控'), hostTitle, tabBar, h('span.monitor-fill'), hostSel, closeBtn),
     body);
-  const root = h('div.monitor-backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === root) closeMonitor(); } }, box);
+  const dialog = registerDialog({
+    close: () => closeMonitor(false),
+    onShortcut: (id) => { if (id === 'closeTab' || id === 'hostMonitor' || id === 'hostResources') closeMonitor(); },
+  });
+  const root = h('div.monitor-backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === root && dialog.isTop() && !menuOpen()) closeMonitor(); } }, box);
   // A Mac page can show a remote workspace. Follow that workspace's host,
   // while each mounted feed remains bound to its explicit selected host.
   const offWs = bus.on('workspace', () => {
@@ -326,12 +335,20 @@ export function openMonitor(tabId = 'machine') {
   const offHosts = bus.on('hosts', refreshChoices);
   const offResources = bus.on('hostres', refreshChoices);
   const onKey = (e) => {
-    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); closeMonitor(); }
+    if (!dialog.isTop() || menuOpen() || isImeOwned(e)) return;
+    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); closeMonitor(); return; }
+    if (e.key === 'Tab' && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const items = focusableElements(root);
+      if (!items.length) { e.preventDefault(); e.stopPropagation(); box.focus(); return; }
+      const i = items.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); e.stopPropagation(); items[items.length - 1].focus(); }
+      else if (!e.shiftKey && (i < 0 || i >= items.length - 1)) { e.preventDefault(); e.stopPropagation(); items[0].focus(); }
+    }
   };
   const prev = document.activeElement;
   document.addEventListener('keydown', onKey, true);
   document.getElementById('overlays').append(root);
-  panel = { root, onKey, offWs: () => { offWs(); offHosts(); offResources(); }, prev, prevTarget: captureFocusTarget(prev), mounted: null };
+  panel = { root, dialog, onKey, offWs: () => { offWs(); offHosts(); offResources(); }, prev, prevTarget: captureFocusTarget(prev), mounted: null };
   panel.mounted = tab.mount(body, host, { close: closeMonitor });
   // WOW-02: start on the open tab (or the tab's first control), not on ×.
   (tabBar?.querySelector('[aria-selected="true"]') || body.querySelector(FOCUSABLE) || box).focus();

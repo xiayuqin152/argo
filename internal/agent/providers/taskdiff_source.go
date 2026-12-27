@@ -75,10 +75,13 @@ func InspectTaskDiffSource(ctx context.Context, w *TaskWorktree, report *TaskRep
 	if err != nil {
 		return fail(err)
 	}
-	base := firstNonEmpty(w.BaseCommit, w.Base)
+	base := w.BaseCommit
+	if base == "" {
+		base = resolveBaseRef(w.Repo, w.Base)
+	}
 	if w.Adopted {
 		// Use the same head for ancestry and the adopted worktree's live base.
-		sha, mbErr := run("merge-base", "--end-of-options", w.Base, s.Head)
+		sha, mbErr := run("merge-base", "--end-of-options", resolveBaseRef(w.Repo, w.Base), s.Head)
 		if mbErr != nil {
 			// The base ref can be deleted after adoption. Mirror baseOf: keep
 			// the diff working from the recorded base commit, but report the

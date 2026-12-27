@@ -215,6 +215,48 @@ func TestAgentListMemberSummaryHandler(t *testing.T) {
 	}
 }
 
+func TestTaskMemberCreated(t *testing.T) {
+	created := time.Date(2026, 11, 14, 9, 0, 0, 123456789, time.UTC)
+	started := created.Add(3 * time.Hour)
+	for _, tc := range []struct {
+		state            string
+		created, started time.Time
+	}{
+		{providers.TaskQueued, created, time.Time{}},
+		{providers.TaskCancelled, created, time.Time{}},
+		{providers.TaskRunning, created, started},
+		{providers.TaskDone, time.Time{}, started}, // legacy metadata
+	} {
+		snap := model.Snapshot{Agents: []model.Agent{{ID: "lead"}, {ID: "task:next", ParentID: "lead", Started: tc.started}}}
+		metadata := map[string]providers.TaskMeta{
+			"first": {ID: "first", Created: created.Add(-time.Hour)},
+			"next":  {ID: "next", TaskID: "first", Status: tc.state, Created: tc.created},
+		}
+		team := buildTeamWithMetadata(model.Manifest{}, "", snap, started, "", metadata)
+		for _, member := range []any{team.Members[0], summarizeMemberViews(team.Members)[0]} {
+			data, err := json.Marshal(member)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Started string
+				Task    map[string]any
+			}
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Started != tc.started.Format(time.RFC3339Nano) {
+				t.Errorf("%T %s: started=%q, want %v", member, tc.state, got.Started, tc.started)
+			}
+			value, present := got.Task["created"]
+			wantCreated := !tc.created.IsZero()
+			if present != wantCreated || present && value != tc.created.Format(time.RFC3339Nano) {
+				t.Errorf("%T %s: task.created=%v, execution created=%v", member, tc.state, value, tc.created)
+			}
+		}
+	}
+}
+
 func TestAgentListMemberSummaryBlockedReport(t *testing.T) {
 	report := &providers.TaskReport{Status: "blocked", Summary: "report summary", Blockers: []string{"report blocker"},
 		Changed: []string{"detail.go"}, Commits: []string{"detail-commit"}}
@@ -292,10 +334,9 @@ func TestAgentTeamConditionalHandler(t *testing.T) {
 	assemblies, reads := 0, 0
 	e.s.PhoneWaits = func(string) []phone.AgentWait { assemblies++; return nil }
 	url := "/api/agents/" + run
-	read := func(path, etag string, options ...reqOpt) *httptest.ResponseRecorder {
+	read := func(path, etag string) *httptest.ResponseRecorder {
 		t.Helper()
-		opts := []reqOpt{bearer, func(r *http.Request) { r.Header.Set("If-None-Match", etag) }}
-		w := e.do(http.MethodGet, path, nil, append(opts, options...)...)
+		w := conditionalAgentsRead(t, e, path, etag)
 		reads++
 		if assemblies != reads {
 			t.Fatalf("team assembled %d times for %d reads", assemblies, reads)
@@ -348,10 +389,17 @@ func TestAgentTeamConditionalHandler(t *testing.T) {
 	changed(url, "saved.txt")
 	review.EditorSaved(file)
 	changed(url, `"savedAt":`)
-	ctx, cancel := context.WithCancel(context.Background())
+	// A request canceled before terminal lookup must stop before assembly.
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if w := read(url, "*", func(r *http.Request) { *r = *r.WithContext(ctx) }); w.Code < 400 || w.Header().Get("ETag") != "" || !strings.Contains(w.Body.String(), "context canceled") {
-		t.Fatalf("cancel must not validate old content: %d %s", w.Code, w.Body)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req.Host = e.host
+	bearer(req)
+	req.Header.Set("If-None-Match", "*")
+	var canceled httptest.ResponseRecorder // Code stays zero until WriteHeader or Write.
+	e.s.Handler().ServeHTTP(&canceled, req)
+	if assemblies != reads || canceled.Code != 0 || canceled.Header().Get("ETag") != "" {
+		t.Fatalf("pre-canceled read: %d extra assemblies, status %d, ETag %q", assemblies-reads, canceled.Code, canceled.Header().Get("ETag"))
 	}
 	entry.view.Usage.Cache = &cacheView{HitRatio: math.NaN()}
 	if w := read(url, "*"); w.Code != 500 || w.Header().Get("ETag") != "" {

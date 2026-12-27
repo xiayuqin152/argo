@@ -978,6 +978,105 @@ func TestDebateReviewerRefusesInheritedWriteTools(t *testing.T) {
 	}
 }
 
+func (e *env) recordReviewerHome(command string) string {
+	bin := filepath.Dir(e.s.Exe)
+	cli := filepath.Join(bin, command)
+	writeExec(e.t, cli, "#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > \"$HOME/reviewer-home\"\nexec "+filepath.Join(bin, "fakecc")+" \"$@\"\n")
+	return cli
+}
+
+func TestDebateReviewerUsesLaunchHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := debateEnv(t)
+	cwd := filepath.Join(e.home, "project")
+	write(t, filepath.Join(cwd, "README.md"), "fixture")
+	ws := e.workspace(cwd)
+	_, man, fake := e.managedSide(ws, cwd)
+	fake.turn("实现", "完成")
+	e.recordReviewerHome("review-cc")
+	clean, writable := filepath.Join(e.home, "reader"), filepath.Join(e.home, "writer")
+	write(t, filepath.Join(clean, "settings.json"), `{"permissions":{"allow":["Read"]}}`)
+	write(t, filepath.Join(writable, "settings.json"), `{"permissions":{"allow":["Write(/fixture)"]}}`)
+	// The exact reviewer name is also the author's command. Matching the
+	// command first would check the wrong profile and home.
+	profile := func(home string) {
+		write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"),
+			`{"profiles":[{"name":"Fake CC","engine":"claude","command":"fakecc"},{"name":"fakecc","engine":"claude","command":"review-cc","native_home":"`+home+`"}]}`)
+	}
+	profile(clean)
+	d := e.startDebate(ws, map[string]any{"author": map[string]any{"run": man.ID}, "reviewer": "fakecc", "brief": debateBrief})
+	login := clean
+	e.s.LoginEnv = func() ([]string, error) { return []string{"CLAUDE_CONFIG_DIR=" + login}, nil }
+	for _, tc := range []struct{ name, declared, inherited string }{
+		{"profile", writable, clean},
+		{"login", "", writable},
+	} {
+		profile(tc.declared)
+		login = tc.inherited
+		w := e.do(http.MethodPost, e.debatePath(ws, d.ID)+"/confirm", map[string]any{}, bearer)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "有效权限不是只读") {
+			t.Fatalf("%s settings: %d %s", tc.name, w.Code, w.Body)
+		}
+		if cur := e.debate(ws, d.ID); cur.Reviewer.Run != "" || cur.Status != debate.StatusBriefReady {
+			t.Fatalf("%s refusal changed the debate: %+v", tc.name, cur)
+		}
+		if runs, err := store.List(); err != nil || len(runs) != 1 || runs[0].ID != man.ID {
+			t.Fatalf("%s refusal recorded runs: %+v, %v", tc.name, runs, err)
+		}
+	}
+	// A clean declaration overrides the writable login home for both the
+	// preflight and the process. Retrying the same confirmation is safe.
+	profile(clean)
+	e.confirmDebate(ws, d.ID)
+	reviewer := e.debate(ws, d.ID).Reviewer
+	m, err := store.Manifest(reviewer.Run)
+	if err != nil || m.NativeHome != clean || m.Autonomy != providers.AutonomyReadonly || !reviewer.ReadOnly {
+		t.Fatalf("reviewer manifest %+v, side %+v, err %v", m, reviewer, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(e.home, "reviewer-home")); err != nil || string(b) != clean {
+		t.Fatalf("reviewer home = %q, err %v, want %q", b, err, clean)
+	}
+}
+
+func TestReadonlyResumeUsesRecordedHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := debateEnv(t)
+	cwd := filepath.Join(e.home, "project")
+	write(t, filepath.Join(cwd, "README.md"), "fixture")
+	ws := e.workspace(cwd)
+	clean, writable := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(writable, "settings.json"), `{"permissions":{"allow":["Edit"]}}`)
+	e.s.LoginEnv = func() ([]string, error) { return []string{"CLAUDE_CONFIG_DIR=" + writable}, nil }
+	for _, command := range []string{"claude", "wrapper"} {
+		cli := e.recordReviewerHome(command)
+		m := model.Manifest{ID: store.NewID(), LaunchID: store.UUID(), CWD: cwd, WorkspaceID: ws,
+			NativeHome: clean, Resume: true, RootSessionID: store.UUID(), Autonomy: providers.AutonomyReadonly,
+			Profile: model.Profile{Name: command, Engine: "claude", Command: command, Path: cli}}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		info, err := e.s.LaunchAgent(m, cli, ws, cwd, "", 120, 24)
+		if command == "wrapper" {
+			// No declaration means the wrapper keeps the login environment.
+			if err == nil || !strings.Contains(err.Error(), "会话目录") {
+				t.Errorf("undeclared wrapper resumed in a different home: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitScreen(t, e, info.ID, "PSREADY")
+		if home, err := os.ReadFile(filepath.Join(e.home, "reviewer-home")); err != nil || string(home) != clean {
+			t.Errorf("native resume used unchecked home: %q, err %v", home, err)
+		}
+	}
+}
+
 func TestDebateReviewerWrapperHandovers(t *testing.T) {
 	if isolate(t) {
 		return

@@ -141,7 +141,7 @@ func (s *Server) launchHints(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if s.TPS != nil {
+	if s.TPS != nil && len(sessions) > 0 {
 		for _, src := range s.TPS.Sources(hintSpeedWindow) {
 			name := sessionProfile(src, sessions)
 			if name == "" {
@@ -161,7 +161,7 @@ func (s *Server) launchHints(w http.ResponseWriter, r *http.Request) {
 			h.Rate = float64(int(h.output/h.second*10+0.5)) / 10
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeConditionalJSON(w, r, out)
 }
 
 // cardLoad: live is a run whose CLI still runs (an upstream failure leaves
@@ -189,7 +189,7 @@ func sessionProfile(src tpsmeter.SourceStat, sessions map[string]string) string 
 
 func profileNames() map[string]string {
 	names := map[string]string{}
-	profiles, err := providers.Catalog()
+	profiles, err := providers.CachedCatalog()
 	if err != nil {
 		return names
 	}

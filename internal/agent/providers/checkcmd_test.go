@@ -11,9 +11,6 @@ import (
 	"loom/internal/agent/model"
 )
 
-// The cases diagnostic-parser.js's checkCommand agrees on
-// (vscode-ext/loom-bridge/test/diagnostics.test.js reads the same file), so
-// the rule exists once in spirit even though it is written twice.
 func TestCheckLabelSharedCases(t *testing.T) {
 	var cases struct{ Check, Other []string }
 	b, err := os.ReadFile(filepath.Join("testdata", "check-commands.json"))

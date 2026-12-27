@@ -12,7 +12,7 @@ import "sort"
 // documented as user-facing spelling.
 var NativeSubcommands = map[string][]string{
 	"worktree":  {"list", "check", "remove", "prune", "external", "scan-root", "show", "hide", "adopt", "release", "setup"},
-	"task":      {"start", "send", "events", "inbox", "ack", "answer", "check", "wait", "result", "status", "compare-reports", "diff", "read", "list", "board", "preflight", "review", "merge", "worktree", "race", "stop"},
+	"task":      {"start", "send", "events", "inbox", "ack", "answer", "check", "wait", "result", "status", "compare-reports", "diff", "read", "list", "du", "board", "preflight", "review", "merge", "worktree", "race", "stop"},
 	"task race": {"start", "status", "pick"},
 	"ledger":    {"list", "set", "split"},
 	"slot":      {"run", "list"},
@@ -44,8 +44,8 @@ var NativeCapabilities = map[string]map[string]Capability{
 	},
 	"task": {
 		"events": Read, "wait": Read, "result": Read, "status": Read, "diff": Read,
-		"compare-reports": Read,
-		"read":            Read, "list": Read, "inbox": Read, "board": Read, "preflight": Read, "review": Read,
+		"compare-reports": Read, "du": Read,
+		"read": Read, "list": Read, "inbox": Read, "board": Read, "preflight": Read, "review": Read,
 		"send": WriteOwnWS, "ack": WriteOwnWS, "answer": WriteOwnWS, "check": WriteOwnWS, "stop": WriteOwnWS,
 		"start": WriteGlobal, "merge": WriteGlobal,
 		"worktree": Destructive, "race": WriteGlobal,
@@ -92,13 +92,17 @@ func Suggest(typed string, known []string) string {
 	if typed == "" {
 		return ""
 	}
-	limit := 2
-	if n := len(typed) / 3; n > limit {
-		limit = n
+	runeLen := len([]rune(typed))
+	limit := 1
+	if runeLen > 4 {
+		limit = 2
+		if n := runeLen / 3; n > limit {
+			limit = n
+		}
 	}
 	best, bestDist := "", limit+1
 	for _, candidate := range known {
-		d := levenshtein(typed, candidate)
+		d := damerauLevenshtein(typed, candidate)
 		if d < bestDist || d == bestDist && candidate < best {
 			best, bestDist = candidate, d
 		}
@@ -126,8 +130,9 @@ func SortedSubcommands(group string) []string {
 	return out
 }
 
-// levenshtein computes the edit distance with two rolling rows.
-func levenshtein(a, b string) int {
+// damerauLevenshtein computes optimal string alignment edit distance (counting
+// single-character insertions, deletions, substitutions, and adjacent transpositions).
+func damerauLevenshtein(a, b string) int {
 	ra, rb := []rune(a), []rune(b)
 	if len(ra) == 0 {
 		return len(rb)
@@ -135,21 +140,28 @@ func levenshtein(a, b string) int {
 	if len(rb) == 0 {
 		return len(ra)
 	}
+	prev2 := make([]int, len(rb)+1)
 	prev := make([]int, len(rb)+1)
-	next := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
 	for j := range prev {
 		prev[j] = j
 	}
 	for i := 1; i <= len(ra); i++ {
-		next[0] = i
+		curr[0] = i
 		for j := 1; j <= len(rb); j++ {
 			cost := 1
 			if ra[i-1] == rb[j-1] {
 				cost = 0
 			}
-			next[j] = min3(next[j-1]+1, prev[j]+1, prev[j-1]+cost)
+			d := min3(curr[j-1]+1, prev[j]+1, prev[j-1]+cost)
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				if tr := prev2[j-2] + 1; tr < d {
+					d = tr
+				}
+			}
+			curr[j] = d
 		}
-		prev, next = next, prev
+		prev2, prev, curr = prev, curr, prev2
 	}
 	return prev[len(rb)]
 }

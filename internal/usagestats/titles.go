@@ -50,6 +50,9 @@ type titleCache struct {
 	// gen counts recorded lookups; a save clears only what it wrote, so a
 	// name recorded during the write stays dirty (BG233-01).
 	gen uint64
+	// rev changes whenever entries are loaded from disk, merged, or resolved,
+	// so callers caching derived summaries know when names may differ.
+	rev uint64
 	// lastErr is the last failed write, logged once (BG221-01).
 	lastErr string
 	write   func(path string, b []byte) error // writePrivate; tests slow it
@@ -96,6 +99,19 @@ func transcriptKey(path string) titleEntry {
 
 func (k titleEntry) same(o titleEntry) bool {
 	return k.Path == o.Path && k.Size == o.Size && k.MTimeNS == o.MTimeNS
+}
+
+// revision reports the current title-cache state generation after syncing
+// with disk. Callers include it in derived-summary cache keys.
+func (c *titleCache) revision() uint64 {
+	if c == nil || c.src == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loadLocked()
+	c.syncLocked()
+	return c.rev
 }
 
 // sync refreshes the title cache from disk once before a batch of lookups.
@@ -202,6 +218,7 @@ func (c *titleCache) work() {
 		e.Title = title
 		c.entries[job.run] = e
 		c.gen++
+		c.rev++
 		c.fresh[job.run] = c.gen
 		delete(c.pending, job.run)
 		c.dirty = true
@@ -222,6 +239,7 @@ func (c *titleCache) loadLocked() {
 	}
 	c.loaded = true
 	c.entries, c.stamp = readTitles(c.file)
+	c.rev++
 }
 
 // syncLocked reads the file again when another process changed it since
@@ -243,6 +261,7 @@ func (c *titleCache) mergeFileLocked() {
 		}
 	}
 	c.entries, c.stamp = entries, stamp
+	c.rev++
 }
 
 type fileStamp struct {

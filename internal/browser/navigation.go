@@ -48,12 +48,14 @@ func CallTimeout(p Params) (time.Duration, error) {
 	}
 }
 
-// NavigationCallTimeout budgets a single explicit navigation wait for the local
-// control transport. Grant waiting precedes the host's command deadline, and a
-// final five seconds lets its reply cross the control socket. A zero duration
-// keeps the existing control default, including batch's ten-minute total limit.
+// NavigationCallTimeout budgets a single explicit navigation wait, or an
+// explicit timeout on eval/snapshot/find/type/scroll/screenshot/pdf/upload,
+// for the local control transport. Grant waiting precedes the host's command
+// deadline, and a final five seconds lets its reply cross the control socket.
+// A zero duration keeps the existing control default, including batch's
+// ten-minute total limit.
 func NavigationCallTimeout(p Params) (time.Duration, error) {
-	if p.Op != "open" && !navigates(p.Op) {
+	if p.Op != "open" && !navigates(p.Op) && !timeoutOps[p.Op] {
 		return 0, nil
 	}
 	a, err := checkArgs(p.Op, ops[p.Op], p.Args)

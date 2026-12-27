@@ -40,6 +40,7 @@ export class TermFlow {
     this.unacked = 0;      // processed bytes not acknowledged yet
     this.epoch = 0;        // bumps on every snapshot: callbacks of older writes do not ack
     this.screenEpoch = 0;  // only a fresh screen invalidates queued geometry; resume retains its bytes
+    this.streamEpoch = ''; // ptyd terminal stream incarnation ('legacy' when omitted by older ptyd)
     this.replayEnd = 0;
     this.sizes = [];
     this.outputEndSupported = false;
@@ -51,6 +52,7 @@ export class TermFlow {
   }
   // since=… for the next attach, or null
   since() { return this.screen && !this.outputFailure && this.offset >= 0 ? this.offset : null; }
+  sinceEpoch() { return this.since() !== null ? (this.streamEpoch || 'legacy') : null; }
   // A connection opened; its snapshot decides between resume and reset.
   open() {
     this.replay = null; this.prefixLeft = 0; this.unacked = 0; this.epoch++;
@@ -76,7 +78,9 @@ export class TermFlow {
       this.fail('invalid-boundary');
       return true;
     }
-    if (m?.resume && this.screen && offset === this.offset) {
+    const nextStreamEpoch = typeof m?.streamEpoch === 'string' && m.streamEpoch ? m.streamEpoch : 'legacy';
+    const sameStreamEpoch = !this.streamEpoch || nextStreamEpoch === this.streamEpoch;
+    if (m?.resume && sameStreamEpoch && this.screen && offset === this.offset) {
       this.stats.resumes++;
     } else {
       this.screenEpoch++;
@@ -87,6 +91,7 @@ export class TermFlow {
         this.io.reset(); this.stats.resets++; this.screen = false;
       }
     }
+    this.streamEpoch = nextStreamEpoch;
     // A legacy attachment cannot confirm the retained completion contract.
     // It keeps its published sizing path; a failed screen still needs fresh replay.
     if (!this.outputEndSupported) { this.finalOffset = null; this.ended = false; }
@@ -176,9 +181,10 @@ export class TermFlow {
     this.screen = true;
     this.stats.writes++;
     const epoch = this.epoch;
+    const len = b.length;
     this.io.write(b, () => {
       if (epoch !== this.epoch) return;
-      if (ack) this.ackNow(b.length);
+      if (ack) this.ackNow(len);
       done?.();
     });
   }

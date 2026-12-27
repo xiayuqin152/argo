@@ -537,6 +537,138 @@ func TestRunStateCachesRuntimeAndStatuslineByStatStamp(t *testing.T) {
 	}
 }
 
+func TestClaudeStatuslineDoesNotLeakAcrossSessionSwitch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	claudeHome := filepath.Join(home, ".claude")
+	workdir := filepath.Join(home, "repo")
+	if err := os.MkdirAll(workdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	s1Path := ClaudeTranscriptPath(claudeHome, workdir, "S1")
+	s2Path := ClaudeTranscriptPath(claudeHome, workdir, "S2")
+	s3Path := ClaudeTranscriptPath(claudeHome, workdir, "S3")
+	if err := os.MkdirAll(filepath.Dir(s1Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-time.Minute)
+	t0 := now.Add(-10 * time.Minute)
+	writeTranscript := func(path, sid string, at time.Time, modelName string, input int) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"type": "assistant", "sessionId": sid, "uuid": "a-" + sid,
+			"timestamp": at.Format(time.RFC3339),
+			"message": map[string]any{
+				"id": "m-" + sid, "role": "assistant", "model": modelName, "stop_reason": "end_turn",
+				"usage":   map[string]any{"input_tokens": input},
+				"content": []any{map[string]any{"type": "text", "text": "done"}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTranscript(s1Path, "S1", t1, "claude-opus-4-6", 180000)
+	writeTranscript(s2Path, "S2", t0, "claude-sonnet-4-6", 12000)
+
+	m := model.Manifest{
+		Version: 1, ID: "statusline-switch-run", LaunchID: "L1",
+		RootSessionID: "S1", CWD: workdir, NativeHome: claudeHome,
+		Profile: model.Profile{Engine: "claude"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	s1Status := usage.Status{
+		Received: t1, SessionID: "S1",
+		Context: 180000, Window: 200000, Model: "claude-opus-4-6",
+		Cache:  &usage.Cache{Warm: true, Observed: true, HitRatio: 0.85, ExpiresAt: now.Add(time.Hour)},
+		Limits: []usage.Limit{{Kind: "five_hour", Percent: 65, ResetsAt: now.Add(time.Hour)}},
+	}
+	if err := store.Write(m.ID, usage.StatusFile, s1Status); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm both Loader and direct runState stat cache while bound to S1.
+	var st runState
+	var uS1 model.Usage
+	st.applyStatuslineCached(m, &uS1, now)
+	if uS1.Context != 180000 || uS1.Window != 200000 || uS1.Model != "claude-opus-4-6" || uS1.Cache == nil || !st.statuslineCache.valid {
+		t.Fatalf("S1 cached statusline = %+v valid=%v", uS1, st.statuslineCache.valid)
+	}
+	var loader Loader
+	snap1 := loader.Load(m)
+	if u := snap1.Agents[0].Usage; u.Context != 180000 || u.Window != 200000 || u.Model != "claude-opus-4-6" || u.Cache == nil {
+		t.Fatalf("S1 Loader.Load usage = %+v", u)
+	}
+
+	// /clear to a fresh session S3 (no transcript yet); statusline.json still belongs to S1.
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "S3", Transcript: s3Path}); err != nil {
+		t.Fatal(err)
+	}
+	// Stat-cache hit path on st must skip S1's cached statusline.
+	var uClearCached model.Usage
+	st.applyStatuslineCached(m, &uClearCached, now)
+	if uClearCached.Context != 0 || uClearCached.Window != 0 || uClearCached.Model != "" || uClearCached.Cache != nil || len(uClearCached.Limits) != 0 {
+		t.Fatalf("cached applyStatuslineCached leaked S1 across /clear: %+v", uClearCached)
+	}
+	// Both warm Loader and fresh Loader (disk-read path) must stay empty.
+	for name, snap := range map[string]model.Snapshot{"warm": loader.Load(m), "fresh": Load(m)} {
+		if u := snap.Agents[0].Usage; u.Context != 0 || u.Window != 0 || u.Model != "" || u.Source != "" || u.Cache != nil || len(u.Limits) != 0 {
+			t.Fatalf("%s Loader.Load leaked S1 across /clear: %+v", name, u)
+		}
+	}
+
+	// /resume to an older session S2 whose last native record (t0) predates S1's statusline (t1).
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "S2", Transcript: s2Path}); err != nil {
+		t.Fatal(err)
+	}
+	for name, snap := range map[string]model.Snapshot{"warm": loader.Load(m), "fresh": Load(m)} {
+		u := snap.Agents[0].Usage
+		if u.Context != 12000 || u.Model != "claude-sonnet-4-6" || u.Window != 0 || u.Source != "" || u.Cache != nil || len(u.Limits) != 0 || !u.At.Equal(t0) {
+			t.Fatalf("%s Loader.Load leaked S1 across /resume: %+v", name, u)
+		}
+	}
+
+	// Frozen ended run keeps checking against its frozen root session ID.
+	frozen := runState{
+		nativeFrozen: true,
+		claude:       &claudeSession{root: model.Agent{ID: "S2"}},
+	}
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "S1", Transcript: s1Path}); err != nil {
+		t.Fatal(err)
+	}
+	var uFrozen model.Usage
+	frozen.applyStatuslineCached(m, &uFrozen, now)
+	if uFrozen.Context != 0 || uFrozen.Model != "" || uFrozen.Cache != nil {
+		t.Fatalf("frozen run applied foreign S1 statusline: %+v", uFrozen)
+	}
+
+	// Once S2 writes its own statusline.json, Loader.Load merges S2's snapshot.
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "S2", Transcript: s2Path}); err != nil {
+		t.Fatal(err)
+	}
+	s2Status := usage.Status{
+		Received: now, SessionID: "S2",
+		Context: 15000, Window: 200000, Model: "claude-sonnet-4-6",
+		Cache: &usage.Cache{Warm: true, Observed: true, ExpiresAt: now.Add(time.Hour)},
+	}
+	if err := store.Write(m.ID, usage.StatusFile, s2Status); err != nil {
+		t.Fatal(err)
+	}
+	snapS2 := loader.Load(m)
+	if u := snapS2.Agents[0].Usage; u.Context != 15000 || u.Window != 200000 || u.Model != "claude-sonnet-4-6" || u.Source != "statusline" || u.Cache == nil {
+		t.Fatalf("S2 own statusline not applied: %+v", u)
+	}
+}
+
 func TestClaudeApplyWireMatchesApplyRecordEquivalence(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

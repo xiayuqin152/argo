@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -110,17 +111,11 @@ const managedAutomaticInputUnavailable = "输入框里有内容或不在空闲�
 // heldContinue is why an automatic 「继续」 was not typed (BG79-01).
 const heldContinue = "Agent 被打断后在等你，没有自动续跑"
 
-// resumeScreen is the terminal's screen, replaceable in tests.
-var resumeScreen = func(s *Server, id string) (ptyd.Screen, error) { return s.PTY.Screen(id) }
+// The terminal lookup is replaceable in tests.
+var resumeTerminal = (*Server).agentViewTerminal
 
-// repaintTerminal sends a non-destructive same-size SIGWINCH to a live terminal,
-// replaceable in tests.
-var repaintTerminal = func(s *Server, id string) error {
-	if s == nil || s.PTY == nil {
-		return nil
-	}
-	return s.PTY.Repaint(id)
-}
+// Tests can substitute the terminal's same-size SIGWINCH.
+var repaintTerminal func(*Server, string) error
 
 var (
 	repaintSettleMax = 200 * time.Millisecond
@@ -150,31 +145,43 @@ func screensEqual(a, b ptyd.Screen) bool {
 }
 
 // repaintAndRescreen triggers at most one rate-limited non-destructive SIGWINCH
-// repaint on a live, unblocked terminal and polls resumeScreen until the screen
+// repaint on a live, unblocked terminal and polls until the screen
 // changes (plus one short settle tick) or repaintSettleMax elapses.
 func (s *Server) repaintAndRescreen(id string, before ptyd.Screen) (ptyd.Screen, bool) {
+	return s.repaintAndRescreenContext(context.Background(), id, before)
+}
+
+func (s *Server) repaintAndRescreenContext(ctx context.Context, id string, before ptyd.Screen) (ptyd.Screen, bool) {
 	if s == nil || s.PTY == nil || id == "" {
 		return before, false
 	}
-	info, err := s.PTY.Get(id)
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil || !info.Alive || info.AwaitingViewer || info.StartupTrust == ptyd.TrustPending {
 		return before, false
 	}
 	if !s.terminalObservations.tryClaimRepaintScreen(id, before, time.Now(), repaintCooldown) {
 		return before, false
 	}
-	if err := repaintTerminal(s, id); err != nil {
+	if repaintTerminal != nil {
+		err = repaintTerminal(s, id)
+	} else {
+		err = s.PTY.RepaintContext(ctx, id)
+	}
+	if err != nil {
 		return before, false
 	}
+	var closed <-chan struct{}
+	if s.ctx != nil {
+		closed = s.ctx.Done()
+	}
 	sleepStep := func(d time.Duration) bool {
-		if d <= 0 {
+		select {
+		case <-ctx.Done():
+		case <-closed:
+		case <-time.After(d):
 			return true
 		}
-		if s.ctx == nil {
-			time.Sleep(d)
-			return true
-		}
-		return s.sleep(d)
+		return false
 	}
 	deadline := time.Now().Add(repaintSettleMax)
 	fresh := before
@@ -184,28 +191,29 @@ func (s *Server) repaintAndRescreen(id string, before ptyd.Screen) (ptyd.Screen,
 			step = rem
 		}
 		if step > 0 && !sleepStep(step) {
-			s.terminalObservations.noteRepaintScreen(id, fresh)
-			return fresh, !screensEqual(fresh, before)
+			return before, false
 		}
-		sc, serr := resumeScreen(s, id)
+		sc, serr := s.screenContext(ctx, id)
 		if serr == nil {
 			fresh = sc
 			if !screensEqual(sc, before) {
 				if rem := time.Until(deadline); rem > 0 {
-					if sleepStep(min(25*time.Millisecond, rem)) {
-						if sc2, serr2 := resumeScreen(s, id); serr2 == nil {
-							fresh = sc2
-						}
+					if !sleepStep(min(25*time.Millisecond, rem)) {
+						return before, false
+					}
+					if sc2, serr2 := s.screenContext(ctx, id); serr2 == nil {
+						fresh = sc2
 					}
 				}
-				s.terminalObservations.noteLiveScreen(id, fresh)
-				s.terminalObservations.noteRepaintScreen(id, fresh)
-				return fresh, true
+				break
 			}
 		}
 		if !time.Now().Before(deadline) {
 			break
 		}
+	}
+	if ctx.Err() != nil {
+		return before, false
 	}
 	s.terminalObservations.noteLiveScreen(id, fresh)
 	s.terminalObservations.noteRepaintScreen(id, fresh)
@@ -215,11 +223,15 @@ func (s *Server) repaintAndRescreen(id string, before ptyd.Screen) (ptyd.Screen,
 // composerIdle reports that the run's CLI is at an empty prompt, so 「继续」
 // would be a new instruction and not part of a draft or an answer.
 func (s *Server) composerIdle(id string, p model.Profile) bool {
+	return s.composerIdleContext(context.Background(), id, p)
+}
+
+func (s *Server) composerIdleContext(ctx context.Context, id string, p model.Profile) bool {
 	kind := providers.ComposerKind(p)
 	if kind == "" {
 		return false
 	}
-	screen, err := resumeScreen(s, id)
+	screen, err := s.screenContext(ctx, id)
 	if err != nil {
 		return false
 	}
@@ -227,7 +239,7 @@ func (s *Server) composerIdle(id string, p model.Profile) bool {
 		return providers.ComposerIdle(kind, screen.Lines, screen.CursorX, screen.CursorY)
 	}
 	if screenNeedsRepaint(kind, screen) {
-		if fresh, ok := s.repaintAndRescreen(id, screen); ok {
+		if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
 			screen = fresh
 		}
 	}
@@ -267,6 +279,18 @@ var resumeDeliver = func(s *Server, run, text string, auto bool) (DeliverResult,
 // errResumeQueued is a resume Deliver kept in the run's queue instead of
 // writing it (a failed native Codex call): not delivered, not consumed.
 var errResumeQueued = errors.New("续跑没有写入，已留在排队消息里")
+
+// A phone Stop can land while the terminal is being checked. Read the
+// appended records before an automatic claim drains the queue or types.
+func (h *agentHub) stoppedDuringResume(e *agentRun) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.manifest.Profile.Engine != "claude" {
+		return false
+	}
+	h.refreshFreshLocked(e)
+	return e.snap.Agents[0].AutoContinueHeld
+}
 
 // autoContinue types one automatic prompt (FT50-01) with write. The record
 // goes first, so the CLI's user turn for it can never be read without it and
@@ -309,7 +333,7 @@ func (s *Server) agentResume(w http.ResponseWriter, r *http.Request) {
 // Both live in the run's attention.json. A write that did not happen is not
 // consumed, so it can be retried after the cooldown.
 func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error) {
-	info, err := s.agentViewTerminal(run)
+	info, err := resumeTerminal(s, run)
 	if err != nil {
 		return resumeResult{}, err
 	}
@@ -352,6 +376,10 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		e.mu.Unlock()
 		return resumeResult{Reason: "duplicate", Error: id}, nil
 	}
+	if body.Auto && e.snap.Agents[0].AutoContinueHeld {
+		e.mu.Unlock()
+		return resumeResult{Reason: "held", Error: id, Message: heldContinue}, nil
+	}
 	if d := decideResume(e.marks.Resume, result.Upstream, result.Quota, result.ResetsAt, e.marks.AutoResumeCount, e.marks.AutoResumeAt, id, now, body.Auto); !d.send {
 		e.mu.Unlock()
 		msg := ""
@@ -368,8 +396,13 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 		}
 		return resumeResult{Reason: d.reason, Error: id, RetryAfterMS: d.retryAfter.Milliseconds(), Message: msg}, nil
 	}
-	profile := e.manifest.Profile
-	session := providers.BindExplicit(e.manifest).SessionID
+	manifest := e.manifest
+	if queueLaunchChanged(info, manifest) {
+		e.mu.Unlock()
+		return resumeResult{Reason: "stale", Error: id, Message: "Agent 已重新启动"}, nil
+	}
+	profile := manifest.Profile
+	session := providers.BindExplicit(manifest).SessionID
 	rev := shortRevision(e.snap.Revision)
 	var text string
 	if len(e.snap.Agents) > 0 {
@@ -391,15 +424,18 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 	if body.Auto {
 		// Before reading the screen: a run 「打断」 stopped is not continued (BG79-01).
 		held, err := s.queue.held(run)
-		if err != nil || held {
-			if err != nil {
-				return resumeResult{Reason: "failed", Error: id, Message: heldUnknown(err)}, nil
-			}
+		if err != nil {
+			return resumeResult{Reason: "failed", Error: id, Message: heldUnknown(err)}, nil
+		}
+		if held {
 			return resumeResult{Reason: "held", Error: id, Message: heldContinue}, nil
 		}
-	}
-	if body.Auto && (s.pageDraftHold(info.ID) != "" || !s.composerIdle(info.ID, profile)) {
-		return resumeResult{Reason: "needs-you", Error: id, Message: managedAutomaticInputUnavailable}, nil
+		if s.pageDraftHold(info.ID) != "" || !s.composerIdle(info.ID, profile) {
+			return resumeResult{Reason: "needs-you", Error: id, Message: managedAutomaticInputUnavailable}, nil
+		}
+		if s.agents.stoppedDuringResume(e) {
+			return resumeResult{Reason: "held", Error: id, Message: heldContinue}, nil
+		}
 	}
 	if body.daemon {
 		// The terminal, transcript and screen reads above may have waited
@@ -432,7 +468,7 @@ func (s *Server) claimResume(run string, body resumeClaim) (resumeResult, error)
 			return resumeResult{}, err
 		}
 		q.mu.Lock()
-		t := target{run: run, info: info, view: state.View{State: result.State, StateStartedAt: result.At}, rev: rev, engine: profile.Engine, session: session}
+		t := target{run: run, info: info, manifest: manifest, view: state.View{State: result.State, StateStartedAt: result.At}, rev: rev, engine: profile.Engine, session: session}
 		if noHooks(profile.Engine) {
 			t.prompt = providers.ComposerKind(profile)
 			t.name = firstText(profile.Name, profile.Command)
@@ -537,8 +573,11 @@ func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error
 	changed := false
 	var err error
 	for {
-		i := nextLive(q.doc.Items) // parked messages (BG68-01) wait for the user
+		i, hold := s.queue.nextAutomatic(q, t)
 		if i < 0 {
+			if hold != "" {
+				err = errHeld{hold}
+			}
 			break
 		}
 		it := q.doc.Items[i]
@@ -546,41 +585,36 @@ func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error
 			err = errHeld{pastedHold}
 			break
 		}
-		if it.Native == nil && it.DeliveryUnknown == "" {
-			var handled, nChanged bool
-			handled, nChanged, err = s.queue.nativeDeliver(t.run, q, t, it)
-			if nChanged {
+		var handled, nChanged bool
+		handled, nChanged, err = s.queue.nativeDeliver(t.run, q, t, it)
+		if nChanged {
+			changed = true
+		}
+		if errors.Is(err, errWakeOrigin) {
+			// Pre-delivery session mismatch (isNotSent) was already rolled back
+			// and must keep the queued item for a later recovery; only a
+			// post-handoff mismatch discards it.
+			if !isNotSent(err) {
 				changed = true
-			}
-			if errors.Is(err, errWakeOrigin) {
-				// Pre-delivery session mismatch (isNotSent) was already rolled back
-				// and must keep the queued item for a later recovery; only a
-				// post-handoff mismatch discards it.
-				if !isNotSent(err) {
-					changed = true
-					if derr := s.queue.discardSession(t.run, q, it, err); derr != nil {
-						err = errors.Join(err, derr)
-					}
+				if derr := s.queue.discardSession(t.run, q, it, err); derr != nil {
+					err = errors.Join(err, derr)
 				}
+			}
+			break
+		}
+		if err != nil {
+			break
+		}
+		if handled {
+			i = indexOf(q.doc.Items, it.ID)
+			if i < 0 || !q.doc.Items[i].nativeAccepted() {
+				err = errHeld{q.nativeUnknownHold()}
 				break
 			}
-			if err != nil {
-				break
-			}
-			if handled {
-				i = indexOf(q.doc.Items, it.ID)
-				if i < 0 || !q.doc.Items[i].nativeAccepted() {
-					err = errHeld{q.nativeUnknownHold()}
-					break
-				}
-				// Accepted is only an input handoff. Keep the read-only row and
-				// do not add a PTY send receipt or claim a native turn finished.
-				n++
-				if it.Submit {
-					break
-				}
-				continue
-			}
+			// Accepted is only an input handoff. Keep the read-only row and
+			// do not add a PTY send receipt or claim a native turn finished.
+			n++
+			break
 		}
 		notice := q.doc.Notice
 		if err = s.queue.write(q, t, it); err != nil {
@@ -615,13 +649,11 @@ func (s *Server) resumeWithQueueTracked(q *runQueue, t target) (int, bool, error
 			}
 			var noEnter errNoEnter
 			if errors.As(err, &noEnter) {
+				// Consume the automatic resume claim once the paste reached
+				// the CLI, even though the message itself still lacks Enter.
 				changed = true
 				n++
 				err = q.completePTY(t.run, it, false, noEnter.msg)
-				if err != nil || it.Submit {
-					break
-				}
-				continue
 			}
 			break
 		}
@@ -708,7 +740,7 @@ func (h *agentHub) settleAutoResume(run string, st state.State) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.marks.AutoResumeCount == 0 {
+	if e.marksErr != nil || e.marks.AutoResumeCount == 0 {
 		return
 	}
 	if st == state.Working && !madeProgressSince(e.snap, st, e.marks.AutoResumeAt) {
@@ -742,20 +774,6 @@ func sameManifestReload(a, b model.Manifest) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// rebuildEntry parses m's full transcript on a fresh Loader without holding
-// e.mu (or any run lock), then installs the new Loader, snapshot, and paired
-// task metadata together when e.manifest still matches m.
-func (h *agentHub) rebuildEntry(e *agentRun, m model.Manifest) {
-	l := h.teams.Loader()
-	snap := (*wholeLoad.Load())(l, m)
-	now := time.Now()
-	e.mu.Lock()
-	if sameManifestReload(e.manifest, m) {
-		e.loader, e.snap, e.metadata, e.loadedAt = l, snap, l.TaskMetadata(), now
-	}
-	e.mu.Unlock()
-}
-
 // refreshFreshLocked refreshes e's snapshot and paired task metadata directly
 // from disk; e.mu is held on entry and on return. When the transcript was
 // replaced, truncated, or rebound (Refresh returns false), it releases e.mu,
@@ -765,7 +783,8 @@ func (h *agentHub) refreshFreshLocked(e *agentRun) time.Time {
 	for range 3 {
 		now := time.Now()
 		if snap, ok := e.loader.Refresh(e.manifest); ok {
-			e.snap, e.metadata, e.loadedAt = snap, e.loader.TaskMetadata(), now
+			h.installSnapshot(e, snap)
+			e.loadedAt = now
 			return now
 		}
 		m := e.manifest
@@ -776,12 +795,14 @@ func (h *agentHub) refreshFreshLocked(e *agentRun) time.Time {
 		if sameManifestReload(e.manifest, m) {
 			now = time.Now()
 			if refreshed, ok := l.Refresh(e.manifest); ok {
-				e.loader, e.snap, e.metadata, e.loadedAt = l, refreshed, l.TaskMetadata(), now
+				e.loader, e.loadedAt = l, now
+				h.installSnapshot(e, refreshed)
 				return now
 			}
 		}
 	}
 	now := time.Now()
-	e.snap, e.metadata, e.loadedAt = e.loader.Load(e.manifest), e.loader.TaskMetadata(), now
+	h.installSnapshot(e, e.loader.Load(e.manifest))
+	e.loadedAt = now
 	return now
 }

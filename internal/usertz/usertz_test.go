@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,4 +201,164 @@ func TestWriteFailureKeepsTheOldZoneAndRetries(t *testing.T) {
 	if z.Name() != "Asia/Kolkata" {
 		t.Fatalf("retry: %+v", z.Info())
 	}
+}
+
+// Regression tests for usertz-onchange-out-of-order-desyncs-usagestats:
+// verifies OnChange callbacks execute synchronously in state order without
+// holding z.mu (preventing digest.Relocate deadlocks), wait for in-flight
+// notifications on same-value SetManual, handle A->B->A oscillation and IANA
+// aliases, and converge under concurrent stress.
+func TestConcurrentOnChangeOrderingAndConvergence(t *testing.T) {
+	t.Run("callback reads Zone without deadlock, same-value SetManual waits, and A->B->A converges", func(t *testing.T) {
+		z, err := Open(filepath.Join(t.TempDir(), "timezone.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.SetManual("Asia/Shanghai"); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu       sync.Mutex
+			history  []string
+			enteredB = make(chan struct{})
+			releaseB = make(chan struct{})
+			onceB    sync.Once
+		)
+		z.OnChange(func(name string, loc *time.Location) {
+			// Simulate digest.Relocate() calling z.Location()/z.Name()/z.Info() from inside OnChange.
+			_ = z.Location()
+			_ = z.Name()
+			_ = z.Info()
+			if name == "UTC" {
+				onceB.Do(func() {
+					close(enteredB)
+					<-releaseB
+				})
+			}
+			mu.Lock()
+			history = append(history, name+"="+loc.String())
+			mu.Unlock()
+		})
+
+		// Start A ("Asia/Shanghai") -> B ("UTC") and pause inside B's callback.
+		done1 := make(chan error, 1)
+		go func() {
+			_, err := z.SetManual("UTC")
+			done1 <- err
+		}()
+		select {
+		case <-enteredB:
+		case <-time.After(5 * time.Second):
+			t.Fatal("OnChange for UTC never entered")
+		}
+
+		// Same-value SetManual("UTC") must block until the in-flight UTC callback completes.
+		doneSame := make(chan error, 1)
+		go func() {
+			_, err := z.SetManual("UTC")
+			doneSame <- err
+		}()
+		select {
+		case <-doneSame:
+			t.Fatal("same-value SetManual returned while earlier OnChange was still in flight")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Switch B ("UTC") -> A ("Asia/Shanghai") while B's callback is still in flight.
+		doneBack := make(chan error, 1)
+		go func() {
+			_, err := z.SetManual("Asia/Shanghai")
+			doneBack <- err
+		}()
+		// Ensure z.Name() updated without blocking on notifyMu.
+		deadline := time.Now().Add(2 * time.Second)
+		for z.Name() != "Asia/Shanghai" {
+			if time.Now().After(deadline) {
+				t.Fatalf("z.Name() = %q, want Asia/Shanghai while B callback held notifyMu", z.Name())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		close(releaseB)
+		for _, ch := range []chan error{done1, doneSame, doneBack} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("SetManual did not complete after releasing callback")
+			}
+		}
+
+		mu.Lock()
+		got := append([]string(nil), history...)
+		mu.Unlock()
+		want := "UTC=UTC,Asia/Shanghai=Asia/Shanghai"
+		if strings.Join(got, ",") != want {
+			t.Fatalf("history = %v, want %s", got, want)
+		}
+
+		// Alias switch (Asia/Shanghai -> PRC) must still fire OnChange by name.
+		if _, err := z.SetManual("PRC"); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		last := history[len(history)-1]
+		mu.Unlock()
+		if last != "PRC=PRC" {
+			t.Fatalf("alias switch last callback = %q, want PRC=PRC", last)
+		}
+	})
+
+	t.Run("concurrent Observe and SetManual stress always converges", func(t *testing.T) {
+		z, err := Open(filepath.Join(t.TempDir(), "timezone.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var (
+			mu   sync.Mutex
+			last = z.Name()
+		)
+		z.OnChange(func(name string, loc *time.Location) {
+			// Exercise concurrent read under callback + brief jitter to expose races.
+			_ = z.Location()
+			time.Sleep(time.Millisecond)
+			mu.Lock()
+			last = name
+			mu.Unlock()
+		})
+
+		zones := []string{"UTC", "America/New_York", "Asia/Tokyo", "Europe/London", "Asia/Shanghai"}
+		var wg sync.WaitGroup
+		for g := range 6 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := range 25 {
+					tz := zones[(id+i)%len(zones)]
+					if (id+i)%2 == 0 {
+						z.Observe(tz)
+					} else if i%5 == 0 {
+						if _, err := z.SetManual(""); err != nil {
+							t.Errorf("SetManual clear: %v", err)
+						}
+					} else {
+						if _, err := z.SetManual(tz); err != nil {
+							t.Errorf("SetManual(%s): %v", tz, err)
+						}
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		mu.Lock()
+		gotLast := last
+		mu.Unlock()
+		if want := z.Name(); gotLast != want {
+			t.Fatalf("last OnChange zone = %q, z.Name() = %q (desynced)", gotLast, want)
+		}
+	})
 }

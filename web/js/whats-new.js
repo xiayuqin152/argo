@@ -17,17 +17,6 @@ export const marks = createNewMarks({
   },
 });
 
-// Built-in features of this line, with the day they shipped. Optional modules
-// add their own (marks.add) so core code names none of them.
-marks.add([
-  { id: 'cmd:newLeader', since: '2026-11-05' },
-  { id: 'cmd:taskAddRepo', since: '2026-11-05' },
-  { id: 'cmd:retireTask', since: '2026-11-05' },
-  { id: 'cmd:activeSessions', since: '2026-11-05' },
-  { id: 'set:resume', since: '2026-11-05' },
-  { id: 'set:network', since: '2026-11-05' },
-]);
-
 onCommandRun((id) => marks.used('cmd:' + id));
 
 export const newDot = (id) => (marks.isNew(id) ? h('span.new-dot', { title: '新功能：用过一次后不再显示' }, '新') : null);

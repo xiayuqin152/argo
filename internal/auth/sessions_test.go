@@ -192,7 +192,7 @@ func TestTokenLinkKeepsALiveSessionAndHandsItsKey(t *testing.T) {
 	if w.Code != http.StatusSeeOther || len(w.Result().Cookies()) != 0 || guardSessions.Len() != n {
 		t.Fatalf("reload with a live session: %d %v, %d sessions (was %d)", w.Code, w.Result().Cookies(), guardSessions.Len(), n)
 	}
-	if loc := w.Header().Get("Location"); loc != "/?ws=a#loom-key="+guardSessions.PageKey(id)+"&loom-editor="+guardSessions.EditorKey(id) {
+	if loc := w.Header().Get("Location"); loc != "/?ws=a#loom-key="+guardSessions.PageKey(id) {
 		t.Fatalf("Location %q", loc)
 	}
 }
@@ -323,9 +323,9 @@ func TestSessionsRestartWarmCacheAndChmodRevokeRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPage, wantEditor, wantMedia := a.PageKey(id), a.EditorKey(id), a.MediaKey(id)
-	if wantMedia == "" || wantMedia == wantPage || wantMedia == wantEditor || wantMedia == id {
-		t.Fatalf("media key not distinct: page=%q editor=%q media=%q", wantPage, wantEditor, wantMedia)
+	wantPage, wantMedia := a.PageKey(id), a.MediaKey(id)
+	if wantMedia == "" || wantMedia == wantPage || wantMedia == id {
+		t.Fatalf("media key not distinct: page=%q media=%q", wantPage, wantMedia)
 	}
 
 	// Simulate daemon restart: fresh Sessions has an empty cache.
@@ -364,12 +364,12 @@ func TestSessionsRestartWarmCacheAndChmodRevokeRecovery(t *testing.T) {
 	if !warmed {
 		t.Fatal("Valid did not warm session cache after restart")
 	}
-	if b.PageKey(id) != wantPage || b.EditorKey(id) != wantEditor || b.MediaKey(id) != wantMedia ||
-		!b.pageKeyOK(id, wantPage) || !b.editorKeyOK(id, wantEditor) || !b.mediaKeyOK(id, wantMedia) {
+	if b.PageKey(id) != wantPage || b.MediaKey(id) != wantMedia ||
+		!b.pageKeyOK(id, wantPage) || !b.mediaKeyOK(id, wantMedia) {
 		t.Fatal("cached derived keys do not match")
 	}
 	if b.mediaKeyOK("", wantMedia) || b.mediaKeyOK("invalid", wantMedia) || b.mediaKeyOK(strings.Repeat("0", 64), wantMedia) ||
-		b.mediaKeyOK(id, "") || b.mediaKeyOK(id, wantPage) || b.mediaKeyOK(id, wantEditor) {
+		b.mediaKeyOK(id, "") || b.mediaKeyOK(id, wantPage) {
 		t.Fatal("mediaKeyOK accepted invalid session or wrong key")
 	}
 
@@ -437,7 +437,6 @@ func TestSessionsConcurrentValidIssueRevokeRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := s.PageKey(seed)
-	editor := s.EditorKey(seed)
 	media := s.MediaKey(seed)
 
 	var wg sync.WaitGroup
@@ -456,11 +455,9 @@ func TestSessionsConcurrentValidIssueRevokeRace(t *testing.T) {
 					_ = s.Valid(seed)
 					_ = s.Valid(invalid)
 					_ = s.pageKeyOK(seed, page)
-					_ = s.editorKeyOK(seed, editor)
 					_ = s.mediaKeyOK(seed, media)
 					_ = s.mediaKeyOK(invalid, media)
 					_ = s.PageKey(seed)
-					_ = s.EditorKey(seed)
 					_ = s.MediaKey(seed)
 				}
 			}
@@ -525,7 +522,7 @@ func BenchmarkGuardWrapSessionAPIParallel(b *testing.B) {
 		b.Fatal(err)
 	}
 	pageKey := s.PageKey(id)
-	h := New(guardToken, s).Embed("/vscode/").Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := New(guardToken, s).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { processIdentity, signalIdentity, disposeAll } from '../test-resources.mjs';
 import { removeFixtureTree } from './fixtures/resource-fix2-cleanup.mjs';
@@ -86,6 +86,23 @@ test('fixture cleanup removes read-only module caches without following symlinks
     assert.equal(fs.readFileSync(kept,'utf8'),'keep');
     assert.equal(fs.statSync(outside).mode&0o777,0o500,'the symlink target mode must remain unchanged');
   }finally{if(exists(dir))removeFixtureTree(dir);}
+});
+
+test('the suite job limit excludes the watcher and serializes -j1 scenarios', {timeout:60000}, async t => {
+  const f = fixture(t), marker = path.join(f.dir, 'active');
+  const probes = ['first', 'second'].map(name => {
+    const probe = path.join(f.dir, name + '.mjs');
+    fs.writeFileSync(probe, `import fs from 'node:fs';
+      const marker = ${JSON.stringify(marker)};
+      fs.writeFileSync(marker, '', {flag: 'wx'});
+      await new Promise(resolve => setTimeout(resolve, 1300));
+      fs.unlinkSync(marker);
+    `);
+    return probe;
+  });
+  const c = f.start(['bash', path.join(dev, 'run-e2e.sh'), '--loomd', f.binary, '-j1', ...probes]);
+  assert.equal((await c.wait).code, 0, c.output());
+  assert.match(c.output(), /PASS=2 FAIL=0/);
 });
 
 test('script exit zero with detached residual fails the real Bash controller', {timeout:60000},async t=>{
@@ -175,24 +192,27 @@ if(process.argv[2]==='--watch'&&JSON.parse(read(require('node:path').join(proces
   assert.equal(fs.existsSync(f.dir),false);
 });
 
-for(const phase of ['port','home']) test(`suite KILL during ${phase} publication reclaims its exact allocation`,{timeout:60000},async t=>{
-  const f=fixture(t),ready=path.join(f.dir,'window.json'),preload=path.join(f.dir,'window.cjs');
-  fs.writeFileSync(preload,`const fs=require('node:fs');const orig=fs.writeFileSync;const link=fs.symlinkSync;function hold(resource){orig(${JSON.stringify(ready)},JSON.stringify({resource,pid:process.pid}));Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,60000);}
-if(process.argv[2]==='--suite-port'){
-fs.writeFileSync=function(file,...args){const r=orig.call(this,file,...args);if(String(file).includes('loom-e2e-portchunks/')&&String(file).includes('owner.json'))hold(require('node:path').dirname(file));return r;};
-fs.symlinkSync=function(target,file,...args){const r=link.call(this,target,file,...args);if(String(file).includes('loom-e2e-portchunks/'))hold(file);return r;};}
-`);
+test('suite KILL reclaims the unpublished HOME and releases the port lease',{timeout:60000},async t=>{
+  const f=fixture(t),ready=path.join(f.dir,'window.json');
   // Hold the actual binary-copy operation, after HOME exists and before controller startup.
-  if(phase==='home'){
+  {
     const bin=path.join(f.dir,'tools');fs.mkdirSync(bin);const cp=path.join(bin,'cp');
     fs.writeFileSync(cp,`#!/bin/bash\nif [[ "$2" == */bin/argo ]]; then\n  printf '{"resource":"%s"}' "$(dirname "$(dirname "$2")")" > '${ready}'\n  exec /bin/sleep 60\nfi\nexec /bin/cp "$@"\n`,{mode:0o700});
     f.env.PATH=bin+':'+process.env.PATH;
-  }else f.env.NODE_OPTIONS='--require='+preload;
+  }
   const c=f.start(['bash',path.join(dev,'run-e2e.sh'),'--loomd',f.binary,'-j1','e2e-resource-lifecycle.mjs']);
   const suite=await suiteRoot(c),window=await until(()=>read(ready),'publication window not reached: '+c.output());
   assert.ok(fs.existsSync(window.resource),'the allocation must exist before cancellation');
+  const dir = `/proc/${c.identity.pid}/fd`;
+  const lock = fs.readdirSync(dir).map(fd => fs.readlinkSync(path.join(dir, fd)))
+    .find(file => file.startsWith(`/tmp/loom-test-ports-${process.getuid()}/chunk-`));
+  assert.ok(lock, 'the Bash suite holds the same port lease as Go, even with private TMPDIR');
+  const acquire = () => f.start(['flock', '-n', '-E', '75', lock, 'true']).wait;
+  assert.equal((await acquire()).code, 75);
+  const waiter = f.start(['flock', '-w', '25', lock, 'true']);
   assert.ok(signalIdentity(c.identity,'SIGKILL'));await c.wait;await stopped(suite.watcher);
-  assert.equal(exists(window.resource),false,`unpublished ${phase} allocation leaked: ${window.resource}`);
+  assert.equal(exists(window.resource),false,`unpublished HOME leaked: ${window.resource}`);
+  assert.equal((await waiter.wait).code, 0, 'the lease is available after cleanup');
   assert.equal(fs.existsSync(suite.root),false);
   assert.deepEqual(fs.readdirSync(f.dir).filter(name=>name.startsWith('argo-e2e-tools-')),[],'cancelled helper tool directories must remain inside the recoverable suite boundary');
 });
@@ -251,16 +271,32 @@ test('controller preserves the script failure and timeout codes in its cleanup r
   });
 });
 
-test('suite cleanup does not remove a port lock claimed by a different owner',{timeout:45000},async t=>{
-  const f=fixture(t),root=path.join(f.dir,'suite'),locks=path.join(f.dir,'ports');
-  fs.mkdirSync(root,{mode:0o700});fs.mkdirSync(locks,{mode:0o700});
-  const init=f.start([process.execPath,path.join(dev,'test-resources.mjs'),'--init-suite',root,String(process.pid)]);assert.equal((await init.wait).code,0,init.output());
-  const watcher=f.start([process.execPath,path.join(dev,'test-resources.mjs'),'--watch',root]);
-  await until(()=>read(path.join(root,'watchers',`${process.pid}-${processIdentity(process.pid).start}.json`)),'suite watcher did not register');
-  const lock=path.join(locks,'4400'),claim=f.start([process.execPath,path.join(dev,'test-resources.mjs'),'--suite-port',root,lock]);assert.equal((await claim.wait).code,0,claim.output());
-  const foreign=path.join(f.dir,'foreign');fs.mkdirSync(foreign,{mode:0o700});fs.unlinkSync(lock);fs.symlinkSync(foreign,lock);
-  fs.writeFileSync(path.join(root,'complete'),'');assert.equal((await watcher.wait).code,0,watcher.output());
-  assert.equal(fs.readlinkSync(lock),foreign);assert.ok(fs.existsSync(foreign));
+test('a suite skips an occupied Go chunk without replacing its owner', {timeout:45000}, async t => {
+  const f = fixture(t), probe = path.join(f.dir, 'chunk.mjs'), found = path.join(f.dir, 'port');
+  fs.writeFileSync(probe, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(found)}, process.env.ARGO_E2E_PORT_BASE);`);
+  const dir = `/tmp/loom-test-ports-${process.getuid()}`;
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let fd, slot;
+  for (let base = 9200; base >= 2000; base -= 400) {
+    slot = path.join(dir, 'chunk-' + base);
+    fd = fs.openSync(slot, 'a', 0o600);
+    const lease = spawnSync('flock', ['-n', '-E', '75', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+    if (lease.status === 0) break;
+    fs.closeSync(fd);
+    fd = undefined;
+    assert.equal(lease.status, 75, lease.stderr?.toString());
+  }
+  assert.ok(fd !== undefined, 'a free chunk for the simulated Go process');
+  try {
+    const c = f.start(['bash', path.join(dev,'run-e2e.sh'), '--loomd', f.binary, '-j1', probe]);
+    assert.equal((await c.wait).code, 0, c.output());
+    const base = Number(fs.readFileSync(found, 'utf8'));
+    assert.ok(base >= 2000 && base <= 9200 && (base - 2000) % 400 === 0, `invalid base ${base}`);
+    assert.notEqual(path.join(dir, 'chunk-' + base), slot);
+    assert.equal((await f.start(['flock', '-n', '-E', '75', slot, 'true']).wait).code, 75);
+  } finally {
+    fs.closeSync(fd);
+  }
 });
 
 for(const mode of ['watcher-start','journal-publish','owner-publish','resources-publish'])test(`binary startup fails before child creation on ${mode} failure`,{timeout:30000},async t=>{
@@ -305,6 +341,5 @@ test('suite watcher startup failure prevents allocations and preserves caller in
   const c=f.start(['bash',path.join(dev,'run-e2e.sh'),'--loomd',f.binary,'-j1','e2e-resource-lifecycle.mjs'],{NODE_OPTIONS:'--require='+preload});
   assert.notEqual((await c.wait).code,0,c.output());assert.match(c.output(),/resource watcher exited before ready/);
   assert.deepEqual(fs.readdirSync(f.dir).filter(name=>name.startsWith('argo-e2e-harness-')),[]);
-  assert.equal(fs.existsSync(path.join(f.dir,'loom-e2e-portchunks')),false,'no allocation is allowed before ready');
   assert.equal(fs.readFileSync(f.binary,'utf8'),'#!/bin/sh\nexit 0\n');
 });

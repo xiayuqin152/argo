@@ -23,7 +23,7 @@ package server
 //   - Server.Deliver's direct path (auto while idle, when=now): native first,
 //     then the PTY.
 //   - sendQueue (one item, or flush all): native first, then the PTY.
-//   - SubmittedAt/SubmittedRev are updated for native submits too, so a
+//   - SubmittedAt is updated for native submits too, so a
 //     following paste-only message still waits for this one to be worked.
 //   - Items with Submit=false are deliberately not native: they are meant to
 //     stay editable in the composer, and `codex queue` would send them.
@@ -34,7 +34,6 @@ package server
 import (
 	"context"
 	"os"
-	"strings"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
@@ -93,20 +92,16 @@ func (d *CodexDeliverer) DeliverNative(ctx context.Context, m NativeMessage) (bo
 	if manifest.Profile.Engine != "codex" {
 		return false, nil
 	}
-	if m.Home != "" && providers.NativeHome(manifest) != m.Home {
+	manifest.NativeHome = providers.SessionDir(providers.CodexHome(manifest))
+	if m.Home != "" && !providers.SameSessionDir(m.Home, manifest.NativeHome) {
 		return false, errWakeOrigin
 	}
-	// The thread the process is on now: a /new inside Codex moves it, and a
-	// queued message must not land in the conversation the user left.
-	thread := providers.LiveCodexThread(manifest)
-	if m.Target != nil {
-		current := managedOrigin(manifest)
-		current.Session = thread
-		if !m.Target.Matches(current) {
-			return false, errWakeOrigin
-		}
+	// Check and send to the same observation, including a /new since enqueue.
+	current := managedOrigin(manifest)
+	if m.Target != nil && !m.Target.Matches(current) {
+		return false, errWakeOrigin
 	}
-	if thread == "" {
+	if current.Session == "" {
 		return false, nil // no native thread yet, or not the live one: paste like before
 	}
 	// The Agent was started from providers.Executable(profile): it prefers the
@@ -120,25 +115,14 @@ func (d *CodexDeliverer) DeliverNative(ctx context.Context, m NativeMessage) (bo
 	return d.Queue.Deliver(ctx, codexqueue.Message{
 		Command: command,
 		Cwd:     manifest.CWD,
-		Thread:  thread,
+		Thread:  current.Session,
 		Text:    m.Text,
 		Env:     codexEnvironment(manifest),
 	})
 }
 
-// codexEnvironment is the environment of the Agent's Codex CLI. NativeHome
-// is the CODEX_HOME captured when the Agent was launched, so the queue call
-// finds the same sessions even if loomd's own environment changed.
+// The queue must address the thread in the same home that proved it.
 func codexEnvironment(m model.Manifest) []string {
-	env := providers.ChildEnvironment(os.Environ())
-	if m.NativeHome == "" {
-		return env
-	}
-	out := env[:0]
-	for _, kv := range env {
-		if key, _, _ := strings.Cut(kv, "="); key != "CODEX_HOME" {
-			out = append(out, kv)
-		}
-	}
-	return append(out, "CODEX_HOME="+m.NativeHome)
+	m.Profile.NativeHome = providers.CodexHome(m)
+	return providers.TaskProfileEnvironment(providers.ChildEnvironment(os.Environ()), m.Profile)
 }

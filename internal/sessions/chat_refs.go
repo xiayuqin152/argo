@@ -195,6 +195,11 @@ func walkAttachedLine(seg string, segStart int, restText string, cut, terminated
 }
 
 func scanMarkdownLinks(line string, lineStart int, add func(string, [2]int) bool) bool {
+	// Ordinary chat lines need no regexp scratch. Every Markdown link
+	// matched below contains the literal destination opener.
+	if !strings.Contains(line, "](") {
+		return true
+	}
 	for next := 0; next < len(line); {
 		match := chatMarkdownLink.FindStringIndex(line[next:])
 		if match == nil {

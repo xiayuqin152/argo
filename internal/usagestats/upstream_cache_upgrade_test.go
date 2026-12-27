@@ -42,16 +42,15 @@ func TestUpstreamCacheV4ReclassifiesExistingTranscripts(t *testing.T) {
 			if err := h.svc.Flush(); err != nil {
 				t.Fatal(err)
 			}
-			// A legitimate v4 wire index: full native offsets, real four-counter
-			// buckets/IDs, and precisely the categories the old parser persisted.
+			// Seed v4 categories and version at current offsets. A cache hit
+			// would keep these incorrect categories for the existing records.
 			old := readCacheFile(t, h.svc.statePath)
 			old.Version = 4
-			for i, path := range paths {
-				sid := fmt.Sprintf("aaaaaaaa-0000-0000-0000-%012d", i+1)
+			for _, path := range paths {
 				old.Files[path].Errors = []UpstreamError{
-					{At: fixedNow().Add(-time.Minute), Kind: providers.UpstreamRequestFailed, Model: "vendor/model-a", Key: "claude\x00bad-a-" + sid},
-					{At: fixedNow().Add(-time.Minute), Kind: providers.UpstreamRequestFailed, Model: "vendor/model-a", Key: "claude\x00bad-b-" + sid},
-					{At: fixedNow().Add(-time.Minute), Kind: providers.UpstreamRateLimit, Model: "vendor/model-a", Key: "claude\x00quota-" + sid},
+					{At: fixedNow().Add(-time.Minute), Kind: providers.UpstreamRequestFailed, Model: "vendor/model-a"},
+					{At: fixedNow().Add(-time.Minute), Kind: providers.UpstreamRequestFailed, Model: "vendor/model-a"},
+					{At: fixedNow().Add(-time.Minute), Kind: providers.UpstreamRateLimit, Model: "vendor/model-a"},
 				}
 			}
 			b, err := json.Marshal(old)

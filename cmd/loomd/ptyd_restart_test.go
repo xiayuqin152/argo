@@ -327,6 +327,41 @@ func TestRestartPTYD(t *testing.T) {
 			t.Fatalf("err=%v effects=%v", err, f.events)
 		}
 	})
+	t.Run("lossless mode previews detach-shutdown allows inside caller and uses 20s verifyWait", func(t *testing.T) {
+		f := newPTYDRestartFixture()
+		f.snap.Lossless = true
+		f.ops.inside = func(ptydRestartSnapshot) bool { return true }
+		var previewOut bytes.Buffer
+		if err := restartPTYD(f.build.Path, "", &previewOut, f.ops); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(previewOut.String(), "支持无损热交接（detach-shutdown）") {
+			t.Fatalf("missing lossless preview text: %s", previewOut.String())
+		}
+		m := regexp.MustCompile(`--confirm-restart ([0-9]+\.[a-f0-9]{12})`).FindStringSubmatch(previewOut.String())
+		if len(m) != 2 {
+			t.Fatalf("missing confirm code: %s", previewOut.String())
+		}
+		// Succeeds when winner comes up at +15s (> 10s legacy timeout, < 20s lossless timeout).
+		waited := 0
+		f.ops.inspect = func() (ptydRestartSnapshot, error) {
+			if f.spawned {
+				waited++
+				if waited < 15 {
+					return ptydRestartSnapshot{}, errors.New("still readopting 20 terminals")
+				}
+				return f.winner, nil
+			}
+			return f.snap, nil
+		}
+		var runOut bytes.Buffer
+		if err := restartPTYD(f.build.Path, m[1], &runOut, f.ops); err != nil {
+			t.Fatalf("lossless restart failed at 15s: %v", err)
+		}
+		if !strings.Contains(runOut.String(), "ptyd 重启完成") {
+			t.Fatalf("unexpected lossless output: %s", runOut.String())
+		}
+	})
 }
 
 func TestCheckPTYDRestartCode(t *testing.T) {

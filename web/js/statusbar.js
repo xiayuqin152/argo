@@ -6,11 +6,10 @@ import { activeHostID, hostDirectory, pageHostID } from './host-client.js';
 import { hostViews, hostView, hostAction, readRouter, routerProblem } from './hosts.js';
 import { authFailed } from './host-auth.js';
 import { stateText, summarize, statusLine } from './hosts-model.js';
-import { connection, connectionDetail, api } from './api.js';
-import { post } from './bridge.js';
-import { linkRtt, linkUnknown, linkExhausted, linkDetail, linkMismatch, linkMismatchDowngrade, linkMismatchReplace, rttValues } from './link.js';
+import { connection, connectionDetail, apiFor } from './api.js';
+import { linkRtt, linkUnknown, linkExhausted, linkDetail, rttValues } from './link.js';
 import { rttStats, rttSummary } from './rtt-model.js';
-import { broadcastSummary } from './terminals.js';
+import { broadcastSummary, focusedPane } from './terminals.js';
 import { hostAgentCards, agentSummary } from './statusbar-agents-model.js';
 import { openOverview, overviewOpen, closeOverview } from './overview.js';
 import { run } from './commands.js';
@@ -23,14 +22,13 @@ import { portsItem } from './ports.js';
 import { deferRender } from './press.js';
 import { count } from './perf.js';
 import { usageIndicator } from './usagestats.js';
-import { profileSwitchItem } from './profile-switch.js';
 import { healthWarnings, warningMenuItems, retryWarning, retriesInFlight } from './health-warnings.js';
 import { digestHintItem } from './digest.js';
 import { contextMenu, toast, backgroundJobs } from './ui.js';
 import { gitOpBadge } from './git-op.js';
 import { manualReconnect } from './reconnect.js';
-import { bgTasks, openBgTask, bgCapacity } from './bgtasks.js';
-import { waitingItem, capacityText } from './bgtasks-model.js';
+import { bgCapacity } from './bgtasks.js';
+import { capacityText } from './bgtasks-model.js';
 import { leaveItem } from './leave.js';
 import { createAnnouncer } from './announce-model.js';
 import { presenting, setPresenting } from './presentation.js';
@@ -52,9 +50,9 @@ let summaryDirty = true, cachedCards = null, announceDirty = true;
 // patchChildren's O(N) identity fast-path without bucket collisions.
 const SLOT_ORDER = [
   'presentation', 'keepAwake', 'context', 'branch', 'gitOp', 'conn', 'leave',
-  'rtt', 'mismatch', 'downgrade', 'replace', 'cap', 'hostmon', 'broadcast',
-  'health', 'digest', 'background', 'fill', 'profileSwitch', 'usage',
-  'watchIssue', 'indexWarning', 'index', 'hosts', 'ports', 'bgtasks',
+  'rtt', 'cap', 'hostmon', 'broadcast',
+  'health', 'digest', 'background', 'fill', 'usage',
+  'watchIssue', 'indexWarning', 'index', 'hosts', 'ports',
 ];
 const EVENT_SLOTS = {
   conn: ['conn'],
@@ -64,24 +62,23 @@ const EVENT_SLOTS = {
   host: 'all',
   leave: ['leave'],
   git: ['branch', 'gitOp'],
-  workspace: ['context', 'branch', 'gitOp', 'cap', 'broadcast', 'ports', 'bgtasks'],
+  workspace: ['context', 'branch', 'gitOp', 'cap', 'broadcast', 'ports'],
   context: ['context', 'branch', 'gitOp', 'broadcast', 'ports'],
-  link: ['conn', 'rtt', 'mismatch', 'downgrade', 'replace'],
+  link: ['conn', 'rtt'],
   rtt: ['rtt'],
   hostres: ['hostmon'],
-  'terminals-changed': ['broadcast'],
+  'terminals-changed': ['broadcast', 'context'],
+  'terminal-focus': ['context'],
   'broadcast-changed': ['broadcast'],
   usage: ['usage'],
   tps: ['usage'],
-  profiles: ['profileSwitch'],
-  'recent-clis': ['profileSwitch'],
   settings: 'all',
   'health-warnings': ['health'],
   'digest-hint': ['digest'],
   background: ['background'],
   presentation: ['presentation'],
   'keep-awake': ['keepAwake'],
-  bgtasks: ['cap', 'bgtasks'],
+  bgtasks: ['cap'],
 };
 const slotCache = new Map(); // slotKey -> { sig, node }
 const dirtySlots = new Set();
@@ -111,8 +108,9 @@ export function initStatusbar(node) {
   const announceSoon = soon(() => flushAnnounce());
   const summaryEvents = new Set(['agents', 'agent-terminals', 'terminals-changed', 'host', 'settings']);
   const announceEvents = new Set(['conn', 'link', 'agents', 'agent-terminals', 'terminals-changed', 'host', 'hosts']);
-  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'profiles', 'recent-clis', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
+  for (const ev of ['conn', 'hosts', 'hosts-auth', 'hosts-catalog', 'host', 'leave', 'agents', 'git', 'workspace', 'context', 'link', 'rtt', 'hostres', 'terminals-changed', 'terminal-focus', 'agent-terminals', 'broadcast-changed', 'usage', 'tps', 'settings', 'health-warnings', 'digest-hint', 'background', 'presentation', 'keep-awake', 'bgtasks']) {
     bus.on(ev, () => {
+      if (ev === 'host') { index = []; watchIssue = null; }
       if (summaryEvents.has(ev)) summaryDirty = true;
       if (announceEvents.has(ev)) { announceDirty = true; announceSoon(); }
       const target = EVENT_SLOTS[ev];
@@ -158,10 +156,11 @@ function hostConnectionItem(view) {
   const text = `${view.name} · ${stateText(view)}`;
   const title = view.message || text;
   if (view.action) {
+    const retrying = view.state === 'offline' && view.attempt > 0;
     return h('button.sb-item.' + (view.state === 'offline' ? 'unknown' : 'stopped'), {
-      type: 'button', dataset: { key: 'reconnect' }, title, 'aria-label': `${text}，${view.action.label}`,
+      type: 'button', dataset: { key: 'reconnect' }, title: retrying ? `${title} · 点击立即重连` : title, 'aria-label': `${text}，${view.action.label}`,
       onclick: () => hostAction(view.action.op, view.id),
-    }, h('span.conn-dot'), `${text} · ${view.action.label}`);
+    }, h('span.conn-dot'), retrying ? text : `${text} · ${view.action.label}`);
   }
   return h('span.sb-item.unknown', { title }, h('span.conn-dot'), text);
 }
@@ -242,11 +241,18 @@ function renderSlot(key, shared) {
     case 'context': {
       const ws = app.ws, ctx = app.ui.ctx;
       const ctxInfo = ws && ctx ? contextLabel(ws, ctx) : null;
-      const isTask = !!(ws && ctx && parseKey(ctx)?.type === 'task');
-      const sig = ws ? `1\0${ws.name}\0${ctxInfo ? ctxInfo.name : ''}\0${isTask ? 1 : 0}` : '0';
+      const selected = ctx && parseKey(ctx);
+      const isTask = selected?.type === 'task';
+      const session = app.settings?.workspaceMode === 'session';
+      const pane = session && ctx && focusedPane();
+      const cwd = pane?.info?.cwdNow || pane?.info?.cwd;
+      // The session footer repeats the selected root only while the pane
+      // is in that directory. A shell may have moved to another checkout.
+      const showPath = !session || isTask || (!!pane && cwd !== selected?.path);
+      const sig = ws ? `1\0${ws.name}\0${ctxInfo ? ctxInfo.name : ''}\0${isTask ? 1 : 0}\0${showPath}` : '0';
       return updateSlot(key, sig, () => (ws
         ? h('button.sb-item.ctx', { type: 'button', dataset: { key: 'context' }, title: `切换上下文\n${ws.name}${ctxInfo ? ' / ' + ctxInfo.name : ''}`, onclick: () => run('switchContext') }, ws.name,
-          ctxInfo ? h('span', { style: { color: 'var(--foreground)' } }, '/ ' + ctxInfo.name + (isTask ? '（任务）' : '')) : null)
+          showPath && ctxInfo ? h('span', { style: { color: 'var(--foreground)' } }, '/ ' + ctxInfo.name + (isTask ? '（任务）' : '')) : null)
         : h('span.sb-item', '没有工作区')));
     }
     case 'branch': {
@@ -272,7 +278,7 @@ function renderSlot(key, shared) {
       const hostIsDown = !!focusedView && focusedView.kind === 'remote' && !focusedView.online;
       const exhausted = linkExhausted(), unknown = linkUnknown();
       const sig = hostIsDown
-        ? `down\0${focusedView.id}\0${focusedView.name}\0${focusedView.state}\0${focusedView.message || ''}\0${focusedView.action?.op || ''}\0${focusedView.action?.label || ''}`
+        ? `down\0${focusedView.id}\0${focusedView.name}\0${stateText(focusedView)}\0${focusedView.message || ''}\0${focusedView.action?.op || ''}\0${focusedView.action?.label || ''}`
         : exhausted
           ? `exh\0${native.attempt || 3}\0${native.max || 3}\0${native.message || ''}`
           : unknown
@@ -331,29 +337,6 @@ function renderSlot(key, shared) {
       if (rttBtn.textContent !== text) rttBtn.textContent = text;
       slotCache.set(key, { sig: `${cls}\0${text}\0${title}`, node: rttBtn });
       return rttBtn;
-    }
-    case 'mismatch': {
-      const mm = linkMismatch();
-      const sig = mm ? `${mm.short}\0${mm.title}` : '';
-      return updateSlot(key, sig, () => (mm
-        ? h('span.sb-item.warn', { title: mm.title, 'aria-label': mm.title }, mm.short)
-        : null));
-    }
-    case 'downgrade': {
-      const on = !!linkMismatchDowngrade();
-      return updateSlot(key, on ? '1' : '', () => (on ? h('button.sb-item', {
-        type: 'button', dataset: { key: 'downgrade' },
-        title: '重新打开降级确认（会先重新连接远程）',
-        onclick: () => post({ type: 'allowDowngrade', hostID: activeHostID() }),
-      }, '降级…') : null));
-    }
-    case 'replace': {
-      const on = !!linkMismatchReplace();
-      return updateSlot(key, on ? '1' : '', () => (on ? h('button.sb-item', {
-        type: 'button', dataset: { key: 'replace' },
-        title: '重新打开替换确认（会先重新连接远程）',
-        onclick: () => post({ type: 'allowDowngrade' }),
-      }, '替换…') : null));
     }
     case 'cap': {
       const cap = capacityText(bgCapacity());
@@ -433,12 +416,6 @@ function renderSlot(key, shared) {
       slotCache.set(key, { sig: '1', node: fillNode });
       return fillNode;
     }
-    case 'profileSwitch': {
-      const node = profileSwitchItem();
-      if (node) stamp(node, 'sb:' + key);
-      slotCache.set(key, { sig: null, node: node || null });
-      return node || null;
-    }
     case 'usage': {
       const node = usageIndicator();
       if (node) stamp(node, 'sb:' + key);
@@ -451,10 +428,8 @@ function renderSlot(key, shared) {
     }
     case 'indexWarning': {
       const warning = indexWarning(index);
-      const sig = warning ? `${warning.text}\0${warning.title}` : '';
-      return updateSlot(key, sig, () => (warning
-        ? h('span.sb-item', { title: warning.title, 'aria-label': warning.text + '。' + warning.title }, warning.text)
-        : null));
+      const sig = warning ? `${warning.text}\0${warning.title || ''}` : '';
+      return updateSlot(key, sig, () => (warning ? detailItem('index-warning', '.warn', warning.text, warning.title) : null));
     }
     case 'index': {
       const idx = index.filter((x) => x.state === 'indexing');
@@ -472,7 +447,7 @@ function renderSlot(key, shared) {
         const sig = `err\0${err.error || ''}`;
         return updateSlot(key, sig, () => detailItem('index-error', '', '索引出错', err.error || ''));
       }
-      if (index.length) {
+      if (index.length && (app.settings?.workspaceMode !== 'session' || index.some(x => x.generated))) {
         const r = indexReady(index);
         const sig = `ready\0${r.text}\0${r.title}`;
         return updateSlot(key, sig, () => h('span.sb-item', { title: r.title }, r.text));
@@ -490,14 +465,6 @@ function renderSlot(key, shared) {
       if (node) stamp(node, 'sb:' + key);
       slotCache.set(key, { sig: null, node: node || null });
       return node || null;
-    }
-    case 'bgtasks': {
-      const w = waitingItem(bgTasks(app.wsId));
-      const sig = w?.text ? `${w.text}\0${w.title || ''}\0${w.first?.id || ''}` : '';
-      return updateSlot(key, sig, () => (w?.text ? h('button.sb-item', {
-        type: 'button', dataset: { key: 'bgtasks-waiting' }, title: w.title, 'aria-label': w.text,
-        onclick: () => openBgTask(w.first),
-      }, h('span.wait', w.text)) : null));
     }
     default: return null;
   }
@@ -563,12 +530,14 @@ const openAgentsOverview = () => {
   return openOverview({ focus: agentSummary(cards, manual).top, allProjects: true });
 };
 function openHealthMenu(e) {
+  const hostID = activeHostID();
+  const bound = apiFor(hostID);
   const anchor = e.currentTarget;
   const r = anchor.getBoundingClientRect();
-  contextMenu(r.left, r.bottom + 4, warningMenuItems(healthWarnings(), {
-    busy: retriesInFlight(),
-    retry: (w) => retryWarning(w, { request: api.healthRetry, report: (msg) => toast(msg, 'err') }),
-    settings: (cat) => { void import('./settings.js').then((m) => m.openSettings(cat)); },
+  contextMenu(r.left, r.bottom + 4, warningMenuItems(healthWarnings(hostID), {
+    busy: retriesInFlight(hostID),
+    retry: (w) => retryWarning(w, { hostID, request: bound.healthRetry, report: (msg) => toast(msg, 'err') }),
+    settings: (cat) => { if (activeHostID() === hostID) void import('./settings.js').then((m) => m.openSettings(cat)); },
   }), { label: '健康警告', wide: true, anchor });
 }
 // The same branches as the connection item above, reduced to CONN_TEXT keys.

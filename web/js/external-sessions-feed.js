@@ -5,7 +5,7 @@ import { resourceKey } from './host-client.js';
 
 export function externalRows(snapshot, hostID) {
   return (snapshot?.sessions || []).map((row) => ({ ...row, hostID,
-    key: resourceKey(hostID, 'external', JSON.stringify([row.engine, row.id])) }));
+    key: resourceKey(hostID, 'external', JSON.stringify(row.source ? [row.engine, row.id, row.source] : [row.engine, row.id])) }));
 }
 
 export function externalSessionFeed({ client, ws, onData, onState }) {

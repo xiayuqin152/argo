@@ -63,7 +63,10 @@ function loadImage(side) {
     const img = new Image();
     img.decoding = 'async';
     img.alt = side.label;
-    img.onload = () => { side.img = img; side.width = img.naturalWidth; side.height = img.naturalHeight; resolve(); };
+    img.onload = () => {
+      if (side.destroyed) { resolve(); return; }
+      side.img = img; side.width = img.naturalWidth; side.height = img.naturalHeight; resolve();
+    };
     img.onerror = () => { side.error = '图片无法读取'; resolve(); };
     img.src = side.url;
   });
@@ -97,7 +100,7 @@ export function createImageDiff(opts = {}) {
     modeGroup.append(b);
   }
   const stage = h('div', { class: 'imgdiff-stage' });
-  const root = h('div', { class: 'imgdiff', dataset: { mode: state.mode } },
+  const root = h('div', { class: 'imgdiff', dataset: { mode: state.mode, draft: 'off' } },
     h('div', { class: 'imgdiff-bar' }, modeGroup,
       h('div', { class: 'imgdiff-zoom' },
         h('button', { type: 'button', class: 'imgdiff-zoom-btn', 'aria-label': '缩小', title: '缩小', onclick: () => zoomBy(1 / ZOOM_STEP) }, '−'),
@@ -290,21 +293,29 @@ export function createImageDiff(opts = {}) {
     let ok = true;
     for (const side of [before, after]) {
       if (state.destroyed) return false;
+      if (side?.pixelImg) continue;
       if (!side?.url) { ok = false; continue; }
+      let objectURL = '';
       try {
         const blob = await opts.fetchBlob(side.url);
         // destroy() cannot revoke a URL that a late fetch has not created yet.
         if (state.destroyed) return false;
-        side.pixelURL = URL.createObjectURL(blob);
+        if (side.pixelURL) { URL.revokeObjectURL(side.pixelURL); side.pixelURL = ''; }
+        objectURL = URL.createObjectURL(blob);
+        side.pixelURL = objectURL;
         const pixelImg = await new Promise((resolve, reject) => {
           const img = new Image();
           img.onload = () => resolve(img);
           img.onerror = () => reject(new Error('图片无法读取'));
-          img.src = side.pixelURL;
+          img.src = objectURL;
         });
-        if (state.destroyed) return false;
+        if (state.destroyed) {
+          if (side.pixelURL === objectURL) { URL.revokeObjectURL(objectURL); side.pixelURL = ''; }
+          return false;
+        }
         side.pixelImg = pixelImg;
       } catch {
+        if (objectURL && side.pixelURL === objectURL) { URL.revokeObjectURL(objectURL); side.pixelURL = ''; }
         ok = false;
       }
     }
@@ -317,9 +328,12 @@ export function createImageDiff(opts = {}) {
     const common = commonSize(before, after);
     const size = diffSize(common.width, common.height);
     const scale = size.width / common.width;
-    const canvas = document.createElement('canvas');
-    canvas.width = size.width; canvas.height = size.height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const makeCanvas = () => {
+      const c = document.createElement('canvas');
+      c.width = size.width; c.height = size.height;
+      return { canvas: c, ctx: c.getContext('2d', { willReadFrequently: true }) };
+    };
+    let { canvas, ctx } = makeCanvas();
     const draw = (side) => {
       const source = side.pixelImg || side.img;
       ctx.clearRect(0, 0, size.width, size.height);
@@ -335,9 +349,17 @@ export function createImageDiff(opts = {}) {
         }
         return;
       }
+      if (state.destroyed || run !== state.diffRun) {
+        canvas.width = 0; canvas.height = 0;
+        return;
+      }
+      canvas.width = 0; canvas.height = 0;
+      ({ canvas, ctx } = makeCanvas());
       try { a = draw(before); b = draw(after); } catch (e2) {
-        state.diffRun = 0;
-        setStatus('无法计算差异：图片受保护或格式不受支持');
+        if (run === state.diffRun) {
+          state.diffRun = 0;
+          setStatus('无法计算差异：图片受保护或格式不受支持');
+        }
         return;
       }
     }
@@ -414,9 +436,24 @@ export function createImageDiff(opts = {}) {
     clearTimeout(diffTimer);
     state.diffRun++;
     ro?.disconnect();
+    if (state.diff?.canvas) {
+      state.diff.canvas.width = 0;
+      state.diff.canvas.height = 0;
+    }
+    state.diff = null;
     for (const side of [before, after]) {
-      if (side?.revoke && side.url) URL.revokeObjectURL(side.url);
-      if (side?.pixelURL) URL.revokeObjectURL(side.pixelURL);
+      if (!side) continue;
+      side.destroyed = true;
+      for (const el of [side.img, side.pixelImg]) {
+        if (!el) continue;
+        el.onload = null;
+        el.onerror = null;
+        el.removeAttribute?.('src');
+      }
+      side.img = null;
+      side.pixelImg = null;
+      if (side.revoke && side.url) { URL.revokeObjectURL(side.url); side.url = ''; }
+      if (side.pixelURL) { URL.revokeObjectURL(side.pixelURL); side.pixelURL = ''; }
     }
   };
 

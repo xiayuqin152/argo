@@ -22,5 +22,11 @@ func (i TerminalAgentIdentity) Valid() bool {
 // Matches rejects absent identities as well as process or session changes.
 // Readers and automatic writers use the same complete comparison.
 func (i TerminalAgentIdentity) Matches(current TerminalAgentIdentity) bool {
-	return i.Valid() && i == current
+	return i.Valid() &&
+		i.Run == current.Run &&
+		i.Engine == current.Engine &&
+		i.PID == current.PID &&
+		i.Start == current.Start &&
+		i.Session == current.Session &&
+		i.Started.Equal(current.Started)
 }

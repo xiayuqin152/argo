@@ -181,8 +181,8 @@ export function installMisc(m) {
     if (t.agent || !t.alive || !t.foreground) return undefined;
     const name = path.basename(t.foreground);
     const p = PROFILES.find((x) => x.command === name);
-    const engine = name === 'claude' || name === 'codex' ? name : p ? p.engine : '';
-    return engine ? { engine, ...(t.unmanagedTitle ? { title: withoutDate(t.unmanagedTitle) } : {}),
+    const engine = name === 'agy' ? 'other' : p?.engine;
+    return engine ? { engine, process: name, name: name === 'agy' ? 'Antigravity' : p.name, ...(t.unmanagedTitle ? { title: withoutDate(t.unmanagedTitle) } : {}),
       // v1.21 generic state: a fixture may report a transition for a terminal
       // whose io stream is not attached (the web reads it over HTTP).
       ...(t.unmanagedState ? { state: t.unmanagedState, stateText: t.unmanagedStateText || (t.unmanagedState === 'waiting' ? '等你回答' : '已完成') } : {}),
@@ -280,12 +280,70 @@ export function installMisc(m) {
     { name: 'serve', label: 'Argo 服务', pids: [4100], build: 'mock-1.10', current: true },
   ];
 
+  let mockArgoRuntime = {
+    supported: true,
+    supervised: true,
+    canUpdate: true,
+    updating: false,
+    current: { version: '1.0.105', build: 5262, commit: '3067ce9ff97490de0b8e75eb0495e4a24738a2c3' },
+    latest: { version: '1.0.106', build: 5263, commit: '0123456789abcdef0123456789abcdef01234567' },
+    latestSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    rolledBack: [],
+  };
+
   // ---------- routes ----------
   async function api(req, res, url) {
     const p = url.pathname, method = req.method, q = (k) => url.searchParams.get(k);
     let mm;
     if (p === '/api/health' && method === 'GET') {
-      sendJSON(res, 200, { version: 'mock-1.10', uptime: Math.round(process.uptime()), rg: true, user: process.env.USER || 'mock', host: 'mock-devbox', home: HOME, capabilities: capabilities() });
+      sendJSON(res, 200, { version: 'mock-1.10', uptime: Math.round(process.uptime()), rg: true, user: process.env.USER || 'mock', host: m.hostID || 'mock-devbox', home: HOME, capabilities: capabilities() });
+      return true;
+    }
+    if (p === '/__mock/runtime/argo' && method === 'POST') {
+      mockArgoRuntime = { ...mockArgoRuntime, ...(await readBody(req)) };
+      sendJSON(res, 200, mockArgoRuntime);
+      return true;
+    }
+    if (p === '/api/runtime/argo' && method === 'GET') {
+      const check = q('check') === '1';
+      const cur = mockArgoRuntime.current;
+      const latest = mockArgoRuntime.latest;
+      const hasCheckErr = Boolean(check && mockArgoRuntime.checkError);
+      const blocked = Boolean(check && !hasCheckErr && mockArgoRuntime.blockedByRollback);
+      const available = Boolean(check && !hasCheckErr && !blocked && latest && latest.build > cur.build);
+      sendJSON(res, 200, {
+        supported: mockArgoRuntime.supported,
+        supervised: mockArgoRuntime.supervised,
+        canUpdate: mockArgoRuntime.canUpdate && !blocked,
+        updating: Boolean(mockArgoRuntime.updating),
+        reason: mockArgoRuntime.reason || undefined,
+        current: cur,
+        link: '/home/mock/.local/bin/argo',
+        checked: check,
+        available,
+        blockedByRollback: blocked,
+        ...(check ? {
+          ...(!hasCheckErr ? { status: blocked ? 'rolled_back' : available ? 'available' : 'current' } : {}),
+          ...(!hasCheckErr && latest ? { latest, latestSha256: mockArgoRuntime.latestSha256 } : {}),
+          rollbackReason: blocked ? (mockArgoRuntime.rollbackReason || undefined) : undefined,
+          checkError: mockArgoRuntime.checkError || undefined,
+        } : {}),
+        rolledBack: mockArgoRuntime.rolledBack || [],
+      });
+      return true;
+    }
+    if (p === '/api/runtime/argo/update' && method === 'POST') {
+      if (!mockArgoRuntime.canUpdate || mockArgoRuntime.blockedByRollback) {
+        fail(409, mockArgoRuntime.rollbackReason || mockArgoRuntime.reason || '当前服务端不可升级');
+      }
+      const prev = mockArgoRuntime.current;
+      const next = mockArgoRuntime.latest || prev;
+      if (next.build <= prev.build) {
+        sendJSON(res, 200, { status: 'current', current: prev, target: prev, sha256: mockArgoRuntime.latestSha256, link: '/home/mock/.local/bin/argo', restarted: false });
+        return true;
+      }
+      mockArgoRuntime = { ...mockArgoRuntime, current: next };
+      sendJSON(res, 200, { status: 'restarted', current: prev, target: next, sha256: mockArgoRuntime.latestSha256, link: '/home/mock/.local/bin/argo', path: `/home/mock/.local/share/loom/bin/v${next.version}/argo`, restarted: true });
       return true;
     }
     // UD-03 设置 › 关于: the shape loomd's internal/drift returns. A

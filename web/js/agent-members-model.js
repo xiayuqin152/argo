@@ -1,4 +1,4 @@
-import { groupFamilies, memberLifecycle } from './team-model.js';
+import { groupFamilies, memberLifecycle, taskAsk } from './team-model.js';
 
 // Only published, immutable member snapshots can share derived data. Cards
 // themselves remain mutable: seen receipts, titles and waiting marks update
@@ -37,6 +37,24 @@ export function prepareAgentMembers(list, previous = []) {
 // alone would say nothing about mutable nested task/question records.
 export const nativeMembers = (a) => snapshots.get(a?.members)?.native || (a?.members || []).filter(m => !m?.task);
 export const memberSnapshotKey = (members) => snapshots.get(members)?.key || { value: members };
+
+// The sidebar and the team count share the same latest execution per family.
+// Keep only the compact task fields needed by navigation in the snapshot.
+export function memberTasks(agent) {
+  if (!agent?.members?.length) return [];
+  const snapshot = snapshots.get(agent.members);
+  if (snapshot?.tasks) return snapshot.tasks;
+  const tasks = [];
+  for (const member of agent.members) {
+    const t = member.task;
+    if (!t || t.latest && t.latest !== t.id || t.run && t.run !== agent.run) continue;
+    tasks.push({ id: t.id, taskID: t.taskID, name: member.name, run: agent.run, cli: t.cli, model: t.model || member.model,
+      state: t.state, outcome: t.outcome, autoNext: t.autoNext, autoPending: t.autoPending,
+      created: t.created || member.started, started: member.started, finished: member.ended, ask: taskAsk(t), progress: t.progress, summary: t.report?.summary });
+  }
+  if (snapshot) snapshot.tasks = tasks;
+  return tasks;
+}
 
 export function workerCounts(agent) {
   if (!Array.isArray(agent?.members)) return null;

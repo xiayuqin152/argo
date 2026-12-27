@@ -29,7 +29,7 @@ import { copyText } from './clipboard.js';
 import { directPayload } from './delivery-model.js';
 import {
   MAX_TICKS, MATCH_MAX_LINES, normalizeUserTurns, compactWindow, previewText, logicalLines, locateTurns,
-  makeTurnIndex, locateTurnRow, autoLabel, stepTurn, readHintRow,
+  autoLabel, stepTurn, readHintRow,
 } from './agentrail-model.js';
 import { shortcutOf } from './commands.js';
 import { count } from './perf.js';
@@ -80,8 +80,7 @@ export class AgentRail {
     this.loadSeq = 0;
     this.loadTimer = null;
     this.loadCtl = null;
-    this.agentEtag = '';
-    this.agentCached = null;
+    this.etag = '';
     this.shown = [];             // visible turn indices in order
     this.located = new Map();    // nativeId -> found in the buffer at the last look (hover/click)
     this.cap = MAX_TICKS;
@@ -99,9 +98,6 @@ export class AgentRail {
     this.locateKey = '';
     this.writeSeq = 0;
     this.turnsEpoch = 0;
-    // Duplicate-group index (keys/counts) rebuilt only when the transcript
-    // changes: a hover needs it to answer for one turn in one buffer scan.
-    this.turnIndex = makeTurnIndex(this.turns);
     this.termRef = null;
     this.termHooks = [];
     this.highlight = null;
@@ -132,17 +128,18 @@ export class AgentRail {
     this.el.addEventListener('keydown', (e) => this.onKeyDown(e));
     this.el.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     this.pane.host?.addEventListener('wheel', () => this.hideHint(), { passive: true, signal: this.ac.signal });
-    document.addEventListener('pointerdown', (e) => {
+    this.onDocPointerDown = (e) => {
       if (!this.el.contains(e.target)) this.close();
-    }, { capture: true, signal: this.ac.signal });
-    document.addEventListener('keydown', (e) => {
+    };
+    this.onDocKeyDown = (e) => {
       if (e.key === 'Escape' && this.el.contains(document.activeElement) && !this.preview.hidden) {
         e.preventDefault();
         e.stopPropagation();
         this.close();
         this.el.focus();
       }
-    }, { capture: true, signal: this.ac.signal });
+    };
+    this.docListenersBound = false;
     document.addEventListener('visibilitychange', () => this.applyVisible(), { signal: this.ac.signal });
     this.unsubs.push(
       bus.on('workspace', () => this.applyVisible()),
@@ -187,6 +184,8 @@ export class AgentRail {
       if (!this.turnsLoaded || this.turnsStale) this.loadTurns();
       else this.renderTicks();
     } else {
+      clearTimeout(this.leaveTimer);
+      this.leaveTimer = 0;
       clearTimeout(this.loadTimer);
       this.loadTimer = null;
       if (this.loadCtl) {
@@ -211,7 +210,6 @@ export class AgentRail {
     this.activeIndex = null;
     this.windowStart = null;
     this.located.clear();
-    this.turnIndex = makeTurnIndex([]);
     this.turnsEpoch++;
     this.nav = null;
   }
@@ -236,8 +234,7 @@ export class AgentRail {
       this.loading = false;
       this.reloadAfterLoad = false;
       this.loadSeq++;
-      this.agentEtag = '';
-      this.agentCached = null;
+      this.etag = '';
       this.turnsRev = '';
       this.turnsStale = true;
       if (this.turns.length || this.turnsLoaded) {
@@ -303,44 +300,34 @@ export class AgentRail {
     const seq = ++this.loadSeq;
     const ctl = new AbortController();
     this.loadCtl = ctl;
-    let d = null;
-    // The run/terminal lives on the host of the terminal this rail belongs to (S9).
+    const hostApi = apiFor(this.pane.hostID || activeHostID());
+    // Opt in on the very first read. The rendered turns are the cache,
+    // so a 304 never needs the full Agent (including all team members).
+    const opts = { signal: ctl.signal, conditional: { etag: this.etag } };
+    let reply, changed = false;
     try {
-      const conditional = this.agentEtag && this.agentCached ? { etag: this.agentEtag, data: this.agentCached } : null;
-      const hostApi = apiFor(this.pane.hostID || activeHostID());
-      const reply = run
-        ? await hostApi.agent(run, { signal: ctl.signal, conditional })
-        : await hostApi.terminalUserTurns(
-          this.pane.id,
-          (this.unmanagedSession || this.pane.info?.unmanaged?.session?.id)
-            ? { session: this.unmanagedSession || this.pane.info?.unmanaged?.session?.id }
-            : {},
-          { signal: ctl.signal, conditional },
-        );
-      if (reply && typeof reply === 'object' && 'notModified' in reply) {
-        if (reply.etag) this.agentEtag = reply.etag;
-        if (!reply.notModified && reply.data) this.agentCached = reply.data;
-        d = reply.notModified ? this.agentCached : reply.data;
-      } else {
-        d = reply;
-      }
+      reply = run
+        ? await hostApi.agent(run, opts)
+        : await hostApi.terminalUserTurns(this.pane.id, this.unmanagedSession ? { session: this.unmanagedSession } : {}, opts);
     } catch (e) {
-      if (e?.status === 409 || e?.code === 'session_changed') {
-        this.agentEtag = '';
-        this.agentCached = null;
-      }
-      /* keep the last honest list; no synthetic entries */
+      changed = e.status === 409 || e.code === 'session_changed';
     }
     if (this.loadCtl === ctl) this.loadCtl = null;
     if (this.disposed || ctl.signal.aborted || seq !== this.loadSeq) return;
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
-    if (unmanaged && d?.waiting) {
+    const d = reply?.data ?? reply;
+    if (changed || (unmanaged && d?.waiting)) {
+      this.etag = '';
+      this.turnsRev = '';
       if (this.turns.length || this.turnsLoaded) this.clearTurns();
       this.turnsStale = true;
       this.renderTicks();
-    } else if (d && Array.isArray(d.userTurns)) {
+    } else if (reply?.notModified) {
+      if (this.el.dataset.state === 'hidden') this.renderTicks();
+    } else if (Array.isArray(d?.userTurns)) {
+      this.etag = reply.etag || '';
       const next = normalizeUserTurns(d.userTurns);
       if (!sameTurns(this.turns, next)) {
         // The focused and the previewed tick follow their message, not its index.
@@ -349,7 +336,6 @@ export class AgentRail {
         if (this.activeIndex !== null) this.activeIndex = at(this.activeIndex);
         this.located.clear();
         this.turns = next;
-        this.turnIndex = makeTurnIndex(next);
         this.turnsLoaded = true;
         this.turnsEpoch++;
         this.nav = null;
@@ -519,6 +505,11 @@ export class AgentRail {
     ]);
     this.preview.classList.toggle('noloc', !found);
     this.preview.hidden = false;
+    if (!this.docListenersBound && !this.disposed) {
+      this.docListenersBound = true;
+      document.addEventListener('pointerdown', this.onDocPointerDown, true);
+      document.addEventListener('keydown', this.onDocKeyDown, true);
+    }
     this.setTickLocated(index, found, btn);
     this.positionPreview(btn);
   }
@@ -903,7 +894,7 @@ export class AgentRail {
     if (!text) return;
     if (this.pane.agent) {
       this.close();
-      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text));
+      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text, this.pane.hostID));
       return;
     }
     const target = this.unmanagedTarget();
@@ -921,6 +912,12 @@ export class AgentRail {
   }
 
   close() {
+    if (this.docListenersBound) {
+      this.docListenersBound = false;
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+    }
+    if (this.activeIndex === null && this.preview.hidden && !this.preview.firstChild) return;
     if (this.activeIndex !== null) this.tickset(this.activeIndex, false);
     this.activeIndex = null;
     this.preview.hidden = true;
@@ -947,6 +944,14 @@ export class AgentRail {
     this.unsubs = [];
     this.io?.disconnect();
     this.ro?.disconnect();
+    if (this.docListenersBound) {
+      this.docListenersBound = false;
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+    }
+    this.turns = [];
+    this.located.clear();
+    this.rowByTurn.clear();
     this.ac.abort();
     visibleRails.delete(this.el);
     this.el.remove();

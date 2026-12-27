@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,8 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
+	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 	"loom/internal/workspace"
 )
@@ -97,7 +100,7 @@ func TestMobileNativeMessageVisibleInSameConversation(t *testing.T) {
 				c.done()
 				c.waitState("done")
 			} else if mode == "queued" {
-				c.ask()
+				c.askSync()
 				c.waitState("waiting")
 			} else {
 				c.waitState("working")
@@ -109,7 +112,7 @@ func TestMobileNativeMessageVisibleInSameConversation(t *testing.T) {
 				if result.Delivered || result.Item == nil || len(c.nativeCalls()) != 0 || c.ptyInput() != "" {
 					t.Fatalf("waiting message incorrectly delivered: %+v", result)
 				}
-				c.record("response_item", map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "<send_user_message_question_reply>synthetic answer</send_user_message_question_reply>"}}})
+				c.record("response_item", map[string]any{"type": "function_call_output", "call_id": "ask-sync-1", "output": `{"answer":"synthetic answer"}`})
 				c.done()
 				c.waitState("done")
 				c.e.s.queue.deliverAll()
@@ -197,14 +200,14 @@ func TestMobileReceiptTracksItsMessageAfterEarlierDelivery(t *testing.T) {
   if [ -n "$QUEUE_FAIL" ]`, 1)
 	writeExec(t, filepath.Join(filepath.Dir(c.e.s.Exe), "fakecodex"), script)
 	c.working()
-	c.ask()
+	c.askSync()
 	c.waitState("waiting")
 	_, identity, _ := mobileChatIdentity(t, c)
 	first := c.post(map[string]any{"text": "earlier mobile message", "submit": true, "source": "ios", "target": identity})
-	if first.Delivered || first.Item == nil {
+	if first.Delivered || first.Item == nil || first.Item.Native != nil || len(c.nativeCalls()) != 0 {
 		t.Fatalf("first message must wait: %+v", first)
 	}
-	c.record("response_item", map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "<send_user_message_question_reply>synthetic answer</send_user_message_question_reply>"}}})
+	c.record("response_item", map[string]any{"type": "function_call_output", "call_id": "ask-sync-1", "output": `{"answer":"synthetic answer"}`})
 	c.done()
 	c.waitState("done")
 	result := c.post(map[string]any{"text": "second mobile message unknown", "submit": true, "source": "ios", "target": identity})
@@ -473,13 +476,24 @@ func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	for _, lost := range []bool{false, true} {
-		t.Run(map[bool]string{false: "acknowledged", true: "unknown"}[lost], func(t *testing.T) {
+	// Claude custom "Type something" replies are sent as 3 discrete PTY writes:
+	// option digit '3', bracketed paste, and Enter.
+	for _, tc := range []struct {
+		name       string
+		lostStage  string
+		wantInputs int32
+		wantFull   bool
+	}{
+		{name: "acknowledged", wantFull: true},
+		{name: "unknown", lostStage: "enter", wantInputs: 3, wantFull: true},
+		{name: "unknown-first-step", lostStage: "paste", wantInputs: 1, wantFull: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var inputs atomic.Int32
 			timing := Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond}
 			e := newEnvUsing(t, func(token string, ws *workspace.Store, client *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
-				if lost {
-					client = &ptyd.Client{Socket: mobileLostPTYAck(t, client.Socket, "paste", &inputs)}
+				if tc.lostStage != "" {
+					client = &ptyd.Client{Socket: mobileLostPTYAck(t, client.Socket, tc.lostStage, &inputs)}
 				}
 				return newServer(timing, token, ws, client, web, exe, extras...)
 			})
@@ -503,9 +517,9 @@ func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
 			const text = "synthetic phone custom reply"
 			path := "/api/agents/" + manifest.ID + "/reply"
 			w := e.do(http.MethodPost, path, replyBody(question, text), bearer)
-			if lost {
-				if w.Code == http.StatusOK || inputs.Load() != 1 || !strings.Contains(w.Body.String(), "终端服务没响应") {
-					t.Fatalf("reply with lost receipt reported success: %d %s", w.Code, w.Body)
+			if tc.lostStage != "" {
+				if w.Code == http.StatusOK || inputs.Load() != tc.wantInputs || !strings.Contains(w.Body.String(), "终端服务没响应") {
+					t.Fatalf("reply with lost receipt reported success: %d %s (inputs=%d want=%d)", w.Code, w.Body, inputs.Load(), tc.wantInputs)
 				}
 			} else {
 				var receipt map[string]string
@@ -513,20 +527,137 @@ func TestMobileClaudeReplyVisibleAndNeverRepeated(t *testing.T) {
 					t.Fatalf("reply receipt: %d %s", w.Code, w.Body)
 				}
 			}
-			want := "3" + ps + text + pe + "\r"
+			want := "3"
+			if tc.wantFull {
+				want = "3" + ps + text + pe + "\r"
+			}
 			waitNotificationInput(t, e, manifest.ID, want)
-			output, _ := readScreen(t, conn, text)
-			if strings.Count(output, text) != 1 {
-				t.Fatalf("desktop reply text: %q", output)
+			if tc.wantFull {
+				output, _ := readScreen(t, conn, text)
+				if strings.Count(output, text) != 1 {
+					t.Fatalf("desktop reply text: %q", output)
+				}
 			}
 			if w := e.do(http.MethodPost, path, replyBody(question, text), bearer); w.Code != http.StatusConflict {
 				t.Fatalf("repeated question reply accepted: %d %s", w.Code, w.Body)
 			}
 			e.s.queue.deliverAll()
 			waitNotificationInput(t, e, manifest.ID, want)
-			if !identity.Matches(managedOrigin(manifest)) || len(getQueue(t, e, manifest.ID).Items) != 0 || lost && inputs.Load() != 1 {
+			if !identity.Matches(managedOrigin(manifest)) || len(getQueue(t, e, manifest.ID).Items) != 0 || tc.lostStage != "" && inputs.Load() != tc.wantInputs {
 				t.Fatal("reply changed conversation, was queued, or entered Agent input twice")
 			}
 		})
+	}
+}
+
+func TestMobileIOSAsyncQuestionNativeHandoff(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		endTurn  bool
+		sendText string
+	}{
+		{name: "working", endTurn: false, sendText: "synthetic ios async while working"},
+		{name: "post-task_complete", endTurn: true, sendText: "synthetic ios async after task complete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startCodexAgent(t, true, func(tm *Timing) { tm.QueueEvery = time.Hour })
+			mobileNativeTranscript(t, c)
+			c.working()
+			c.ask()
+			c.waitState("waiting")
+			if tc.endTurn {
+				c.done()
+				card := waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil && !card.Ask.Async })
+				if card.State != state.Waiting {
+					t.Fatalf("unanswered async question after task_complete: %+v", card)
+				}
+			}
+			stubScreen(t, ptyd.Screen{}, errors.New("synthetic unrecognised composer"))
+
+			terminal, identity, boundary := mobileChatIdentity(t, c)
+			res := c.post(map[string]any{
+				"text":   tc.sendText,
+				"submit": true,
+				"source": "ios",
+				"when":   "auto",
+				"target": identity,
+			})
+			if res.Delivered || res.Steered || res.Item == nil || !res.Item.nativeAccepted() || res.Item.Text != tc.sendText || res.Queue.Pending != 0 {
+				t.Fatalf("ios auto during async question %s: %+v", tc.name, res)
+			}
+			c.waitNative(tc.sendText)
+			if calls := c.nativeCalls(); len(calls) != 1 || !strings.Contains(calls[0], "--thread="+c.thread) || !strings.Contains(calls[0], tc.sendText) {
+				t.Fatalf("native calls = %q, want single handoff for %q", calls, tc.sendText)
+			}
+			if got := c.ptyInput(); got != "" {
+				t.Fatalf("ios async handoff wrote PTY: %q", got)
+			}
+			assertMobileChat(t, c, terminal, tc.sendText, boundary)
+		})
+	}
+}
+
+func TestMobileIOSErrorAutoResumeAtIdlePrompt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: time.Hour, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	_, m := notificationAgent(t, e, ws, root)
+	notificationHook(t, m, "UserPromptSubmit", nil)
+	notificationHook(t, m, "StopFailure", map[string]any{"error": "rate_limit"})
+	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.State == state.Error })
+	origin := managedOrigin(m)
+
+	// A visible dialog on screen must still queue ios sends on state.Error.
+	stubScreen(t, ptyd.Screen{Lines: []string{"❯ ", "Do you want to proceed?", "❯ 1. Yes", "  2. No"}, CursorX: 0, CursorY: 2}, nil)
+	var dialogRes DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": "synthetic ios while dialog", "submit": true, "when": "auto", "source": "ios", "target": origin,
+	}, &dialogRes)
+	if dialogRes.Delivered || dialogRes.Item == nil {
+		t.Fatalf("ios auto on state.Error with dialog = %+v, want queued", dialogRes)
+	}
+	e.api(http.MethodDelete, "/api/agents/"+m.ID+"/queue/"+dialogRes.Item.ID, nil, nil)
+
+	// At a clean idle prompt, ios auto-send resumes directly from state.Error.
+	stubScreen(t, idleScreen, nil)
+	const resumeText = "synthetic ios error resume"
+	var res DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": resumeText, "submit": true, "when": "auto", "source": "ios", "target": origin,
+	}, &res)
+	if !res.Delivered || len(res.Queue.Items) != 0 {
+		t.Fatalf("ios auto on state.Error with clean idle screen = %+v, want Delivered=true", res)
+	}
+	waitNotificationInput(t, e, m.ID, ps+resumeText+pe+"\r")
+
+	// A rapid second ios send before the turn updates state queues instead of colliding.
+	var rapidRes DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": "synthetic ios rapid follow-up", "submit": true, "when": "auto", "source": "ios", "target": origin,
+	}, &rapidRes)
+	if rapidRes.Delivered || rapidRes.Item == nil {
+		t.Fatalf("rapid second ios auto during justSubmitted = %+v, want queued", rapidRes)
+	}
+
+	// Once the run exits while a queued item is still pending (nextLive >= 0),
+	// ios auto-send must still fail immediately with 409 terminal_exited (deadHold parity).
+	exitedAt := time.Now().UTC()
+	code0 := 0
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: m.LaunchID, Exited: &exitedAt, ExitCode: &code0}); err != nil {
+		t.Fatal(err)
+	}
+	w := e.do(http.MethodPost, "/api/agents/"+m.ID+"/queue", map[string]any{
+		"text": "synthetic ios after exit", "submit": true, "when": "auto", "source": "ios", "target": origin,
+	}, bearer)
+	var errResp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &errResp)
+	if w.Code != http.StatusConflict || errResp["code"] != "terminal_exited" || errResp["notSent"] != true {
+		t.Fatalf("exited managed ios queue = %d %s, want 409 code=terminal_exited notSent:true", w.Code, w.Body)
 	}
 }

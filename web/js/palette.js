@@ -119,6 +119,7 @@ export function openPalette(mode = 'contexts', initial = '') {
   const back = h('div.backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === back) close(); } },
     h('div.palette', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '切换上下文' }, h('div.pinput', icon('search'), input), ul, why, foot));
   function close(restore = true) {
+    if (open?.input !== input) return;
     updateSeq++;
     for (const off of unwatch) off();
     dialog.remove();

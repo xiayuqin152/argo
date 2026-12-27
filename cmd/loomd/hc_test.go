@@ -143,6 +143,16 @@ func TestDoctorHerdrCoreReadOnlyAndHCCommands(t *testing.T) {
 	}
 }
 
+// These fixtures start one wrapper per fresh run.
+func (e *e2e) foregroundClaim(run string) int {
+	e.t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(e.state, "loom", "sessions", run, fgDirPrefix+"*"))
+	if err != nil || len(dirs) != 1 {
+		e.t.Fatalf("foreground directory for %s: %v, %v", run, dirs, err)
+	}
+	return readClaimedFGPGID(dirs[0])
+}
+
 func TestPTYDAgentForegroundPromotionThroughWrappers(t *testing.T) {
 	e := newE2E(t)
 	write := func(path, content string, mode os.FileMode) {
@@ -252,8 +262,9 @@ claude
 		t.Fatal(err)
 	}
 
-	waitForegroundName := func(argoTermID, wantName string) herdrcore.Terminal {
+	waitForegroundName := func(terminal term, wantName string) herdrcore.Terminal {
 		t.Helper()
+		argoTermID := terminal.ID
 		deadline := time.Now().Add(8 * time.Second)
 		var last herdrcore.Terminal
 		for time.Now().Before(deadline) {
@@ -271,9 +282,7 @@ claude
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		runDir := filepath.Join(e.base, "state", "loom", "sessions", ccTerm.Agent.Run)
-		claimedBytes, _ := os.ReadFile(filepath.Join(runDir, fgClaimedFile))
-		claimedPID, _ := strconv.Atoi(strings.TrimSpace(string(claimedBytes)))
+		claimedPID := e.foregroundClaim(terminal.Agent.Run)
 		claimedStat, claimedOK := procid.Stat(claimedPID)
 		var fgStat procid.Info
 		if last.Foreground != nil {
@@ -286,8 +295,8 @@ claude
 
 	// Wait past the 0.15s nested `claude` subcall too, proving fg.claimed kept the main claude foreground!
 	time.Sleep(300 * time.Millisecond)
-	ccHC := waitForegroundName(ccTerm.ID, "claude")
-	cxHC := waitForegroundName(cxTerm.ID, "codex")
+	ccHC := waitForegroundName(ccTerm, "claude")
+	cxHC := waitForegroundName(cxTerm, "codex")
 
 	if ccHC.Labels["argo.run"] != ccTerm.Agent.Run {
 		t.Fatalf("expected argo.run=%s on live claude hc terminal, got %+v", ccTerm.Agent.Run, ccHC.Labels)
@@ -296,10 +305,15 @@ claude
 		t.Fatalf("expected promoted vendor codex PID != _agent PID (%d)", *cxHC.PID)
 	}
 
-	// Verify pre-written <runDir>/shell-handoff.json exists!
-	handoffPath := filepath.Join(e.base, "state", "loom", "sessions", ccTerm.Agent.Run, shellHandoffFile)
-	if _, err := os.Stat(handoffPath); err != nil {
-		t.Fatalf("missing pre-written shell-handoff.json: %v", err)
+	// The fallback shell's environment must stay off disk even while the CLI runs.
+	for _, run := range []string{ccTerm.Agent.Run, cxTerm.Agent.Run} {
+		dir := filepath.Join(e.base, "state", "loom", "sessions", run)
+		if _, err := os.Stat(filepath.Join(dir, "runtime.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "shell-handoff.json")); !os.IsNotExist(err) {
+			t.Fatalf("run %s: expected no shell-handoff.json during launch, got %v", run, err)
+		}
 	}
 
 	// Send Ctrl-D (EOF, 0x04) to `cat` ("claude") so it exits 0 cleanly and hands off to login shell!
@@ -499,7 +513,7 @@ traex "$@"
 	if directHC.PID != nil && directHC.Foreground.PID == *directHC.PID {
 		t.Fatalf("direct agy Foreground.PID (%d) must not equal _agent PID", directHC.Foreground.PID)
 	}
-	directClaimed := readClaimedFGPGID(filepath.Join(e.base, "state", "loom", "sessions", agyDirectTerm.Agent.Run))
+	directClaimed := e.foregroundClaim(agyDirectTerm.Agent.Run)
 	if directClaimed != directHC.Foreground.PID {
 		t.Fatalf("direct agy fg.claimed=%d, want Foreground.PID=%d", directClaimed, directHC.Foreground.PID)
 	}
@@ -512,7 +526,7 @@ traex "$@"
 			ht.Foreground.PID != agyWrapPID &&
 			(ht.PID == nil || ht.Foreground.PID != *ht.PID)
 	}, "AGY_REAL_BIN wrapper foreground argv[0]==agy & realPID")
-	wrapClaimed := readClaimedFGPGID(filepath.Join(e.base, "state", "loom", "sessions", agyWrapTerm.Agent.Run))
+	wrapClaimed := e.foregroundClaim(agyWrapTerm.Agent.Run)
 	if wrapClaimed != wrapHC.Foreground.PID {
 		t.Fatalf("wrapped agy fg.claimed=%d, want real Foreground.PID=%d", wrapClaimed, wrapHC.Foreground.PID)
 	}
@@ -526,7 +540,7 @@ traex "$@"
 			ht.Foreground.PID != traexWrapPID &&
 			(ht.PID == nil || ht.Foreground.PID != *ht.PID)
 	}, "traex wrapper foreground")
-	traexClaimed := readClaimedFGPGID(filepath.Join(e.base, "state", "loom", "sessions", traexTerm.Agent.Run))
+	traexClaimed := e.foregroundClaim(traexTerm.Agent.Run)
 	if traexClaimed != traexHC.Foreground.PID {
 		t.Fatalf("wrapped traex fg.claimed=%d, want real Foreground.PID=%d", traexClaimed, traexHC.Foreground.PID)
 	}

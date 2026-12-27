@@ -74,7 +74,7 @@ func MergePreflight(rows []BoardRow, into string) Preflight {
 		var err error
 		if p.Head, err = gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+w.Branch+"^{commit}"); err != nil || p.Head == "" {
 			p.Error = "分支 " + w.Branch + " 不存在"
-		} else if p.IntoCommit, err = gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", p.Into+"^{commit}"); err != nil || p.IntoCommit == "" {
+		} else if p.IntoCommit, err = gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", resolveBaseRef(w.Repo, p.Into)+"^{commit}"); err != nil || p.IntoCommit == "" {
 			p.Error = "目标 " + p.Into + " 不存在"
 		}
 		out.Rows = append(out.Rows, p)

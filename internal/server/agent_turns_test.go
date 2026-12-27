@@ -424,3 +424,142 @@ func TestConclusionsReadersWaitForTheLock(t *testing.T) {
 		<-returned
 	}
 }
+
+func TestViewConclusionsSetAsideNoticeAndCache(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	_, m := notificationAgent(t, e, ws, a)
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, conclusionsFile)
+	apiPath := "/api/agents/" + m.ID + "/conclusions"
+
+	// 1) Settled directory with no conclusions.json and no quarantine copy keeps
+	// the O(1) lock-free absent fast path.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-2 * time.Second)
+	if err := os.Chtimes(dir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	l, notice, err := viewConclusions(m.ID)
+	if err != nil || len(l.Items) != 0 || notice != "" {
+		t.Fatalf("empty run: items=%+v notice=%q err=%v", l.Items, notice, err)
+	}
+	if err := store.WithRunLock(m.ID, func() error {
+		done := make(chan struct{})
+		go func() {
+			gl, gn, gerr := viewConclusions(m.ID)
+			if gerr != nil || len(gl.Items) != 0 || gn != "" {
+				t.Errorf("absent fast path under lock: items=%+v notice=%q err=%v", gl.Items, gn, gerr)
+			}
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Error("absent fast path blocked on run lock when no quarantine file exists")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Corrupt conclusions.json: first viewConclusions quarantines it; every
+	// subsequent viewConclusions and GET /api/agents/{run} keeps surfacing the
+	// set-aside notice instead of short-circuiting on os.ErrNotExist.
+	write(t, file, "{broken")
+	l1, notice1, err := viewConclusions(m.ID)
+	if err != nil || len(l1.Items) != 0 || !strings.Contains(notice1, "已隔离") || !strings.Contains(notice1, "argo state") {
+		t.Fatalf("first viewConclusions: items=%+v notice=%q err=%v", l1.Items, notice1, err)
+	}
+	if _, statErr := os.Stat(file); !os.IsNotExist(statErr) {
+		t.Fatalf("expected %s to be quarantined, stat err=%v", file, statErr)
+	}
+	l2, notice2, err := viewConclusions(m.ID)
+	if err != nil || len(l2.Items) != 0 || !strings.Contains(notice2, dir) || !strings.Contains(notice2, "隔离") || !strings.Contains(notice2, "argo state") {
+		t.Fatalf("second viewConclusions hid set-aside notice: items=%+v notice=%q err=%v", l2.Items, notice2, err)
+	}
+	for i := range 2 {
+		var team teamView
+		e.api(http.MethodGet, "/api/agents/"+m.ID, nil, &team)
+		if !strings.Contains(team.ConclusionsNotice, dir) || !strings.Contains(team.ConclusionsNotice, "隔离") || !strings.Contains(team.ConclusionsNotice, "argo state") {
+			t.Fatalf("GET /api/agents/%s #%d: conclusionsNotice=%q, want quarantine/restore notice", m.ID, i+1, team.ConclusionsNotice)
+		}
+	}
+
+	// 3) Saving a new conclusion clears the set-aside notice.
+	var saved conclusionList
+	e.api(http.MethodPost, apiPath, map[string]any{
+		"turn": 1, "prompt": "u1", "question": "q1", "text": "新结论",
+	}, &saved)
+	var team teamView
+	e.api(http.MethodGet, "/api/agents/"+m.ID, nil, &team)
+	if team.ConclusionsNotice != "" || len(team.Conclusions) != 1 || team.Conclusions[0].Text != "新结论" {
+		t.Fatalf("after saving new conclusion: notice=%q items=%+v", team.ConclusionsNotice, team.Conclusions)
+	}
+
+	// 4) Restoring conclusions.json after another corruption also clears the notice.
+	goodBytes, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, file, "{broken-again")
+	for i := range 2 {
+		var tv teamView
+		e.api(http.MethodGet, "/api/agents/"+m.ID, nil, &tv)
+		if tv.ConclusionsNotice == "" || !strings.Contains(tv.ConclusionsNotice, "隔离") || !strings.Contains(tv.ConclusionsNotice, "argo state") {
+			t.Fatalf("second corruption GET #%d: conclusionsNotice=%q", i+1, tv.ConclusionsNotice)
+		}
+	}
+	tmpRestore := file + ".restore"
+	write(t, tmpRestore, string(goodBytes))
+	if err := os.Rename(tmpRestore, file); err != nil {
+		t.Fatal(err)
+	}
+	team = teamView{}
+	e.api(http.MethodGet, "/api/agents/"+m.ID, nil, &team)
+	if team.ConclusionsNotice != "" || len(team.Conclusions) != 1 || team.Conclusions[0].Text != "新结论" {
+		t.Fatalf("after restoring conclusions.json: notice=%q items=%+v", team.ConclusionsNotice, team.Conclusions)
+	}
+
+	// 5) Same-size same-mtime atomic replacement must invalidate conclusionsCache
+	// via full fileStamp (inode/ctime) rather than serving stale cached data.
+	vA := `{"version":1,"next":2,"items":[{"id":"1","turn":1,"prompt":"u1","question":"q","text":"AAA","saved":"2026-11-05T10:00:00Z"}]}`
+	vB := `{"version":1,"next":2,"items":[{"id":"1","turn":1,"prompt":"u1","question":"q","text":"BBB","saved":"2026-11-05T10:00:00Z"}]}`
+	write(t, file, vA)
+	gotA, _, err := viewConclusions(m.ID)
+	if err != nil || len(gotA.Items) != 1 || gotA.Items[0].Text != "AAA" {
+		t.Fatalf("initial cached read: %+v err=%v", gotA.Items, err)
+	}
+	infoA, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpSwap := file + ".swap"
+	write(t, tmpSwap, vB)
+	if err := os.Chtimes(tmpSwap, infoA.ModTime(), infoA.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpSwap, file); err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if infoB.Size() != infoA.Size() || !infoB.ModTime().Equal(infoA.ModTime()) {
+		t.Fatalf("test fixture did not preserve size/mtime: A=(%d,%v) B=(%d,%v)", infoA.Size(), infoA.ModTime(), infoB.Size(), infoB.ModTime())
+	}
+	gotB, _, err := viewConclusions(m.ID)
+	if err != nil || len(gotB.Items) != 1 || gotB.Items[0].Text != "BBB" {
+		t.Fatalf("same-size same-mtime atomic replacement served stale data: %+v err=%v", gotB.Items, err)
+	}
+}

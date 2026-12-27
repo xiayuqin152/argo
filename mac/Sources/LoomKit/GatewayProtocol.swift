@@ -15,8 +15,6 @@ import Foundation
 //     op connect  "host","port"     raw bytes to/from host:port, dialled by the dev machine
 //     op control                    NDJSON both ways (ControlMessage)
 //     op attach   "stream"          raw bytes of the reverse stream announced by `open`
-//     op upgrade  "sha256","size"   header, exactly `size` bytes, ONE final result;
-//                                   read concurrently for an early rejection
 // The gateway answers with one reply line (GatewayReply):
 //   {"ok":true,…} then the stream as above, or {"ok":false,"error":"…","code":"…"}
 //   and closes. Codes the client acts on: "auth" (device unknown or token
@@ -30,7 +28,7 @@ import Foundation
 // serve.
 
 public enum GatewayOp: String, Codable, Sendable {
-    case pair, http, token, connect, control, attach, upgrade
+    case pair, http, token, connect, control, attach
 }
 
 /// The first line of every stream. Keep `line()` in sync if adding fields.
@@ -44,21 +42,6 @@ public struct GatewayHeader: Encodable, Equatable, Sendable {
     public var host: String?
     public var port: Int?
     public var stream: String?
-    public var sha256: String?
-    public var size: Int64?
-    public var force: Bool?
-    /// op upgrade: the user confirmed replacing a strictly newer loomd on the
-    /// dev machine (the gateway refuses without it).
-    public var allowDowngrade: Bool?
-    /// op upgrade: the running commit the user confirmed replacing with the
-    /// same build number from another commit (IN-05). The gateway refuses
-    /// unless it is still the running commit, so a push by another Mac
-    /// between the question and the upload is not overwritten.
-    public var replaceCommit: String?
-    /// op upgrade (D68, gateway capability `upgrade-preflight`): the code a
-    /// `ptyd_mismatch` refusal returned, after the user confirmed stranding
-    /// exactly the terminals it listed.
-    public var confirmTerminals: String?
     /// op http only: an idle stream the Mac keeps ready (WarmPool).
     public var warm: Bool?
 
@@ -74,20 +57,6 @@ public struct GatewayHeader: Encodable, Equatable, Sendable {
     public static func warmHTTP(credential: GatewayCredential) -> GatewayHeader {
         var header = GatewayHeader(op: .http, credential: credential)
         header.warm = true
-        return header
-    }
-
-    public static func upgrade(credential: GatewayCredential, sha256: String, size: Int64,
-                               force: Bool, allowDowngrade: Bool = false,
-                               replaceCommit: String? = nil,
-                               confirmTerminals: String? = nil) -> GatewayHeader {
-        var header = GatewayHeader(op: .upgrade, credential: credential)
-        header.sha256 = sha256
-        header.size = size
-        header.force = force
-        if allowDowngrade { header.allowDowngrade = true }
-        header.replaceCommit = replaceCommit
-        header.confirmTerminals = confirmTerminals
         return header
     }
 
@@ -165,18 +134,12 @@ public struct GatewayHeader: Encodable, Equatable, Sendable {
             out.append(contentsOf: String(value).utf8)
         }
 
-        if let allowDowngrade { appendBool("allowDowngrade", allowDowngrade) }
-        if let confirmTerminals { try appendString("confirmTerminals", confirmTerminals) }
         if let device { try appendString("device", device) }
-        if let force { appendBool("force", force) }
         if let host { try appendString("host", host) }
         if let name { try appendString("name", name) }
         try appendString("op", op.rawValue)
         if let port { appendInt("port", port) }
-        if let replaceCommit { try appendString("replaceCommit", replaceCommit) }
         if let secret { try appendString("secret", secret) }
-        if let sha256 { try appendString("sha256", sha256) }
-        if let size { appendInt("size", size) }
         if let stream { try appendString("stream", stream) }
         if let token { try appendString("token", token) }
         appendInt("v", v)
@@ -226,11 +189,6 @@ public struct GatewayReply: Decodable, Equatable, Sendable {
     public var version: String?
     public var commit: String?
     public var path: String?
-    /// upgrade refused with `ptyd_mismatch` (D68): the live terminals the
-    /// new loomd would strand, and the code that confirms exactly them.
-    public var terminals: [StrandedTerminal]?
-    public var confirm: String?
-
     public struct StrandedTerminal: Decodable, Equatable, Sendable {
         public var id: String
         public var title: String?
@@ -266,8 +224,6 @@ public struct GatewayReply: Decodable, Equatable, Sendable {
         case "banned": return .banned(text)
         case "refused": return .refused(text)
         case "unreachable": return .unreachable(text)
-        case "ptyd_mismatch" where confirm?.isEmpty == false && terminals?.isEmpty == false:
-            return .strandsTerminals(text, terminals: (terminals ?? []).map(\.label), confirm: confirm ?? "")
         default: return .rejected(text)
         }
     }
@@ -291,10 +247,6 @@ public enum GatewayError: LocalizedError, Equatable, Sendable {
     case timeout(String)
     case protocolError(String)
     case localPort(String)
-    /// The new loomd would strand these live terminals (labels); retry the
-    /// upgrade with `confirm` once the user agreed (D68).
-    case strandsTerminals(String, terminals: [String], confirm: String)
-
     /// Errors that reconnecting cannot fix; the user has to pair again.
     public var isFatal: Bool {
         switch self {
@@ -320,7 +272,6 @@ public enum GatewayError: LocalizedError, Equatable, Sendable {
         case .timeout(let s): return s
         case .protocolError(let s): return s
         case .localPort(let s): return s
-        case .strandsTerminals(let s, _, _): return s
         }
     }
 
@@ -338,13 +289,10 @@ public struct GatewayHello: Equatable, Sendable {
     /// existed, which every comparison treats as 0.
     public var build: Int?
     public var capabilities: [String]
-    /// loomd binaries the dev machine's supervisor rolled back (IN-06); the
-    /// gateway refuses to install these again. Empty on an older loomd.
     public var api: Int?
-    public var rolledBack: [RolledBackLoomd]
 
     public init(version: String?, commit: String?, ptyd: Int?, arch: String?, build: Int? = nil,
-                capabilities: [String] = [], rolledBack: [RolledBackLoomd] = [], api: Int? = nil) {
+                capabilities: [String] = [], api: Int? = nil) {
         self.version = version
         self.commit = commit
         self.ptyd = ptyd
@@ -352,23 +300,10 @@ public struct GatewayHello: Equatable, Sendable {
         self.build = build
         self.capabilities = capabilities
         self.api = api
-        self.rolledBack = rolledBack
     }
 
     /// Whether the gateway announced a capability (switch on these, not on versions).
     public func has(_ capability: String) -> Bool { capabilities.contains(capability) }
-}
-
-/// One entry of the hello's `rolledBack`: the binary's sha256 and why the
-/// supervisor rolled it back (「没有在时限内通过健康检查」…).
-public struct RolledBackLoomd: Equatable, Sendable {
-    public var sha256: String
-    public var reason: String
-
-    public init(sha256: String, reason: String) {
-        self.sha256 = sha256
-        self.reason = reason
-    }
 }
 
 public enum ControlMessage: Equatable, Sendable {
@@ -392,14 +327,8 @@ public enum ControlMessage: Equatable, Sendable {
         var build: Int?
         var capabilities: [String]?
         var api: Int?
-        var rolledBack: [RawRolledBack]?
         var stream: String?
         var channel: String?
-    }
-
-    private struct RawRolledBack: Decodable {
-        var sha256: String?
-        var reason: String?
     }
 
     /// Parses one line; nil for a line that is not a JSON object with a
@@ -415,10 +344,7 @@ public enum ControlMessage: Equatable, Sendable {
                 arch: raw.arch.map { String($0.prefix(32)) },
                 build: raw.build.map { max(0, $0) },
                 capabilities: (raw.capabilities ?? []).prefix(64).map { String($0.prefix(64)) },
-                rolledBack: (raw.rolledBack ?? []).prefix(16).compactMap { entry in
-                    guard let sha = entry.sha256?.lowercased(), isHex64(sha) else { return nil }
-                    return RolledBackLoomd(sha256: sha, reason: String((entry.reason ?? "").prefix(300)))
-                }, api: raw.api.map { max(0, $0) }))
+                api: raw.api.map { max(0, $0) }))
         case "ping": return raw.t.map(ControlMessage.ping)
         case "pong": return raw.t.map(ControlMessage.pong)
         case "open":

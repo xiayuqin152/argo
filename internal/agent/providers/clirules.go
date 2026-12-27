@@ -1536,15 +1536,15 @@ func (r RuleCommandReader) on() bool {
 }
 
 func (r RuleCommandReader) Started(a *model.Agent, call, command string, at time.Time) {
-	if !r.on() {
-		return
-	}
 	cliRulesMu.RLock()
 	builds := cliRulesState.builds
 	lanes := cliRulesState.lanes
 	cliRulesMu.RUnlock()
+	if len(builds) == 0 && len(lanes) == 0 {
+		return
+	}
+	var buildsOut []model.SCMBuild
 	if len(builds) > 0 && strings.Contains(command, "build") {
-		var out []model.SCMBuild
 		EachCommand(command, func(name string, rest []string) {
 			if AsksHelp(rest) {
 				return
@@ -1573,13 +1573,12 @@ func (r RuleCommandReader) Started(a *model.Agent, call, command string, at time
 					Type:   cmp.Or(FlagValue(rest, cb.rule.TypeFlags...), cb.rule.DefaultType),
 					Site:   FlagValue(rest, cb.rule.SiteFlags...),
 				}
-				out = append(out, b)
+				buildsOut = append(buildsOut, b)
 			}
 		})
-		a.AddSCMBuilds(call, at, out)
 	}
+	var lanesOut []model.LaneUse
 	if len(lanes) > 0 {
-		var out []model.LaneUse
 		for _, cl := range lanes {
 			if cl.rule.QuickToken != "" && !strings.Contains(command, cl.rule.QuickToken) {
 				continue
@@ -1605,10 +1604,21 @@ func (r RuleCommandReader) Started(a *model.Agent, call, command string, at time
 				if cl.rule.PSMPos > 0 && len(path) > cl.rule.PSMPos && psmRE.MatchString(path[cl.rule.PSMPos]) && strings.Contains(path[cl.rule.PSMPos], ".") {
 					u.PSM = path[cl.rule.PSMPos]
 				}
-				out = append(out, u)
+				lanesOut = append(lanesOut, u)
 			})
 		}
-		a.AddLanes(out)
+	}
+	if len(buildsOut) == 0 && len(lanesOut) == 0 {
+		return
+	}
+	if !r.on() {
+		return
+	}
+	if len(buildsOut) > 0 {
+		a.AddSCMBuilds(call, at, buildsOut)
+	}
+	if len(lanesOut) > 0 {
+		a.AddLanes(lanesOut)
 	}
 }
 
@@ -1624,21 +1634,34 @@ func (r RuleCommandReader) Returned(a *model.Agent, call string, result func() (
 }
 
 func extractBuildVersion(out string) string {
-	out = strings.ReplaceAll(strings.ReplaceAll(out, `\\`, `\`), `\"`, `"`)
-	out = strings.ReplaceAll(out, `\"`, `"`)
+	if strings.Contains(out, `\\`) {
+		out = strings.ReplaceAll(out, `\\`, `\`)
+	}
+	if strings.Contains(out, `\"`) {
+		out = strings.ReplaceAll(out, `\"`, `"`)
+		if strings.Contains(out, `\"`) {
+			out = strings.ReplaceAll(out, `\"`, `"`)
+		}
+	}
 	seen := map[string]bool{}
 	for _, m := range ruleBuildVersionRE.FindAllStringSubmatch(out, -1) {
 		seen[m[1]] = true
 	}
 	if len(seen) == 1 {
 		for v := range seen {
-			return v
+			return strings.Clone(v)
 		}
 	}
 	if len(seen) > 1 {
 		return ""
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for rest := out; len(rest) > 0; {
+		var line string
+		if i := strings.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			line, rest = rest, ""
+		}
 		var v struct {
 			Data struct {
 				Version string `json:"version"`

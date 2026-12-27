@@ -3,6 +3,7 @@ package paths
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -19,21 +20,39 @@ var ErrNotRegular = errors.New("不是普通文件")
 // symlink; fstat decides on the opened inode, and O_NONBLOCK is cleared
 // before the file is handed out.
 func OpenRegular(path string, flags int, perm os.FileMode) (*os.File, error) {
-	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
+	return openRegular(unix.AT_FDCWD, path, flags, perm)
+}
+
+func openRegular(parent int, path string, flags int, perm os.FileMode) (*os.File, error) {
+	name := path
+	if parent != unix.AT_FDCWD {
+		name = filepath.Base(path)
+	}
+	fd, err := unix.Openat(parent, name, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
 		syscall.Close(fd)
 		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
 	}
-	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+	if err := checkRegular(&st, parent != unix.AT_FDCWD); err != nil {
 		syscall.Close(fd)
-		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	if fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err == nil {
 		unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl&^unix.O_NONBLOCK)
 	}
 	return os.NewFile(uintptr(fd), path), nil
+}
+
+func checkRegular(st *unix.Stat_t, private bool) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return ErrNotRegular
+	}
+	if private && (int(st.Uid) != os.Getuid() || st.Nlink != 1) {
+		return errors.New("文件属于其他用户或有多个硬链接")
+	}
+	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"loom/internal/agent/providers"
 	"loom/internal/paths"
 	"loom/internal/sessions"
 	"loom/internal/statefile"
@@ -31,6 +32,30 @@ type vaultRootEntry struct {
 	context string // "root:<saved root path>"
 }
 
+// Both labels are shared by all sessions attributed to a workspace.
+type vaultNames struct {
+	project, workspace string
+}
+
+func (s *Server) vaultNames(ws workspace.Workspace) vaultNames {
+	project := s.projectNameForWorkspace(ws)
+	return vaultNames{project, workspaceLabel(project, ws.Name)}
+}
+
+// Resolve each native cwd once per listing. A later request must see
+// symlink changes, even for an otherwise unchanged workspace.
+func cachedVaultOwner(resolve func(string) (workspace.Workspace, string)) func(string) (workspace.Workspace, string) {
+	owners := make(map[string]vaultRootEntry)
+	return func(cwd string) (workspace.Workspace, string) {
+		entry, ok := owners[cwd]
+		if !ok {
+			entry.ws, entry.context = resolve(cwd)
+			owners[cwd] = entry
+		}
+		return entry.ws, entry.context
+	}
+}
+
 // vaultIndex is the revision-pinned workspace attribution of session cwds.
 // Every root is indexed under each of its spellings (the saved path and its
 // symlink-resolved form), so an owner lookup walks the cwd's ancestors
@@ -48,15 +73,10 @@ type vaultIndex struct {
 	// register the same path, the first one in Store.List order wins, which
 	// matches vaultOwner's first-deepest-match rule.
 	roots map[string]vaultRootEntry
-	// aliases records the symlink-resolved target of every root that has a
-	// saved-vs-canonical spelling pair. A Store write cannot observe a symlink
-	// being repointed at runtime, so the fast path re-resolves only these
-	// roots (usually zero or one, e.g. /home → /real/home) and rebuilds when
-	// any target changed. Roots without an alias need no filesystem calls.
+	// Track aliases and unresolved roots. A missing link or target can leave
+	// only the saved spelling until it comes back, without a Store write.
 	aliases map[string]string
-	// projectName maps workspace id to its project display name ("" for a
-	// standalone workspace).
-	projectName map[string]string
+	names   map[string]vaultNames // by workspace ID
 	// workspaces is the workspace filter options, in Store.List order.
 	workspaces []vaultOption
 	// projects is the real-project filter options, in Store.List order.
@@ -71,10 +91,10 @@ func (ix *vaultIndex) owner(cwd string) (workspace.Workspace, string) {
 }
 
 func (ix *vaultIndex) ownerMatchedDir(cwd string) (workspace.Workspace, string, string) {
-	if cwd == "" {
+	dir := providers.SessionDir(cwd)
+	if dir == "" {
 		return workspace.Workspace{}, "", ""
 	}
-	dir := filepath.Clean(cwd)
 	for {
 		if entry, ok := ix.roots[dir]; ok {
 			return entry.ws, entry.context, dir
@@ -87,14 +107,11 @@ func (ix *vaultIndex) ownerMatchedDir(cwd string) (workspace.Workspace, string, 
 	}
 }
 
-// aliasesChanged reports that a symlinked root now resolves somewhere else
-// (or no longer resolves), which a Store revision cannot observe. A failed
-// resolution is treated as a change so the rebuild re-derives the
-// nearest-existing-ancestor spelling instead of keeping a stale target.
+// Compare the same nearest-ancestor spelling as the index so a root that
+// stays offline doesn't invalidate every search.
 func (ix *vaultIndex) aliasesChanged() bool {
 	for saved, resolved := range ix.aliases {
-		current, err := filepath.EvalSymlinks(saved)
-		if err != nil || current != resolved {
+		if paths.Canonical(saved) != resolved {
 			return true
 		}
 	}
@@ -208,50 +225,42 @@ func (s *Server) newVaultIndex() (*vaultIndex, error) {
 		return nil, err
 	}
 	idx := &vaultIndex{
-		revision:    rev,
-		linkedRev:   linkedRev,
-		textRev:     textRev,
-		wsStamp:     wsStamp,
-		roots:       map[string]vaultRootEntry{},
-		aliases:     map[string]string{},
-		projectName: map[string]string{},
-		workspaces:  []vaultOption{},
-		projects:    []vaultOption{},
+		revision:   rev,
+		linkedRev:  linkedRev,
+		textRev:    textRev,
+		wsStamp:    wsStamp,
+		roots:      map[string]vaultRootEntry{},
+		aliases:    map[string]string{},
+		names:      map[string]vaultNames{},
+		workspaces: []vaultOption{},
+		projects:   []vaultOption{},
 	}
 	seenProjects := map[string]bool{}
-	rootSpellings := map[string][]string{}
+	seenRoots := map[string]bool{}
 	for _, ws := range list {
-		name := s.projectNameForWorkspace(ws)
-		idx.projectName[ws.ID] = name
-		idx.workspaces = append(idx.workspaces, vaultOption{ID: ws.ID, Name: workspaceLabel(name, ws.Name)})
+		names := s.vaultNames(ws)
+		idx.names[ws.ID] = names
+		idx.workspaces = append(idx.workspaces, vaultOption{ID: ws.ID, Name: names.workspace})
 		if ws.ProjectID != "" && !seenProjects[ws.ProjectID] {
 			seenProjects[ws.ProjectID] = true
-			idx.projects = append(idx.projects, vaultOption{ID: ws.ProjectID, Name: name})
+			idx.projects = append(idx.projects, vaultOption{ID: ws.ProjectID, Name: names.project})
 		}
 		for _, root := range ws.Roots {
 			// Workspaces can share a saved root. Resolve it once for the whole
 			// index so every occurrence and its alias comparison share a target.
 			saved := filepath.Clean(root.Path)
-			spellings, seen := rootSpellings[saved]
-			if !seen {
-				spellings = paths.Spellings(saved)
-				rootSpellings[saved] = spellings
+			if seenRoots[saved] {
+				continue
+			}
+			seenRoots[saved] = true
+			real, complete := paths.CanonicalWithStatus(saved)
+			if !complete || real != saved {
+				idx.aliases[saved] = real
 			}
 			entry := vaultRootEntry{ws: ws, context: "root:" + root.Path}
-			for _, spelling := range spellings {
-				key := filepath.Clean(spelling)
+			for _, key := range []string{saved, real} {
 				if _, exists := idx.roots[key]; !exists {
 					idx.roots[key] = entry
-				}
-			}
-			// Only roots saved through a symlink have two spellings; those are
-			// the ones a runtime repoint can invalidate. Native CLIs record the
-			// resolved (canonical) cwd, so a newly created alias above a
-			// canonically-saved root changes no attribution until the root is
-			// re-saved through it, which is itself a Store write.
-			if len(spellings) == 2 {
-				if _, seen := idx.aliases[spellings[0]]; !seen {
-					idx.aliases[spellings[0]] = spellings[1]
 				}
 			}
 		}

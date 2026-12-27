@@ -18,6 +18,7 @@ func ExternalProcessFixture(t *testing.T, session providers.ManualSession) func(
 	t.Helper()
 	fakeProcesses(t, procid.Info{PID: 61, PPID: 1, PGID: 61, Name: "codex", Argv: []string{"codex"}, Start: "fixture-start"})
 	list, bind := listPIDs, bindSession
+	session.PID = 61
 	available := true
 	listPIDs = func() (procid.Listing, bool) {
 		if !available {
