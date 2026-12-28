@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -86,6 +87,7 @@ func TaskInput(role Role, t TaskMeta, prompt string) string {
 	}
 	b.WriteString(autonomyNotes[t.Autonomy])
 	b.WriteString("\n任务族：" + t.TaskID + "；执行：" + t.ID + "。\n")
+	b.WriteString(taskHierarchyContract(t))
 	if t.InReplyTo != "" {
 		b.WriteString("这是对问题 " + t.InReplyTo + " 的答复。\n")
 	}
@@ -97,6 +99,96 @@ func TaskInput(role Role, t TaskMeta, prompt string) string {
 	b.WriteString(completionRequirements)
 	b.WriteString("\n")
 	return b.String()
+}
+
+func taskHierarchyContract(t TaskMeta) string {
+	if t.Level == nil && t.ParentTaskID == nil {
+		return ""
+	}
+	levelLabel := "未记录"
+	if t.Level != nil {
+		levelLabel = fmt.Sprintf("L%d", *t.Level)
+	}
+	parentLabel := "未记录"
+	if t.ParentTaskID != nil {
+		if *t.ParentTaskID == "" {
+			parentLabel = "Lead（L0）"
+		} else {
+			parentLabel = "任务 " + *t.ParentTaskID
+		}
+	}
+	var b strings.Builder
+	b.WriteString("层级契约：当前层级 " + levelLabel + "；直属上级：" + parentLabel + "。\n")
+	if t.Level != nil && *t.Level >= 3 {
+		b.WriteString("派发边界：当前已是 L3 叶节点，禁止继续拆派下级任务（argo task start 会被拒绝）；请直接在授权范围内完成并向直属上级汇报。\n")
+		return b.String()
+	}
+	if t.Autonomy == AutonomyReadonly {
+		b.WriteString("派发边界：当前为 readonly 只读节点，仅在必要时可继续派只读子任务，禁止任何写操作或合入。\n")
+		return b.String()
+	}
+	b.WriteString("子树规则：需要继续拆分时最多派到 L3；盘点、收件、等待或停止自身直属下级一律加 --children（task list/inbox/wait/stop/board --children），禁止跨子树操作兄弟节点。\n")
+	b.WriteString("收口守卫：汇报 done 前必须等待所有下级任务结束并处理完阻塞提问，否则结果自动降级为 partial；父任务被停止时默认级联停止活跃下级。\n")
+	if !t.Resume && strings.EqualFold(t.Role, "sub-leader") {
+		b.WriteString("子负责人职责：将子目标拆解为互不冲突的子工作树（--worktree），独立盲审（--review-task）并合入自身特性工作树验收通过后，再向上级汇总交付。\n")
+	}
+	return b.String()
+}
+
+// unresolvedChildTasksForParent scans task records strictly read-only (safe
+// while holding withTaskLock(parent.ID)) and returns any unfinished non-stopped
+// descendant executions or direct children whose latest round is still blocked
+// on an unanswered question.
+func unresolvedChildTasksForParent(parent TaskMeta) []string {
+	if parent.ID == "" {
+		return nil
+	}
+	tasks, _, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil || len(tasks) == 0 {
+		return nil
+	}
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	var teamRuns map[string]bool
+	if parent.Run != "" {
+		if r, rerr := TeamRuns(parent.Run); rerr == nil {
+			teamRuns = r
+		}
+	}
+	inSameTeam := func(t TaskMeta) bool {
+		if parent.Run == "" {
+			return t.Run == "" && t.Team == parent.Team
+		}
+		if teamRuns != nil {
+			return teamRuns[t.Run]
+		}
+		return t.Run == parent.Run
+	}
+	parentFam := FamilyID(parent)
+	latest := LatestTaskRounds(tasks)
+	var unresolved []string
+	for _, c := range tasks {
+		if c.ID == parent.ID || !inSameTeam(c) {
+			continue
+		}
+		if !isTaskInSubtree(c, parent.ID, parentFam, byID) {
+			continue
+		}
+		if !c.Ended() && !c.StopRequested || CheckInProgress(c) || c.AutoPending {
+			unresolved = append(unresolved, c.ID)
+			continue
+		}
+		if c.ParentTaskID != nil && (*c.ParentTaskID == parent.ID || (parentFam != "" && (*c.ParentTaskID == parentFam || FamilyID(byID[*c.ParentTaskID]) == parentFam))) {
+			if cur := latest[FamilyID(c)]; cur != nil && cur.ID == c.ID &&
+				c.Status == TaskDone && c.Outcome == OutcomeBlocked && !c.AutoPending && c.AutoNext == "" && TaskAsk(c) != "" {
+				unresolved = append(unresolved, c.ID)
+			}
+		}
+	}
+	sort.Strings(unresolved)
+	return unresolved
 }
 
 // gatewayPattern matches failures of the CLI's endpoint rather than of the
@@ -746,9 +838,11 @@ func taskFrameDiagnosticField(path string) string {
 // process exited): the state, the answer, the native session, the report
 // and whether a failure is the gateway's.
 func finishTask(t *TaskMeta, waitErr error) {
+	clearWaitingLeases(t.ID)
 	t.setError("", "", "")
 	t.Gateway = false
 	t.RetryAt = nil
+	t.ActiveChildren = nil
 	if t.StopRequested {
 		t.Status = TaskCancelled
 		return
@@ -817,6 +911,17 @@ func finishTask(t *TaskMeta, waitErr error) {
 	}
 	t.Status = TaskDone
 	if waitErr == nil && !stream.IsError && streamErr == nil {
+		if t.ID != "" && t.Report != nil && t.Report.Status == "done" {
+			if unresolved := unresolvedChildTasksForParent(*t); len(unresolved) > 0 {
+				t.ActiveChildren = unresolved
+				rep := taskCloneReport(t.Report)
+				rep.Status = "partial"
+				t.Report = rep
+				if t.ReportError == "" {
+					t.ReportError = fmt.Sprintf("仍有未结束或待处理的下级任务（%s），未采纳为完成", strings.Join(unresolved, "、"))
+				}
+			}
+		}
 		return
 	}
 	t.Status = TaskFailed

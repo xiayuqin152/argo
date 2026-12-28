@@ -23,6 +23,7 @@ import { laterChoices, laterText, isDeliveryUnknown, nativeLabel, UNKNOWN_DELIVE
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { agentEventsFeed } from './agents-feed.js';
 import { prepareAgentMembers } from './agent-members-model.js';
+import { memberBreadcrumb } from './team-model.js';
 import { confirmAgents } from './boot-snapshot.js';
 import { catalogOf } from './hosts.js';
 import { displayName } from './agent-name.js';
@@ -1581,8 +1582,18 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
   if (childCount > 0) {
     const title = '子代理记录';
     const ordered = memberOrder.reduce((rs, fn) => fn(rs, p), records);
-    const shown = ordered.filter((m) => !m.history).length;
-    body.append(h('div.sec', title, h('span.count-pill', String(Math.max(0, shown - 1)))));
+    let hiddenNonHistory = 0;
+    for (let i = 1; i < ordered.length; i++) {
+      if (ordered[i].collapsed && ordered[i].subtree?.total > 0) hiddenNonHistory += ordered[i].subtree.total;
+    }
+    const shown = ordered.filter((m) => !m.history).length + hiddenNonHistory;
+    const treeCost = d.treeUsage?.costKnown && typeof d.treeUsage.cost === 'number'
+      ? ((!d.treeUsage.currency || d.treeUsage.currency === 'USD') ? `$${d.treeUsage.cost.toFixed(2)}` : `${d.treeUsage.currency} ${d.treeUsage.cost.toFixed(2)}`) : '';
+    const treeSummary = d.treeUsage?.tokensKnown
+      ? h('span.sub.tree-usage', { title: `整棵团队树累计 Token：${(d.treeUsage.tokensTotal || 0).toLocaleString()}${treeCost ? ' · 估算开销 ' + treeCost : ''}` },
+        `全树 ${Math.round((d.treeUsage.tokensTotal || 0) / 1000)}k tok${treeCost ? ' · ' + treeCost : ''}`)
+      : null;
+    body.append(h('div.sec', title, h('span.count-pill', String(Math.max(0, shown - 1))), treeSummary));
     const list = h('div.agent-list', { key: 'member-list', role: 'list', 'aria-label': title, tabindex: '-1', dataset: { key: 'member-list' } });
     list._x = []; // fresh plan chips/member extensions, excluded from reuse
     let box = list, boxKey = null;
@@ -1615,13 +1626,36 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
       const name = idx === 0 ? (leader ? '主 Agent' : sessionName(p)) : (m.name || m.id);
       const depthUnknown = idx > 0 && m.depth == null;
       const displayDepth = Number.isFinite(m.treeDepth) ? m.treeDepth : (Number.isFinite(m.depth) ? m.depth : 0);
+      const hasRecordedLevel = idx > 0 && !m.history && Number.isInteger(m.depth) && m.depth >= 1 && m.depth <= 3;
+      const guides = idx > 0 && Number.isFinite(m.treeDepth) && m.treeDepth > 1 && Array.isArray(m.ancestorLast)
+        ? h('span.tree-guides', { 'aria-hidden': 'true' },
+          ...m.ancestorLast.slice(1).map((ancLast, gi) => h('span.tree-guide' + (ancLast ? '.empty' : '.rail'), { style: { left: `${15 + (gi + 1) * 14}px` } })),
+          h('span.tree-guide.elbow' + (m.isLastChild ? '.last' : ''), { style: { left: `${15 + (m.treeDepth - 1) * 14}px` } }))
+        : null;
+      const toggleBtn = idx > 0 && m.hasChildren && !m.history && m.key
+        ? h('button.tree-toggle', {
+          key: 'toggle:' + m.id, type: 'button', dataset: { key: 'toggle:' + m.id },
+          'aria-expanded': String(!m.collapsed),
+          'aria-label': `${m.collapsed ? '展开' : '折叠'} ${name} 的下级子树`,
+          title: m.collapsed ? '展开下级子树' : '折叠下级子树',
+          onclick: (e) => {
+            e.stopPropagation();
+            const set = (p.treeCollapsed ||= new Set());
+            if (set.has(m.key)) set.delete(m.key); else set.add(m.key);
+            p.render();
+          },
+        }, icon(m.collapsed ? 'chevron' : 'chevronDown'))
+        : null;
       const plan = planChip(m.plan, `member:${a?.run}:${m.id}`, () => memberRecords(p.detail, p.agent).find((x) => String(x.id) === String(m.id))?.plan, { tabStop: true });
       if (plan) list._x.push(plan);
-      box.append(h('div.list-row', {
+      box.append(h('div.list-row' + (guides ? '.tree-row' : ''), {
         key: 'member:' + m.id, role: 'listitem', tabindex: '0', dataset: { key: 'member:' + m.id }, style: { paddingLeft: `${8 + displayDepth * 14}px` }, title: '查看成员状态与改动',
         'aria-label': `查看 ${name} 的状态与改动${depthUnknown ? '，层级未记录' : ''}`,
-        onclick: () => p.openMember(m.id), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); p.openMember(m.id); } },
-      }, statusEl(m.status, { sm: true, label: statusText(m.status) }), cliLogo(m.cli || a?.profile), h('span.nm', name),
+        onclick: () => p.openMember(m.id), onkeydown: (e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); p.openMember(m.id); } },
+      }, guides, toggleBtn, statusEl(m.status, { sm: true, label: statusText(m.status) }), cliLogo(m.cli || a?.profile),
+        hasRecordedLevel ? h('span.level-badge.level-' + m.depth, { title: `记录层级 L${m.depth}` }, `L${m.depth}`) : null,
+        h('span.nm', name),
+        m.subtree?.text ? h('span.subtree-pill.' + (m.subtree.tone || 'idle'), { title: m.subtree.title || m.subtree.text }, m.subtree.text) : null,
         depthUnknown ? h('span.sub', '层级未记录') : null, h('span.sub', m.now || ''),
         idx > 0 ? durationNode(m, m.status === 'active' ? durationSiblings() : null) : null,
         pct === null ? null : h('span.sub.usage' + (mm.contextWarn ? '.warn' : ''), { style: { flex: 'none' }, title: usageText(m.usage) }, `上下文 ${pct}%`),
@@ -1718,7 +1752,8 @@ async function renameAgentFromPane(p) {
   if (p.agent) return renameAgentDialog(p.agent, p);
 }
 function renderMemberView(p, body, { retainMember = false } = {}) {
-  body.append(h('div.asp-back-row', h('button.btn.sm', { type: 'button', dataset: { key: 'member-back' }, onclick: () => p.back() }, icon('back'), '返回')));
+  const backRow = h('div.asp-back-row', h('button.btn.sm', { type: 'button', dataset: { key: 'member-back' }, onclick: () => p.back() }, icon('back'), '返回'));
+  body.append(backRow);
   const m = p.member;
   if (!m || (m.loading && !m.data)) { body.append(h('div.dr-now', '正在读取成员信息…')); return; }
   if (!m.data) {
@@ -1733,6 +1768,34 @@ function renderMemberView(p, body, { retainMember = false } = {}) {
   }
   const a = p.agent || {};
   const rec = m.data;
+  if (typeof memberBreadcrumb === 'function') {
+    const baseMembers = p.detail?.members || p.agent?.members || [];
+    const roster = baseMembers.some((x) => String(x.id) === String(rec.id)) ? baseMembers : [...baseMembers, rec];
+    const crumbs = memberBreadcrumb(roster, rec.id, {
+      leadId: p.detail?.id ?? p.agent?.id ?? null,
+      leadName: isLeader(p.agent, p.detail) ? '主 Agent' : sessionName(p),
+    }) || [];
+    if (crumbs.length > 1) {
+      const nav = h('nav.member-breadcrumb', { 'aria-label': '层级路径' });
+      crumbs.forEach((c, idx) => {
+        if (idx > 0) nav.append(h('span.crumb-sep', { 'aria-hidden': 'true' }, '›'));
+        if (c.unknown) {
+          nav.append(h('span.crumb-unknown', c.name));
+          return;
+        }
+        const badge = c.levelText ? h('span.level-badge' + (c.level ? '.level-' + c.level : ''), c.levelText) : null;
+        if (c.isCurrent) {
+          nav.append(h('span.crumb-cur', { 'aria-current': 'page' }, badge, c.name));
+        } else {
+          nav.append(h('button.crumb-link', {
+            type: 'button',
+            onclick: () => (c.isLead ? p.back() : p.openMember(c.id)),
+          }, badge, c.name));
+        }
+      });
+      backRow.append(nav);
+    }
+  }
   const cwd = agentCwd(app.ws, rec.cwd, effectiveCwd(a));
   body.append(recordMeta(rec.status, rec.name || rec.id, rec.cli || a.profile, cwd));
   {

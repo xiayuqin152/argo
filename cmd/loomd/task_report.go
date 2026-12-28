@@ -41,6 +41,9 @@ func taskReportReadError(id string, cause error, detail ...string) error {
 }
 
 func readTaskReport(id string) (string, error) {
+	if err := providers.AuthorizeTaskObservationReadOnly(id); err != nil {
+		return "", err
+	}
 	task, err := providers.ReadTask(id)
 	if err != nil {
 		return "", err

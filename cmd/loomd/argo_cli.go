@@ -1190,6 +1190,7 @@ func argoReadLimits() (providers.LimitsEdit, error) {
 	}
 	v := providers.LimitsEdit{
 		Limit: c.Total, Limits: make(map[string]int, len(c.Rows)),
+		TierReserved: c.TierReserved, TierLimits: c.TierLimits,
 		MaxLoad: c.MaxLoad, MaxCPU: c.MaxCPU, MaxMem: c.MaxMem,
 		Upstream: c.Upstream, UpstreamErrors: c.UpstreamErrors,
 		UpstreamSessions: c.UpstreamSessions, UpstreamHold: c.UpstreamHold,
@@ -1219,7 +1220,7 @@ func argoLimitsUpdate(raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	for k, value := range changes {
-		if _, ok := next[k]; !ok {
+		if _, ok := next[k]; !ok && k != "tierReserved" && k != "tierLimits" {
 			return nil, usageError(fmt.Errorf("未知 limits 字段 %s", k))
 		}
 		next[k] = value

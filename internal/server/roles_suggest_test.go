@@ -34,10 +34,10 @@ func TestRolesDefaultPublicCLIsAndGuard(t *testing.T) {
 	}
 	var view rolesView
 	e.api(http.MethodGet, "/api/roles", nil, &view)
-	if view.Custom || len(view.Roles) != 4 {
+	if view.Custom || len(view.Roles) != 5 {
 		t.Fatalf("default role table: %+v", view)
 	}
-	want := []string{"Claude Code", "Claude Code", "Codex", "Claude Code"}
+	want := []string{"Claude Code", "Claude Code", "Codex", "Claude Code", "Claude Code"}
 	for i, role := range view.Roles {
 		if !role.Available || role.CLI != want[i] || role.Profile != want[i] || role.Command == "" || len(role.Suggest) != 0 {
 			t.Fatalf("default %s did not use its public CLI: %+v", role.Name, role)

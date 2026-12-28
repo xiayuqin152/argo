@@ -25,14 +25,23 @@ func taskList(args []string) error {
 	counts := f.Bool("counts", false, "print read-only JSON totals by status and recorded profile/model (implies --json; excludes --summary)")
 	active := f.Bool("active", false, "only unfinished process executions (queued, starting or running)")
 	latest := f.Bool("latest", false, "only the current latest execution of each task family")
+	children := f.Bool("children", false, "only direct child executions of the calling task/Leader")
 	if err := parseCommand(f, args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
-		return usageError(errors.New("usage: argo task list [--run RUN] [--team NAME] [--json|--summary|--counts] [--active] [--latest]"))
+		return usageError(errors.New("usage: argo task list [--run RUN] [--team NAME] [--children] [--json|--summary|--counts] [--active] [--latest]"))
 	}
 	if *counts && *summary {
 		return usageError(errors.New("task list: --counts and --summary are mutually exclusive"))
+	}
+	var childScope providers.TaskChildScope
+	if *children {
+		var err error
+		childScope, err = providers.CallerChildScope(*run)
+		if err != nil {
+			return err
+		}
 	}
 	runs, err := providers.TeamRuns(*run)
 	if err != nil {
@@ -61,13 +70,33 @@ func taskList(args []string) error {
 			}
 		}
 	}
+	var byID map[string]providers.TaskMeta
+	if *children {
+		byID = make(map[string]providers.TaskMeta, len(tasks))
+		for _, t := range tasks {
+			byID[t.ID] = t
+		}
+	}
+	var visibleTasks []providers.TaskMeta
+	if !*children {
+		var verr error
+		visibleTasks, verr = providers.FilterVisibleTasksForCaller(tasks)
+		if verr != nil {
+			return verr
+		}
+		tasks = visibleTasks
+	}
 	var latestIDs map[string]string
 	if *summary || *latest {
 		latestIDs = taskListLatest(tasks)
 	}
 	out := tasks[:0]
 	for _, t := range tasks {
-		if *run != "" && !runs[t.Run] || *team != "" && t.Team != *team {
+		if *children {
+			if !childScope.MatchesDirectChild(t, byID) || (*team != "" && t.Team != *team) {
+				continue
+			}
+		} else if *run != "" && !runs[t.Run] || *team != "" && t.Team != *team {
 			continue
 		}
 		if !taskListMatches(t, latestIDs, *active, *latest) {

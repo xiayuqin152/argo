@@ -321,6 +321,248 @@ export function groupFamilies(records, run, expanded) {
 export const teamRootKey = (run) => `${run}:lead`;
 export const teamNodeKey = (run, id) => `${run}:member:${String(id)}`;
 
+// Recorded hierarchy badge (reads ONLY verified depth/level, never display treeDepth).
+export function levelBadge(record) {
+  const raw = record?.depth ?? record?.level ?? record?.task?.level;
+  if (!Number.isInteger(raw) || raw < 1 || raw > 3) return null;
+  return { level: raw, text: `L${raw}`, title: `记录层级 L${raw}` };
+}
+
+function classifyRollupMember(m, out) {
+  out.total++;
+  const life = memberLifecycle(m);
+  if (life === 'running') { out.running++; out.active++; return; }
+  if (life === 'starting') { out.starting++; out.active++; return; }
+  if (life === 'queued') { out.queued++; out.active++; return; }
+  if (life === 'waiting') {
+    out.waiting++;
+    out.active++;
+    if (!out.primaryBlockedId) out.primaryBlockedId = m.id;
+    return;
+  }
+  const st = m?.task?.state || m?.status || '';
+  if (st === 'failed' || st === 'crashed' || st === 'error' || m?.task?.outcome === 'failed' || m?.task?.outcome === 'protocol_error') {
+    out.failed++;
+    return;
+  }
+  if (st === 'cancelled') { out.cancelled++; return; }
+  out.done++;
+}
+
+function addRollupCounts(dst, src) {
+  dst.total += src.total;
+  dst.active += src.active;
+  dst.running += src.running;
+  dst.starting += src.starting;
+  dst.queued += src.queued;
+  dst.waiting += src.waiting;
+  dst.done += src.done;
+  dst.failed += src.failed;
+  dst.cancelled += src.cancelled;
+  if (!dst.primaryBlockedId && src.primaryBlockedId) dst.primaryBlockedId = src.primaryBlockedId;
+}
+
+function emptyRollup() {
+  return { total: 0, active: 0, running: 0, starting: 0, queued: 0, waiting: 0, done: 0, failed: 0, cancelled: 0, primaryBlockedId: null };
+}
+
+function formatRollupCost(usage) {
+  if (!usage?.costKnown || typeof usage.cost !== 'number' || !Number.isFinite(usage.cost)) return '';
+  const sym = (!usage.currency || usage.currency === 'USD') ? '$' : `${usage.currency} `;
+  return usage.cost >= 1 ? `${sym}${usage.cost.toFixed(2)}` : `${sym}${usage.cost.toFixed(3).replace(/0$/, '')}`;
+}
+
+export function subtreeRollupBadge(rollup, subtreeUsage = null) {
+  if (!rollup || rollup.total <= 0) return null;
+  const parts = [];
+  if (rollup.waiting > 0) parts.push(`${rollup.waiting} 待处理`);
+  if (rollup.running + rollup.starting > 0) parts.push(`${rollup.running + rollup.starting} 运行`);
+  if (rollup.queued > 0) parts.push(`${rollup.queued} 排队`);
+  if (rollup.failed > 0) parts.push(`${rollup.failed} 失败`);
+  if (!parts.length && rollup.done > 0) parts.push(`${rollup.done} 完成`);
+  if (!parts.length && rollup.cancelled > 0) parts.push(`${rollup.cancelled} 取消`);
+  const costText = formatRollupCost(subtreeUsage);
+  const text = `子树 ${rollup.total}${parts.length ? ' · ' + parts.slice(0, 2).join(' · ') : ''}${costText ? ' · ' + costText : ''}`;
+  let tone = 'idle';
+  if (rollup.waiting > 0) tone = 'warn';
+  else if (rollup.failed > 0) tone = 'bad';
+  else if (rollup.active > 0) tone = 'active';
+  else if (rollup.done > 0) tone = 'ok';
+  const details = [
+    `下级共 ${rollup.total} 项`,
+    rollup.running ? `运行中 ${rollup.running}` : '',
+    rollup.starting ? `启动中 ${rollup.starting}` : '',
+    rollup.queued ? `排队中 ${rollup.queued}` : '',
+    rollup.waiting ? `待答复/受阻 ${rollup.waiting}` : '',
+    rollup.done ? `已完成 ${rollup.done}` : '',
+    rollup.failed ? `失败 ${rollup.failed}` : '',
+    rollup.cancelled ? `已取消 ${rollup.cancelled}` : '',
+    subtreeUsage?.tokensKnown ? `子树累计 ${(subtreeUsage.tokensTotal || 0).toLocaleString()} tokens` : '',
+    costText ? `子树开销 ${costText}` : '',
+  ].filter(Boolean);
+  return { text, tone, title: details.join(' · ') };
+}
+
+export function subtreeRollup(members, parentId, { leadId = null } = {}) {
+  const rows = teamTreeRows(members, '_rollup', { leadId });
+  const target = String(parentId ?? '');
+  let start = -1, baseDepth = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (String(rows[i].id) === target) {
+      start = i;
+      baseDepth = rows[i].treeDepth;
+      break;
+    }
+  }
+  const out = emptyRollup();
+  if (start < 0) return out;
+  for (let i = start + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.treeDepth <= baseDepth) break;
+    if (!r.history) classifyRollupMember(r, out);
+  }
+  return out;
+}
+
+export function memberBreadcrumb(members, targetId, { leadId = null, leadName = '主 Agent' } = {}) {
+  const list = Array.isArray(members) ? members : [];
+  if (targetId === null || targetId === undefined || String(targetId) === '') return [];
+  const byId = new Map(list.map((m) => [String(m.id), m]));
+  const byTask = new Map(list.filter((m) => m?.task).map((m) => [String(m.task.id), m]));
+  const findMember = (id) => {
+    const key = String(id);
+    if (byId.has(key)) return byId.get(key);
+    const raw = key.startsWith('task:') ? key.slice(5) : key;
+    if (byTask.has(raw)) return byTask.get(raw);
+    return byId.get('task:' + raw) || null;
+  };
+  const target = findMember(targetId);
+  if (!target) return [];
+  if (target.lead === true || target.depth === 0 || (leadId !== null && leadId !== undefined && String(target.id) === String(leadId))) {
+    return [];
+  }
+  const chain = [];
+  const seen = new Set();
+  let cur = target;
+  let reachedLead = false;
+  let unrecordedGap = false;
+  let omittedAncestors = false;
+  while (cur && !seen.has(String(cur.id))) {
+    seen.add(String(cur.id));
+    const badge = levelBadge(cur);
+    chain.push({
+      id: cur.id,
+      name: cur.name || String(cur.id),
+      level: badge?.level ?? null,
+      levelText: badge?.text || '',
+      isLead: false,
+      isCurrent: cur === target,
+      unknown: false,
+    });
+    const pid = cur.parentId;
+    if (pid === null || pid === undefined || String(pid) === '') {
+      unrecordedGap = true;
+      break;
+    }
+    if (leadId !== null && leadId !== undefined && String(pid) === String(leadId)) {
+      reachedLead = true;
+      break;
+    }
+    const next = findMember(pid);
+    if (!next || next === cur) {
+      if (cur.depth === 1) {
+        reachedLead = true;
+      } else if (next !== cur) {
+        const parentIdStr = String(pid).startsWith('task:') || !String(cur.id).startsWith('task:') ? String(pid) : 'task:' + String(pid);
+        const parentLvl = Number.isInteger(cur.depth) && cur.depth > 1 ? cur.depth - 1 : null;
+        chain.push({
+          id: parentIdStr,
+          name: String(pid).replace(/^task:/, ''),
+          level: parentLvl,
+          levelText: parentLvl ? `L${parentLvl}` : '',
+          isLead: false,
+          isCurrent: false,
+          unknown: false,
+        });
+        if (parentLvl === 1) reachedLead = true;
+        else omittedAncestors = true;
+      } else {
+        unrecordedGap = true;
+      }
+      break;
+    }
+    cur = next;
+  }
+  chain.reverse();
+  const crumbs = [{
+    id: leadId,
+    name: leadName || '主 Agent',
+    level: 0,
+    levelText: 'L0',
+    isLead: true,
+    isCurrent: false,
+    unknown: false,
+  }];
+  if (unrecordedGap && !reachedLead) {
+    crumbs.push({ id: null, name: '上级未记录', level: null, levelText: '', isLead: false, isCurrent: false, unknown: true });
+  } else if (omittedAncestors && !reachedLead) {
+    crumbs.push({ id: null, name: '…', level: null, levelText: '', isLead: false, isCurrent: false, unknown: true });
+  }
+  crumbs.push(...chain);
+  return crumbs;
+}
+
+export function cascadeStopTargets(members, rootId) {
+  const list = Array.isArray(members) ? members : [];
+  const byId = new Map(list.map((m) => [String(m.id), m]));
+  const normalize = (id) => {
+    const s = String(id ?? '');
+    if (byId.has(s)) return s;
+    if (byId.has('task:' + s)) return 'task:' + s;
+    return s;
+  };
+  const rootKey = normalize(rootId);
+  const root = byId.get(rootKey) || null;
+  if (!root) return { root: null, descendants: [], all: [], activeCount: 0, totalDescendants: 0, hasActiveDescendants: false };
+  const rootFam = familyOf(root);
+  const familyIds = new Set([String(root.id)]);
+  if (rootFam) {
+    for (const m of list) {
+      if (familyOf(m) === rootFam) familyIds.add(String(m.id));
+    }
+  }
+  const visited = new Set(familyIds);
+  const queue = [...familyIds];
+  const descendants = [];
+  while (queue.length) {
+    const pid = queue.shift();
+    for (const m of list) {
+      const mid = String(m.id);
+      if (visited.has(mid)) continue;
+      const mp = m.parentId != null ? normalize(m.parentId) : '';
+      if (mp === pid) {
+        visited.add(mid);
+        queue.push(mid);
+        descendants.push(m);
+      }
+    }
+  }
+  const isStoppable = (m) => {
+    const c = m?.task;
+    if (!c) return memberLifecycle(m) !== null;
+    return !stateEnded(c.state) || !!c.autoPending || c.check?.state === 'checking';
+  };
+  const activeDesc = descendants.filter(isStoppable);
+  return {
+    root,
+    descendants: activeDesc,
+    all: [root, ...activeDesc],
+    activeCount: activeDesc.length,
+    totalDescendants: descendants.length,
+    hasActiveDescendants: activeDesc.length > 0,
+  };
+}
+
 // Input is already latest-only and filtered. A recorded model crosses CLI
 // boundaries; without one, show the recorded profile/CLI without guessing its
 // actual model. Engine alone cannot identify a custom profile.
@@ -342,22 +584,31 @@ export function teamModelGroups(rows, modelOf) {
   return [...groups.values()];
 }
 
+export function orderTeamRecords(records, run, { collapsed, expandedFamilies } = {}) {
+  if (!records?.length) return records;
+  return [records[0], ...teamTreeRows(records.slice(1), run, {
+    leadId: records[0]?.id ?? null,
+    collapsed: collapsed || new Set(),
+    expandedFamilies: expandedFamilies || new Set(),
+  })];
+}
+
 export function teamTreeRows(members, run, { leadId = null, collapsed = new Set(), expandedFamilies = new Set() } = {}) {
   if (collapsed.has(teamRootKey(run))) return [];
   const source = members || [];
   const grouped = groupFamilies([{ id: leadId ?? '' }, ...source], run, expandedFamilies).slice(1);
   const nodes = grouped.map((record) => ({ record, parent: null, children: [], known: false }));
-  const visible = new Map(nodes.map((n) => [String(n.record.id), n]));
+  const repVisible = new Map(nodes.filter((n) => !n.record.history).map((n) => [String(n.record.id), n]));
   const byTask = new Map(source.filter((m) => m.task).map((m) => [String(m.task.id), m]));
   const canonical = new Map(source.map((m) => {
     const latest = m.task?.latest && byTask.get(String(m.task.latest));
     return [String(m.id), String(latest?.id ?? m.id)];
   }));
-  const resolve = (id) => visible.get(String(id)) || visible.get(canonical.get(String(id)));
+  const resolve = (id) => repVisible.get(canonical.get(String(id))) || repVisible.get(String(id));
   for (const node of nodes) {
     const m = node.record;
     if (m.historyOf !== undefined) {
-      node.parent = visible.get(String(m.historyOf)) || null;
+      node.parent = repVisible.get(String(m.historyOf)) || null;
       node.known = !!node.parent;
       continue;
     }
@@ -379,23 +630,55 @@ export function teamTreeRows(members, run, { leadId = null, collapsed = new Set(
   }
   const roots = [];
   for (const node of nodes) (node.known && node.parent ? node.parent.children : roots).push(node);
+  const rollups = new Map();
+  const computeRollup = (node, stack = new Set()) => {
+    if (rollups.has(node)) return rollups.get(node);
+    if (stack.has(node)) return emptyRollup();
+    stack.add(node);
+    const sub = emptyRollup();
+    for (const child of node.children) {
+      if (stack.has(child)) continue;
+      if (!child.record.history) classifyRollupMember(child.record, sub);
+      addRollupCounts(sub, computeRollup(child, stack));
+    }
+    stack.delete(node);
+    rollups.set(node, sub);
+    return sub;
+  };
+  for (const node of nodes) computeRollup(node);
   const out = [];
   const visited = new Set();
-  const visit = (node, depth, shown = true) => {
+  const visit = (node, depth, shown = true, isLast = true, ancestorLast = []) => {
     if (visited.has(node)) return;
     visited.add(node);
     const m = node.record;
     const children = node.children.filter((child) => !visited.has(child));
+    const delegatedChildren = children.filter((child) => !child.record.history);
+    const key = teamNodeKey(run, m.id);
+    const isCollapsed = collapsed.has(key);
+    const rollup = !m.history ? rollups.get(node) : null;
+    const badge = rollup && rollup.total > 0 ? subtreeRollupBadge(rollup, m.subtreeUsage) : null;
     if (shown) out.push({ ...m,
-      key: teamNodeKey(run, m.id), treeDepth: depth,
-      hasChildren: children.length > 0, parentUnrecorded: !node.known,
+      key, treeDepth: depth,
+      hasChildren: delegatedChildren.length > 0,
+      collapsed: isCollapsed,
+      isLastChild: isLast,
+      ancestorLast,
+      parentUnrecorded: !node.known,
       historyOpen: !m.history && m.task?.rounds > 1 && expandedFamilies.has(familyKey(run, m)),
+      subtree: badge ? { ...rollup, ...badge } : null,
     });
     // Claim hidden descendants too, so the fallback cannot reopen a folded node.
-    const showChildren = shown && !collapsed.has(teamNodeKey(run, m.id));
-    for (const child of children) visit(child, depth + 1, showChildren);
+    const visibleChildren = children.filter((child) => child.record.history || !isCollapsed);
+    const lastVisibleChild = visibleChildren.length ? visibleChildren[visibleChildren.length - 1] : null;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      const childShown = shown && (child.record.history || !isCollapsed);
+      const childIsLast = childShown ? child === lastVisibleChild : i === children.length - 1;
+      visit(child, depth + 1, childShown, childIsLast, [...ancestorLast, isLast]);
+    }
   };
-  for (const node of roots) visit(node, 1);
+  for (let i = 0; i < roots.length; i++) visit(roots[i], 1, true, i === roots.length - 1, []);
   for (let node of nodes) {
     if (visited.has(node)) continue;
     // A rootless component has a parent cycle. Start inside that cycle even
@@ -403,7 +686,7 @@ export function teamTreeRows(members, run, { leadId = null, collapsed = new Set(
     const ancestors = new Set();
     while (node.parent && !ancestors.has(node)) { ancestors.add(node); node = node.parent; }
     node.known = false;
-    visit(node, 1);
+    visit(node, 1, true, true, []);
   }
   return out;
 }

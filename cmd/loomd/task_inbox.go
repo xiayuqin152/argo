@@ -18,14 +18,20 @@ func taskInbox(args []string) error {
 	run := f.String("run", "", "team for an unaffiliated user terminal; cannot override verified identity")
 	limit := f.Int("limit", 50, "maximum messages per page (1–200)")
 	after := f.String("after", "", "next_cursor from an earlier inbox page")
+	children := f.Bool("children", false, "only direct child executions of the calling task/Leader")
 	asJSON := f.Bool("json", false, "print items, pagination and completeness diagnostics")
 	if err := parseCommand(f, args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
-		return usageError(errors.New("usage: argo task inbox [--run RUN] [--limit 50] [--after CURSOR] [--json]"))
+		return usageError(errors.New("usage: argo task inbox [--run RUN] [--children] [--limit 50] [--after CURSOR] [--json]"))
 	}
-	view, err := providers.ReadTaskInbox(*run, *limit, *after)
+	view, err := providers.ReadTaskInboxWithOptions(providers.TaskInboxOptions{
+		Run:      *run,
+		Limit:    *limit,
+		After:    *after,
+		Children: *children,
+	})
 	if err != nil {
 		return err
 	}

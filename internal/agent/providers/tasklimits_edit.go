@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -27,11 +28,13 @@ import (
 // same units (0.75 = 75%, the defaults); they are always on, so 0 or >1 is a
 // refused value rather than a switch.
 type LimitsEdit struct {
-	Limit   int            `json:"limit"`
-	Limits  map[string]int `json:"limits"`
-	MaxLoad float64        `json:"maxLoad"`
-	MaxCPU  float64        `json:"maxCPU"`
-	MaxMem  float64        `json:"maxMem"`
+	Limit        int            `json:"limit"`
+	Limits       map[string]int `json:"limits"`
+	TierReserved map[string]int `json:"tierReserved,omitempty"`
+	TierLimits   map[string]int `json:"tierLimits,omitempty"`
+	MaxLoad      float64        `json:"maxLoad"`
+	MaxCPU       float64        `json:"maxCPU"`
+	MaxMem       float64        `json:"maxMem"`
 	// Upstream is the opt-in passive gate; thresholds use the same defaults as
 	// the passive burst hint when omitted by an older form.
 	Upstream         bool   `json:"upstream"`
@@ -60,21 +63,41 @@ func EditOf(l TaskLimits) LimitsEdit {
 	for k, v := range l.Per {
 		per[k] = v
 	}
-	return LimitsEdit{Limit: l.Total, Limits: per, MaxLoad: l.MaxLoad, MaxCPU: l.MaxCPU, MaxMem: l.MaxMem,
+	var tierRes, tierLim map[string]int
+	if len(l.TierReserved) > 0 {
+		tierRes = make(map[string]int, len(l.TierReserved))
+		for k, v := range l.TierReserved {
+			tierRes[k] = v
+		}
+	}
+	if len(l.TierLimits) > 0 {
+		tierLim = make(map[string]int, len(l.TierLimits))
+		for k, v := range l.TierLimits {
+			tierLim[k] = v
+		}
+	}
+	return LimitsEdit{Limit: l.Total, Limits: per, TierReserved: tierRes, TierLimits: tierLim, MaxLoad: l.MaxLoad, MaxCPU: l.MaxCPU, MaxMem: l.MaxMem,
 		Upstream: l.Upstream, UpstreamErrors: l.UpstreamErrors, UpstreamSessions: l.UpstreamSessions, UpstreamHold: l.UpstreamHold.String()}
 }
 
-func sameEdit(a, b LimitsEdit) bool {
-	if a.Limit != b.Limit || a.MaxLoad != b.MaxLoad || a.MaxCPU != b.MaxCPU || a.MaxMem != b.MaxMem || len(a.Limits) != len(b.Limits) ||
-		a.Upstream != b.Upstream || a.UpstreamErrors != b.UpstreamErrors || a.UpstreamSessions != b.UpstreamSessions || a.UpstreamHold != b.UpstreamHold {
+func sameIntMap(a, b map[string]int) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	for k, v := range a.Limits {
-		if w, ok := b.Limits[k]; !ok || w != v {
+	for k, v := range a {
+		if w, ok := b[k]; !ok || w != v {
 			return false
 		}
 	}
 	return true
+}
+
+func sameEdit(a, b LimitsEdit) bool {
+	if a.Limit != b.Limit || a.MaxLoad != b.MaxLoad || a.MaxCPU != b.MaxCPU || a.MaxMem != b.MaxMem ||
+		a.Upstream != b.Upstream || a.UpstreamErrors != b.UpstreamErrors || a.UpstreamSessions != b.UpstreamSessions || a.UpstreamHold != b.UpstreamHold {
+		return false
+	}
+	return sameIntMap(a.Limits, b.Limits) && sameIntMap(a.TierReserved, b.TierReserved) && sameIntMap(a.TierLimits, b.TierLimits)
 }
 
 // cleanEdit checks next the way LoadTaskLimits checks the file, with the
@@ -130,6 +153,54 @@ func cleanEdit(next LimitsEdit) (LimitsEdit, error) {
 		}
 		seen[strings.ToLower(name)] = name
 		out.Limits[name] = v
+	}
+	if next.TierLimits != nil {
+		out.TierLimits = make(map[string]int, len(next.TierLimits))
+		seenLim := map[string]string{}
+		for k, v := range next.TierLimits {
+			name := strings.TrimSpace(k)
+			if name == "" {
+				return next, usage("档位名字不能为空")
+			}
+			if v < 1 {
+				return next, usage("档位 %s 的上限必须是正整数", name)
+			}
+			ck := canonicalTierKey(name)
+			if prev, ok := seenLim[ck]; ok {
+				return next, usage("档位上限 %s 与 %s 重复（不区分大小写或同阶别名）", name, prev)
+			}
+			seenLim[ck] = name
+			out.TierLimits[name] = v
+		}
+	}
+	if next.TierReserved != nil {
+		out.TierReserved = make(map[string]int, len(next.TierReserved))
+		seenRes := map[string]string{}
+		sumRes := 0
+		for k, v := range next.TierReserved {
+			name := strings.TrimSpace(k)
+			if name == "" {
+				return next, usage("预留档位名字不能为空")
+			}
+			if v < 1 {
+				return next, usage("档位 %s 的预留数必须是正整数", name)
+			}
+			ck := canonicalTierKey(name)
+			if prev, ok := seenRes[ck]; ok {
+				return next, usage("预留档位 %s 与 %s 重复（不区分大小写或同阶别名）", name, prev)
+			}
+			for lk, lv := range out.TierLimits {
+				if canonicalTierKey(lk) == ck && v > lv {
+					return next, usage("档位 %s 的预留数（%d）不能超过其档位上限（%d）", name, v, lv)
+				}
+			}
+			seenRes[ck] = name
+			out.TierReserved[name] = v
+			sumRes += v
+		}
+		if sumRes > next.Limit {
+			return next, usage("档位预留总和（%d）不能超过全局上限（%d）", sumRes, next.Limit)
+		}
 	}
 	return out, nil
 }
@@ -191,6 +262,34 @@ func limitChanges(cur, next LimitsEdit) []string {
 	if cur.UpstreamHold != next.UpstreamHold {
 		out = append(out, fmt.Sprintf("上游暂缓时长 %s → %s", cur.UpstreamHold, next.UpstreamHold))
 	}
+	appendMapDiff := func(label string, curMap, nextMap map[string]int) {
+		mkeys := map[string]bool{}
+		for k := range curMap {
+			mkeys[k] = true
+		}
+		for k := range nextMap {
+			mkeys[k] = true
+		}
+		mnames := make([]string, 0, len(mkeys))
+		for k := range mkeys {
+			mnames = append(mnames, k)
+		}
+		sort.Strings(mnames)
+		for _, k := range mnames {
+			was, had := curMap[k]
+			now, has := nextMap[k]
+			switch {
+			case had && has && was != now:
+				out = append(out, fmt.Sprintf("%s %s %d → %d", label, k, was, now))
+			case !had && has:
+				out = append(out, fmt.Sprintf("新增%s %s %d", label, k, now))
+			case had && !has:
+				out = append(out, fmt.Sprintf("去掉%s %s（原 %d）", label, k, was))
+			}
+		}
+	}
+	appendMapDiff("档位预留", cur.TierReserved, next.TierReserved)
+	appendMapDiff("档位上限", cur.TierLimits, next.TierLimits)
 	return out
 }
 
@@ -217,9 +316,38 @@ func SetTaskLimits(base, next LimitsEdit) (LimitsSaved, error) {
 		if err != nil {
 			return err
 		}
-		if !sameEdit(EditOf(cur), base) {
+		curEdit := EditOf(cur)
+		effBase, effNext := base, next
+		// Legacy clients/forms that omit tierReserved or tierLimits in BOTH base
+		// and next keep the existing configured maps untouched rather than failing
+		// with 409 or wiping them; explicit "{}" (non-nil empty map) still clears.
+		if effBase.TierReserved == nil && effNext.TierReserved == nil && len(curEdit.TierReserved) > 0 {
+			effBase.TierReserved = maps.Clone(curEdit.TierReserved)
+			effNext.TierReserved = maps.Clone(curEdit.TierReserved)
+			sumRes := 0
+			for _, rv := range effNext.TierReserved {
+				sumRes += rv
+			}
+			if sumRes > effNext.Limit {
+				return &control.Error{Msg: fmt.Sprintf("全局上限（%d）低于当前已配置的档位预留总和（%d）", effNext.Limit, sumRes), Code: control.CodeUsage}
+			}
+		}
+		if effBase.TierLimits == nil && effNext.TierLimits == nil && len(curEdit.TierLimits) > 0 {
+			effBase.TierLimits = maps.Clone(curEdit.TierLimits)
+			effNext.TierLimits = maps.Clone(curEdit.TierLimits)
+		}
+		for rk, rv := range effNext.TierReserved {
+			ck := canonicalTierKey(rk)
+			for lk, lv := range effNext.TierLimits {
+				if canonicalTierKey(lk) == ck && rv > lv {
+					return &control.Error{Msg: fmt.Sprintf("档位 %s 的预留数（%d）不能超过其档位上限（%d）", rk, rv, lv), Code: control.CodeUsage}
+				}
+			}
+		}
+		if !sameEdit(curEdit, effBase) {
 			return ErrLimitsChanged
 		}
+		next = effNext
 		sec, err := tasksSection(cfg)
 		if err != nil {
 			return err
@@ -289,6 +417,20 @@ func SetTaskLimits(base, next LimitsEdit) (LimitsSaved, error) {
 		}
 		if cur.UpstreamHold.String() != next.UpstreamHold {
 			set("upstreamHold", next.UpstreamHold)
+		}
+		if !sameIntMap(cur.TierReserved, next.TierReserved) {
+			if len(next.TierReserved) == 0 {
+				delete(sec, "tierReserved")
+			} else {
+				set("tierReserved", next.TierReserved)
+			}
+		}
+		if !sameIntMap(cur.TierLimits, next.TierLimits) {
+			if len(next.TierLimits) == 0 {
+				delete(sec, "tierLimits")
+			} else {
+				set("tierLimits", next.TierLimits)
+			}
 		}
 		b, err := json.Marshal(sec)
 		if err != nil {

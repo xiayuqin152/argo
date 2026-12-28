@@ -1954,8 +1954,9 @@ function taskRows(ws, visible, level, total) {
     const title = rowDetail(t);
     const state = rowState(t);
     const tone = rowTone(t);
+    const rowLvl = level + (Number.isInteger(t.depth) && t.depth > 1 ? Math.min(2, t.depth - 1) : 0);
     return row({
-      id: `task:${t.id}`, kind: 'task', ws: ws.id, lvl: level, cls: 'session-task task-' + tone,
+      id: `task:${t.id}`, kind: 'task', ws: ws.id, lvl: rowLvl, cls: 'session-task task-' + tone,
       title, label: `后台任务 ${t.name}，${state}，查看执行过程`, sig: [ws.hostID, ws.id, taskSigOf(t), count],
       kids: [h('span.task-name', t.name || t.id),
         t.state === 'running' && !t.autoRound ? statusEl('working', { sm: true, label: state }) : h('span.task-state', state),

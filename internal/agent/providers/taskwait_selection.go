@@ -10,6 +10,233 @@ import (
 	"loom/internal/control"
 )
 
+// TaskChildScope describes the verified caller's direct-child and subtree
+// boundaries for `--children` commands (list, wait, inbox, stop).
+type TaskChildScope struct {
+	Run            string
+	Team           string
+	Runs           map[string]bool
+	CallerTaskID   string
+	CallerFamilyID string
+	LeadChildren   bool
+}
+
+func (s TaskChildScope) inTeam(t TaskMeta) bool {
+	if s.Run == "" {
+		return t.Run == "" && (s.Team == "" || t.Team == s.Team)
+	}
+	if len(s.Runs) > 0 {
+		return s.Runs[t.Run]
+	}
+	return t.Run == s.Run
+}
+
+// MatchesDirectChild reports whether t is a direct child execution of the
+// scope's caller (L1 for Lead, L(k+1) for an Lk task family).
+func (s TaskChildScope) MatchesDirectChild(t TaskMeta, byID map[string]TaskMeta) bool {
+	if !s.inTeam(t) || t.ParentTaskID == nil {
+		return false
+	}
+	pid := *t.ParentTaskID
+	if s.LeadChildren {
+		return pid == ""
+	}
+	if pid == "" {
+		return false
+	}
+	if pid == s.CallerTaskID || (s.CallerFamilyID != "" && pid == s.CallerFamilyID) {
+		return true
+	}
+	if s.CallerFamilyID != "" && byID != nil {
+		if parent, ok := byID[pid]; ok && FamilyID(parent) == s.CallerFamilyID {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesSubtree reports whether t belongs to the caller's delegated subtree.
+func (s TaskChildScope) MatchesSubtree(t TaskMeta, byID map[string]TaskMeta) bool {
+	if !s.inTeam(t) || t.ParentTaskID == nil {
+		return false
+	}
+	if s.LeadChildren {
+		return true
+	}
+	return isTaskInSubtree(t, s.CallerTaskID, s.CallerFamilyID, byID)
+}
+
+// ScopeTag identifies the scope in pagination cursors so `--children` cursors
+// cannot mix with unscoped team cursors or another sub-leader's cursor.
+func (s TaskChildScope) ScopeTag() string {
+	if s.LeadChildren {
+		return "children:lead"
+	}
+	if s.CallerFamilyID != "" {
+		return "children:task:" + s.CallerFamilyID
+	}
+	return "children:task:" + s.CallerTaskID
+}
+
+// CallerChildScope resolves the verified process caller for `--children`.
+func CallerChildScope(explicitRun string) (TaskChildScope, error) {
+	owners, err := verifiedTaskCapOwners(os.Getpid())
+	if err != nil {
+		return TaskChildScope{}, err
+	}
+	if len(owners) > 0 {
+		for _, owner := range owners[1:] {
+			if owner.pid == owners[0].pid && owner.entry.id != owners[0].entry.id {
+				return TaskChildScope{}, fmt.Errorf("ambiguous task caller identity at pid %d", owner.pid)
+			}
+			if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, owners[0].entry.run); err != nil {
+				return TaskChildScope{}, fmt.Errorf("ambiguous task caller identity: %w", err)
+			}
+		}
+		run, err := TaskRunIdentity(os.Getpid(), explicitRun, os.Getenv("LOOM_RUN_ID"))
+		if err != nil {
+			return TaskChildScope{}, err
+		}
+		callerID := owners[0].entry.id
+		callerFam := ""
+		team := ""
+		if full, rerr := ReadTaskReadOnly(owners[0].entry.dirID); rerr == nil {
+			callerID = full.ID
+			callerFam = FamilyID(full)
+			team = full.Team
+		} else {
+			meta := owners[0].entry.toOwnerMeta()
+			callerFam = FamilyID(meta)
+		}
+		var runs map[string]bool
+		if run != "" {
+			runs, err = TeamRuns(run)
+			if err != nil {
+				return TaskChildScope{}, err
+			}
+		}
+		return TaskChildScope{
+			Run: run, Team: team, Runs: runs,
+			CallerTaskID: callerID, CallerFamilyID: callerFam,
+		}, nil
+	}
+	leadRun, err := AgentRunFromPeerReadOnly(os.Getpid())
+	if err != nil {
+		return TaskChildScope{}, err
+	}
+	run, err := TaskRunIdentity(os.Getpid(), explicitRun, os.Getenv("LOOM_RUN_ID"))
+	if err != nil {
+		return TaskChildScope{}, err
+	}
+	if leadRun == "" && strings.TrimSpace(run) == "" {
+		return TaskChildScope{}, &control.Error{Msg: "--children requires a verified task/Leader caller or explicit --run RUN", Code: control.CodeUsage}
+	}
+	runs, err := TeamRuns(run)
+	if err != nil {
+		return TaskChildScope{}, err
+	}
+	return TaskChildScope{Run: run, Runs: runs, LeadChildren: true}, nil
+}
+
+// SelectActiveChildTaskIDs freezes the active direct child execution IDs of the
+// calling task (or Lead) once, without refreshing records or draining queues.
+func SelectActiveChildTaskIDs(explicitRun string, processOnly bool) ([]string, error) {
+	scope, err := CallerChildScope(explicitRun)
+	if err != nil {
+		return nil, err
+	}
+	tasks, broken, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil {
+		return nil, err
+	}
+	if len(broken) > 0 {
+		return nil, fmt.Errorf("--children: %d unreadable task records; cannot select a complete execution set", len(broken))
+	}
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	var ids []string
+	for _, task := range tasks {
+		if scope.MatchesDirectChild(task, byID) && (!task.Ended() || !TaskExecutionReady(task, processOnly)) {
+			ids = append(ids, task.ID)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// StopActiveChildTasks stops all active executions in the caller's subtree
+// (deepest leaves first) under the queue lock after atomic authorization.
+func StopActiveChildTasks(explicitRun string) ([]string, error) {
+	scope, err := CallerChildScope(explicitRun)
+	if err != nil {
+		return nil, err
+	}
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return nil, err
+	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, err
+	}
+	release, err := lockQueue()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	tasks, broken, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil {
+		return nil, err
+	}
+	if len(broken) > 0 {
+		return nil, fmt.Errorf("--children: %d unreadable task records; cannot select a complete execution set", len(broken))
+	}
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	var selected []TaskMeta
+	for _, task := range tasks {
+		if scope.MatchesSubtree(task, byID) && (!task.Ended() || !TaskExecutionReady(task, false)) {
+			selected = append(selected, task)
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool {
+		li, lj := 0, 0
+		if selected[i].Level != nil {
+			li = *selected[i].Level
+		}
+		if selected[j].Level != nil {
+			lj = *selected[j].Level
+		}
+		if li != lj {
+			return li > lj // deepest leaves first
+		}
+		return selected[i].ID < selected[j].ID
+	})
+	for _, task := range selected {
+		if err := auth.authorizeRun("task", task.ID, task.Run); err != nil {
+			return nil, err
+		}
+		if err := auth.authorizeSubtree(task, byID); err != nil {
+			return nil, err
+		}
+		if err := cap.checkTargetAutonomy("停止任务", task); err != nil {
+			return nil, err
+		}
+	}
+	visited := make(map[string]bool, len(selected))
+	var stopped []string
+	for _, task := range selected {
+		if err := stopTaskLockedVisited(task.ID, &auth, &cap, visited, &stopped); err != nil {
+			return stopped, err
+		}
+	}
+	return stopped, nil
+}
+
 // SelectActiveTaskIDs reads the verified team's execution metadata once. It
 // keeps every unfinished execution and ended executions still settling. It
 // does not collapse families, refresh records, dispatch queues or read bodies.
@@ -45,8 +272,19 @@ func StopActiveTasks(explicitRun string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cap.restricted() {
+	var byID map[string]TaskMeta
+	if auth.enforceSubtree {
+		allTasks, _, _ := scanTaskRecords(true, taskScanLenient)
+		byID = make(map[string]TaskMeta, len(allTasks))
+		for _, t := range allTasks {
+			byID[t.ID] = t
+		}
+	}
+	if cap.restricted() || auth.enforceSubtree {
 		for _, task := range selected {
+			if err := auth.authorizeSubtree(task, byID); err != nil {
+				return nil, err
+			}
 			if err := cap.checkTargetAutonomy("停止任务", task); err != nil {
 				return nil, err
 			}
@@ -76,6 +314,10 @@ func activeTaskRuns(explicitRun string) (map[string]bool, error) {
 }
 
 func activeTasksForRuns(runs map[string]bool, processOnly bool) ([]TaskMeta, error) {
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, err
+	}
 	tasks, broken, err := scanTaskRecords(true, taskScanLenient)
 	if err != nil {
 		return nil, err
@@ -85,9 +327,22 @@ func activeTasksForRuns(runs map[string]bool, processOnly bool) ([]TaskMeta, err
 		// silently claim that the selected team has been fully observed.
 		return nil, fmt.Errorf("--active: %d unreadable task records; cannot select a complete execution set", len(broken))
 	}
+	var byID map[string]TaskMeta
+	if teamAuth.enforceSubtree || teamAuth.blindReviewTarget != "" {
+		byID = make(map[string]TaskMeta, len(tasks))
+		for _, t := range tasks {
+			byID[t.ID] = t
+		}
+	}
 	selected := []TaskMeta{}
 	for _, task := range tasks {
-		if runs[task.Run] && (!task.Ended() || !TaskExecutionReady(task, processOnly)) {
+		if !runs[task.Run] {
+			continue
+		}
+		if teamAuth.scoped && !teamAuth.isSelfOrSubtree(task, byID) {
+			continue
+		}
+		if !task.Ended() || !TaskExecutionReady(task, processOnly) {
 			selected = append(selected, task)
 		}
 	}

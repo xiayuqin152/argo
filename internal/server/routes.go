@@ -264,6 +264,8 @@ func (s *Server) registerTaskRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tasks/race", s.startRace)
 	mux.HandleFunc("POST /api/tasks/{id}/continue", s.continueTask)        // FT55-03: 在新 Agent 里接着问
 	mux.HandleFunc("POST /api/tasks/{id}/stop", s.stopTask)                // U166: verified resource action
+	mux.HandleFunc("GET /api/tasks/{id}/stop-preview", s.taskStopPreview)  // Stage 65: read-only cascade stop preview
+	mux.HandleFunc("POST /api/tasks/{id}/stop-tree", s.stopTaskTree)       // Stage 65: stop single or cascade subtree
 	mux.HandleFunc("POST /api/tasks/{id}/check", s.confirmTaskCheck)       // D76: the user runs an unconfirmed default check
 	mux.HandleFunc("POST /api/tasks/{id}/check/cancel", s.cancelTaskCheck) // BG192-01: give up a queued check
 	mux.HandleFunc("GET /api/tasks/{id}/mutation", s.offerTaskMutation)    // FT29-05: what the confirmation shows

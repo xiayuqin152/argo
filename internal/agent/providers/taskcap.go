@@ -2955,11 +2955,7 @@ func checkCallerConfirmCheck(c callerCap) error {
 // so unaffiliated human terminals and loomd serve HTTP handlers remain BG55-02
 // safe (no metadata migration and unrelated corrupt task records do not block
 // them), while full-autonomy callers remain allowed subject to team scoping.
-func checkCallerFullAutonomyReadOnly(action string) error {
-	c, err := callerTaskCapReadOnly()
-	if err != nil {
-		return err
-	}
+func (c callerCap) fullAutonomyRefusal(action string) error {
 	if c.limit == "" || c.limit == AutonomyFull {
 		return nil
 	}
@@ -2967,6 +2963,14 @@ func checkCallerFullAutonomyReadOnly(action string) error {
 		return fmt.Errorf("当前进程属于 Agent %s（自主级别 %s），无权%s；请由用户或 full 自主级别的负责人执行", c.from, c.limit, action)
 	}
 	return fmt.Errorf("当前进程属于后台任务 %s（自主级别 %s），无权%s；请由用户或 full 自主级别的负责人执行", c.from, c.limit, action)
+}
+
+func checkCallerFullAutonomyReadOnly(action string) error {
+	c, err := callerTaskCapReadOnly()
+	if err != nil {
+		return err
+	}
+	return c.fullAutonomyRefusal(action)
 }
 
 // checkCallerWorktreeCreate prevents a readonly background task or readonly

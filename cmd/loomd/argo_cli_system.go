@@ -308,13 +308,15 @@ var argoNativeHelp = map[string]string{
 // Custom parser signatures supplement the HTTP-backed command table. The help
 // regression exercises these flags through their actual parsers as well.
 var argoCustomSchema = []struct{ command, positionals, flags string }{
-	{"task inbox", "", "run limit:n after json:b"},
+	{"task inbox", "", "run limit:n after children:b json:b"},
 	{"task compare-reports", "execution-id", "run json:b"},
-	{"task list", "", "run team json:b summary:b counts:b active:b latest:b"},
+	{"task list", "", "run team children:b json:b summary:b counts:b active:b latest:b"},
+	{"task tree", "[id]", "parent run team active:b all-rounds:b json:b"},
 	{"task du", "", "run json:b"},
 	{"task status", "[id…]", "family name run team json:b summary:b"},
-	{"task wait", "[id…]", "family name run team timeout json:b summary:b process-only:b any:b active:b"},
-	{"task stop", "[id]", "run active:b"},
+	{"task wait", "[id…]", "family name run team timeout json:b summary:b process-only:b any:b active:b children:b"},
+	{"task stop", "[id]", "run active:b children:b cascade:b keep-children:b"},
+	{"task reparent", "id", "to json:b"},
 	{"task read", "[id]", "family name run team n:n tail:n lines:n f:b report:b"},
 	{"agent wake", "[消息|list|cancel id]", "in at json:b"},
 	{"agent queue list", "", "run json:b"},

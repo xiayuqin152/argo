@@ -409,7 +409,7 @@ func TestTaskInboxDiscovery(t *testing.T) {
 	found := false
 	for _, spec := range argoCustomSchema {
 		if spec.command == "task inbox" {
-			found = spec.flags == "run limit:n after json:b"
+			found = spec.flags == "run limit:n after children:b json:b"
 		}
 	}
 	if !found {

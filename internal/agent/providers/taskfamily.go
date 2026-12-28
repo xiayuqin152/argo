@@ -179,13 +179,15 @@ func ReportPath(t TaskMeta) string {
 // GET /api/tasks/board): its rounds, the latest round's state and report,
 // and its worktree's commits and line counts against base.
 type BoardRow struct {
-	Family      string      `json:"family"`
-	Name        string      `json:"name"`
-	FamilyName  string      `json:"familyName,omitempty"`
-	CLI         string      `json:"cli"`
-	Role        string      `json:"role,omitempty"`
-	Run         string      `json:"run,omitempty"`
-	Latest      string      `json:"latest"`
+	Family       string      `json:"family"`
+	Name         string      `json:"name"`
+	FamilyName   string      `json:"familyName,omitempty"`
+	CLI          string      `json:"cli"`
+	Role         string      `json:"role,omitempty"`
+	Run          string      `json:"run,omitempty"`
+	ParentTaskID *string     `json:"parentTaskId,omitempty"`
+	Level        *int        `json:"level,omitempty"`
+	Latest       string      `json:"latest"`
 	Rounds      int         `json:"rounds"`
 	State       string      `json:"state"`
 	Outcome     string      `json:"outcome"`
@@ -204,8 +206,11 @@ type BoardRow struct {
 	ReportFile string `json:"reportFile,omitempty"`
 	// Review is the LD's review record (UT-09); ReviewError why it could
 	// not be read.
-	Review      *TaskReview `json:"review,omitempty"`
-	ReviewError string      `json:"reviewError,omitempty"`
+	Review            *TaskReview `json:"review,omitempty"`
+	ReviewError       string      `json:"reviewError,omitempty"`
+	ReviewStale       bool        `json:"reviewStale,omitempty"`
+	ReviewStaleReason string      `json:"reviewStaleReason,omitempty"`
+	roundIDs          []string
 }
 
 // BoardDiff is a family worktree's changes against its base, counted the
@@ -230,11 +235,45 @@ type BoardDiff struct {
 // and finished before it. At least one
 // of IDs, Run and Dir is required.
 type BoardFilter struct {
-	IDs   []string
-	Run   string
-	Team  string // families with a round started with --team Team
-	Dir   string
-	Since time.Time
+	IDs          []string
+	Run          string
+	Team         string // families with a round started with --team Team
+	Dir          string
+	Since        time.Time
+	Parent       string // direct child families of this parent execution/family id
+	LeadChildren bool   // direct L1 child families of Lead (parent_task_id == "")
+}
+
+func familyParentTaskID(rounds []TaskMeta) *string {
+	for i := len(rounds) - 1; i >= 0; i-- {
+		if rounds[i].ParentTaskID != nil {
+			return taskCloneStringPtr(rounds[i].ParentTaskID)
+		}
+	}
+	return nil
+}
+
+func familyLevel(rounds []TaskMeta) *int {
+	for i := len(rounds) - 1; i >= 0; i-- {
+		if rounds[i].Level != nil {
+			return taskCloneIntPtr(rounds[i].Level)
+		}
+	}
+	return nil
+}
+
+func boardMatchesParent(rounds []TaskMeta, parentIDs map[string]bool, leadChildren bool) bool {
+	if len(parentIDs) == 0 && !leadChildren {
+		return true
+	}
+	pid := familyParentTaskID(rounds)
+	if pid == nil {
+		return false
+	}
+	if leadChildren {
+		return *pid == ""
+	}
+	return *pid != "" && parentIDs[*pid]
 }
 
 func within(root, path string) bool {
@@ -249,12 +288,19 @@ func within(root, path string) bool {
 // Damaged task records are left out and returned as the error next to the
 // rows of every readable family.
 func TaskBoard(f BoardFilter, refresh bool) ([]BoardRow, error) {
-	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" && f.Since.IsZero() {
-		return nil, refUsage("需要选择任务：<id…>、--run、--team、-w <目录> 或 --since")
+	if f.Parent != "" && f.LeadChildren {
+		return nil, refUsage("--parent 和 --children 不能同时指定")
+	}
+	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" && f.Since.IsZero() && f.Parent == "" && !f.LeadChildren {
+		return nil, refUsage("需要选择任务：<id…>、--run、--team、--parent、--children、-w <目录> 或 --since")
 	}
 	tasks, damaged := listTasksLenient(!refresh)
 	if tasks == nil && damaged != nil {
 		return nil, damaged
+	}
+	tasks, err := FilterVisibleTasksForCaller(tasks)
+	if err != nil {
+		return nil, err
 	}
 	families := TaskFamilies(tasks)
 	want := map[string]bool{}
@@ -269,6 +315,20 @@ func TaskBoard(f BoardFilter, refresh bool) ([]BoardRow, error) {
 			return nil, refUsage("任务不存在：%s", model.OneLine(id))
 		}
 	}
+	var parentIDs map[string]bool
+	if f.Parent != "" {
+		parentIDs = map[string]bool{f.Parent: true}
+		for _, t := range tasks {
+			if t.ID == f.Parent || FamilyID(t) == f.Parent {
+				famID := FamilyID(t)
+				parentIDs[famID] = true
+				for _, pr := range families[famID] {
+					parentIDs[pr.ID] = true
+				}
+				break
+			}
+		}
+	}
 	runs, err := TeamRuns(f.Run)
 	if err != nil {
 		return nil, err
@@ -276,6 +336,9 @@ func TaskBoard(f BoardFilter, refresh bool) ([]BoardRow, error) {
 	rows := []BoardRow{}
 	for fam, rounds := range families {
 		if !boardSelects(f, runs, want[fam], rounds) {
+			continue
+		}
+		if !boardMatchesParent(rounds, parentIDs, f.LeadChildren) {
 			continue
 		}
 		if last := rounds[len(rounds)-1]; !f.Since.IsZero() && last.Ended() && last.Created.Before(f.Since) && (last.Finished == nil || last.Finished.Before(f.Since)) {
@@ -303,7 +366,7 @@ func boardSelects(f BoardFilter, runs map[string]bool, named bool, rounds []Task
 	if named {
 		return true
 	}
-	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" && !f.Since.IsZero() {
+	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" && (!f.Since.IsZero() || f.Parent != "" || f.LeadChildren) {
 		return true
 	}
 	for _, t := range rounds {
@@ -321,8 +384,15 @@ func boardSelects(f BoardFilter, runs map[string]bool, named bool, rounds []Task
 
 func boardRow(fam string, rounds []TaskMeta) BoardRow {
 	last := rounds[len(rounds)-1]
+	rids := make([]string, 0, len(rounds)+1)
+	rids = append(rids, fam)
+	for _, rt := range rounds {
+		rids = append(rids, rt.ID)
+	}
 	row := BoardRow{
-		Family: fam, Name: last.Name, FamilyName: rounds[0].Name, CLI: last.CLI, Role: last.Role, Run: last.Run, Latest: last.ID, Rounds: len(rounds),
+		Family: fam, Name: last.Name, FamilyName: rounds[0].Name, CLI: last.CLI, Role: last.Role, Run: last.Run,
+		ParentTaskID: familyParentTaskID(rounds), Level: familyLevel(rounds),
+		Latest: last.ID, Rounds: len(rounds), roundIDs: rids,
 		State: last.Status, Outcome: last.Outcome, ReportError: last.ReportError, Error: model.Clean(last.Error), Gateway: last.Gateway,
 		Workdir: last.Workdir, Created: rounds[0].Created, Finished: last.Finished, Report: last.Report,
 	}
@@ -358,6 +428,9 @@ func boardRow(fam string, rounds []TaskMeta) BoardRow {
 	base := w.baseOf()
 	d := &BoardDiff{Repo: w.Repo, Branch: w.Branch, Base: w.Base, BaseCommit: base, Path: w.Path, Adopted: w.Adopted, Removed: w.RemovedAt != nil}
 	row.Worktree = d
+	if row.Review != nil && row.ReviewError == "" && row.Review.State == ReviewAccepted {
+		row.ReviewStale, row.ReviewStaleReason = TaskReviewFreshness(row.Review, w)
+	}
 	if !d.Removed {
 		if _, err := os.Stat(w.Path); errors.Is(err, os.ErrNotExist) {
 			row.StatsError = "工作树目录不存在：" + w.Path

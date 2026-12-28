@@ -14,7 +14,7 @@ import (
 func TestDefaultRolesUsePublicRegistry(t *testing.T) {
 	t.Parallel()
 	roles := DefaultRoles()
-	if len(roles) != 4 {
+	if len(roles) != 5 {
 		t.Fatalf("default roles: %+v", roles)
 	}
 	for _, r := range roles {

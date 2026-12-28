@@ -338,8 +338,9 @@ func TestTaskCloneMetaDeepCopyAllFields(t *testing.T) {
 			Error:          "err",
 			NativeComplete: true,
 		},
-		ParentTaskID: &parent,
-		Level:        &level,
+		ParentTaskID:   &parent,
+		Level:          &level,
+		ActiveChildren: []string{"child-1"},
 		Worktree: &TaskWorktree{
 			Repo:       "/repo",
 			Branch:     "br",
@@ -351,7 +352,9 @@ func TestTaskCloneMetaDeepCopyAllFields(t *testing.T) {
 			Adopted:    true,
 		},
 		FastForward: &workspace.FastForward{Updated: true, Branch: "main", From: "a", To: "b", Text: "ff"},
-		With:        []TaskWithFile{{Path: "rule.md", SHA256: "sha"}},
+		With:         []TaskWithFile{{Path: "rule.md", SHA256: "sha"}},
+		ContextFiles: []TaskContextFile{{Source: "/src/spec.md", Snapshot: "/snap/01-spec.md", SHA256: "sha", Bytes: 12}},
+		ReviewTarget: &TaskReviewTarget{TaskID: "fam-1", RoundID: "r1", Head: "h1", TreeSHA: "t1", BaseCommit: "b1"},
 		Race:        &TaskRace{ID: "r1", Member: "alpha", Members: []string{"alpha", "beta"}, Check: "go test"},
 		Check: &TaskCheck{
 			Command:    "go test",

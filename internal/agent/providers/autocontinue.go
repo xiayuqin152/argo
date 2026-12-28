@@ -313,10 +313,10 @@ func startAutoContinue(t TaskMeta, reason string) (TaskMeta, error) {
 		return TaskMeta{}, err
 	}
 	spec := TaskSpec{
-		CLI: p.Name, Role: t.Role, Model: t.Model, Autonomy: t.Autonomy, Name: t.Name, Workdir: t.Workdir,
+		CLI: p.Name, Role: t.Role, Model: t.Model, TierMeta: t.Tier, TierRank: t.TierRank, Autonomy: t.Autonomy, Name: t.Name, Workdir: t.Workdir,
 		Prompt: autoContinuePrompt(t, reason), Run: t.Run, Prev: t.ID, SessionID: t.SessionID, Resume: true, Origin: t.Origin,
 		TaskID: firstNonEmpty(t.TaskID, t.ID), NativeHome: t.NativeHome, HomeSource: t.HomeSource,
-		ReuseWorktree: t.Worktree, AddDirs: t.AddDirs, Team: t.Team, Priority: firstNonEmpty(t.Priority, "normal"), Check: t.CheckSpec, ForceShared: t.ForceShared,
+		ReuseWorktree: t.Worktree, AddDirs: t.AddDirs, ContextFilesMeta: t.ContextFiles, ReviewTargetMeta: t.ReviewTarget, Team: t.Team, Priority: firstNonEmpty(t.Priority, "normal"), Check: t.CheckSpec, ForceShared: t.ForceShared,
 		AutoLimit: t.AutoLimit, AutoLeft: t.AutoContinue - 1, AutoRound: t.AutoRound + 1, AutoReason: reason,
 	}
 	if reason == autoGateway {

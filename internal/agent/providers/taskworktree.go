@@ -197,6 +197,25 @@ type TaskWithFile struct {
 	SHA256 string `json:"sha256"`
 }
 
+// TaskContextFile is one read-only context snapshot attached with --context-file.
+// Snapshot is an immutable 0400 copy under tasks/<id>/context/.
+type TaskContextFile struct {
+	Source   string `json:"source"`
+	Snapshot string `json:"snapshot"`
+	SHA256   string `json:"sha256"`
+	Bytes    int64  `json:"bytes"`
+}
+
+// TaskReviewTarget records the task family and committed snapshot targeted by a
+// blind review task (--review-task).
+type TaskReviewTarget struct {
+	TaskID     string `json:"task_id"`
+	RoundID    string `json:"round_id"`
+	Head       string `json:"head,omitempty"`
+	TreeSHA    string `json:"tree_sha,omitempty"`
+	BaseCommit string `json:"base_commit,omitempty"`
+}
+
 // LoadTaskWorktreeRoot reads tasks.worktreeRoot from config.json. Empty means
 // the page's rule (worktreeDest).
 func LoadTaskWorktreeRoot() (string, error) {
@@ -331,6 +350,12 @@ func planTaskWorktreeAt(repoDir, branch, base, pinned, root string) (*TaskWorktr
 	return planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, "")
 }
 
+func isCheckoutLocalRef(ref string) bool {
+	return ref == "HEAD" || ref == "@" ||
+		strings.HasPrefix(ref, "HEAD^") || strings.HasPrefix(ref, "HEAD~") || strings.HasPrefix(ref, "HEAD@") ||
+		strings.HasPrefix(ref, "@^") || strings.HasPrefix(ref, "@~") || strings.HasPrefix(ref, "@{")
+}
+
 func planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, sparse string) (*TaskWorktree, error) {
 	if !gitx.ValidBranch(branch) {
 		return nil, fmt.Errorf("分支名不合法 %q", branch)
@@ -342,14 +367,18 @@ func planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, sparse string
 	if top == "" {
 		return nil, fmt.Errorf("%s 不是 git 仓库", repoDir)
 	}
-	repo, err := filepath.EvalSymlinks(top)
+	checkoutTop, err := filepath.EvalSymlinks(top)
 	if err != nil {
 		return nil, fmt.Errorf("解析仓库路径失败：%v", err)
+	}
+	repo, err := mainWorktree(checkoutTop)
+	if err != nil {
+		return nil, err
 	}
 	if gitx.BranchExists(repo, branch) {
 		return nil, fmt.Errorf("分支 %s 已存在；--worktree 不会覆盖已有分支，请换一个分支名", branch)
 	}
-	sparseDirs, err := worktreesetup.ResolveSparse(repo, sparse)
+	sparseDirs, err := worktreesetup.ResolveSparse(checkoutTop, sparse)
 	if err != nil {
 		return nil, fmt.Errorf("--sparse：%v", err)
 	}
@@ -364,14 +393,17 @@ func planTaskWorktreeAtSparse(repoDir, branch, base, pinned, root, sparse string
 	}
 	baseRef := strings.TrimSpace(base)
 	if baseRef == "" {
-		baseRef = currentBranchRef(repo)
+		baseRef = currentBranchRef(checkoutTop)
 	}
 	commit := pinned
 	if commit == "" {
 		var err error
-		if commit, err = gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", resolveBaseRef(repo, baseRef)+"^{commit}"); err != nil || commit == "" {
+		if commit, err = gitTrim(checkoutTop, "rev-parse", "--verify", "--quiet", "--end-of-options", resolveBaseRef(checkoutTop, baseRef)+"^{commit}"); err != nil || commit == "" {
 			return nil, fmt.Errorf("仓库 %s 里没有 base %q", repo, baseRef)
 		}
+	}
+	if checkoutTop != repo && isCheckoutLocalRef(baseRef) {
+		baseRef = commit
 	}
 	return &TaskWorktree{Repo: repo, Branch: branch, Base: baseRef, BaseCommit: commit, Path: dest, Sparse: sparseDirs}, nil
 }

@@ -1562,6 +1562,7 @@ retry:
 	// without a transcript revision; measured from the caller's clock each
 	// time, never cached for the view's 30 s.
 	v.Budget = h.s.budgetProgress(manifest.Budget, v.Usage, time.Now())
+	h.s.priceTeamRollups(&v)
 	v.Checkout = h.checkout.list(run)
 	v.Terminal = terminal
 	now := time.Now()
@@ -2193,6 +2194,9 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 				return memberDetail{}, false, err
 			}
 			v, ok := buildMemberWithMetadata(m, snap, id, metadata, resetAt)
+			if ok && v.SubtreeUsage != nil {
+				v.SubtreeUsage = h.s.priceRollup(v.SubtreeUsage)
+			}
 			return v, ok, nil
 		}
 	}
@@ -2220,6 +2224,9 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 		}
 	}
 	v, ok := buildMemberWithMetadata(e.manifest, snap, id, e.metadata, e.track.ResetAt)
+	if ok && v.SubtreeUsage != nil {
+		v.SubtreeUsage = h.s.priceRollup(v.SubtreeUsage)
+	}
 	return v, ok, nil
 }
 

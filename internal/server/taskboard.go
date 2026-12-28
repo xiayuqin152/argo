@@ -18,12 +18,19 @@ import (
 // no reconciliation, no signals. Damaged task records are left out and
 // listed in "unreadable".
 func (s *Server) taskBoard(w http.ResponseWriter, r *http.Request) {
-	run := r.URL.Query().Get("run")
-	if run == "" {
+	q := r.URL.Query()
+	run := q.Get("run")
+	parent := strings.TrimSpace(q.Get("parent"))
+	children := q.Get("children") == "1" || q.Get("children") == "true"
+	if run == "" && parent == "" {
 		writeError(w, http.StatusBadRequest, errors.New("缺少 run"))
 		return
 	}
-	rows, err := providers.TaskBoard(providers.BoardFilter{Run: run}, false)
+	if parent != "" && children {
+		writeError(w, http.StatusBadRequest, errors.New("parent 和 children 不能同时指定"))
+		return
+	}
+	rows, err := providers.TaskBoard(providers.BoardFilter{Run: run, Parent: parent, LeadChildren: children}, false)
 	if rows == nil && err != nil {
 		fail(w, err)
 		return
@@ -121,8 +128,9 @@ func (s *Server) sendTask(w http.ResponseWriter, r *http.Request) {
 // refusals answer 400/409 like a race pick.
 func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID   string `json:"id"`
-		Into string `json:"into"`
+		ID              string `json:"id"`
+		Into            string `json:"into"`
+		RequireReviewed bool   `json:"requireReviewed"`
 	}
 	if err := decode(r, 1<<12, &body); err != nil {
 		fail(w, err)
@@ -132,7 +140,7 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("需要 id 和 into"))
 		return
 	}
-	res, err := providers.MergeTask(body.ID, body.Into)
+	res, err := providers.MergeTaskWithOptions(body.ID, body.Into, providers.MergeOptions{RequireReviewed: body.RequireReviewed})
 	if err != nil {
 		raceFail(w, err)
 		return
@@ -145,20 +153,72 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 // only, like the board; git merge-tree writes its objects to a temporary
 // directory. A git older than 2.38 answers supported:false.
 func (s *Server) taskPreflight(w http.ResponseWriter, r *http.Request) {
-	run := r.URL.Query().Get("run")
-	if run == "" {
+	q := r.URL.Query()
+	run := q.Get("run")
+	parent := strings.TrimSpace(q.Get("parent"))
+	children := q.Get("children") == "1" || q.Get("children") == "true"
+	if run == "" && parent == "" {
 		writeError(w, http.StatusBadRequest, errors.New("缺少 run"))
 		return
 	}
-	into := r.URL.Query().Get("into")
+	if parent != "" && children {
+		writeError(w, http.StatusBadRequest, errors.New("parent 和 children 不能同时指定"))
+		return
+	}
+	into := q.Get("into")
 	if strings.HasPrefix(into, "-") {
 		writeError(w, http.StatusBadRequest, errors.New("into 不合法"))
 		return
 	}
-	rows, err := providers.TaskBoard(providers.BoardFilter{Run: run}, false)
+	rows, err := providers.TaskBoard(providers.BoardFilter{Run: run, Parent: parent, LeadChildren: children}, false)
 	if rows == nil && err != nil {
 		fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, providers.MergePreflight(rows, into))
+}
+
+func (s *Server) taskStopPreview(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, errors.New("缺少任务 id"))
+		return
+	}
+	preview, err := providers.PreviewStopTask(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+func (s *Server) stopTaskTree(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, errors.New("缺少任务 id"))
+		return
+	}
+	var body struct {
+		Cascade bool `json:"cascade"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeStrict(r, 1<<10, &body); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	stopped, err := providers.StopTaskWithOptions(id, providers.StopTaskOptions{KeepChildren: !body.Cascade})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fail(w, err)
+			return
+		}
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	_ = providers.DrainQueue()
+	if stopped == nil {
+		stopped = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "cascade": body.Cascade})
 }
