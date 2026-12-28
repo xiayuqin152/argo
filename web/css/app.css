@@ -795,15 +795,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
 #sidebar .ws-card > .agent-row.is-unread-done:not([aria-selected="true"]) {
   background: color-mix(in srgb, var(--nav-unread) 8%, transparent); box-shadow: inset 2px 0 0 var(--nav-unread);
 }
-#sidebar .t-row.agent-row .agent-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
-#sidebar .t-row.agent-row .agent-main > .agent-title { flex: none; width: 100%; min-width: 0; font-size: var(--fs-md); }
-#sidebar .t-row.agent-row .agent-hint,
-#sidebar .t-row.agent-row .agent-preview { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); line-height: 15px; color: var(--muted-foreground); }
-#sidebar .t-row.agent-row .agent-preview { display: flex; align-items: baseline; gap: 5px; }
-#sidebar .t-row.agent-row .agent-preview-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#sidebar .t-row.agent-row .agent-preview-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
-#sidebar .t-row.agent-row .agent-preview[data-kind="ask"] .agent-preview-text { color: var(--agent-question-text); }
-#sidebar .t-row.agent-row .agent-preview[data-unread="1"] .agent-preview-meta { color: var(--nav-unread); font-weight: 600; }
+#sidebar .t-row.agent-row .agent-title { flex: 1 1 auto; min-width: 0; font-size: var(--fs-md); }
 #sidebar .t-row.agent-row .agent-model { display: none; flex: none; max-width: min(31%, 86px); color: var(--muted-foreground); }
 #sidebar .t-row.agent-row .agent-trailing { margin-left: 2px; }
 #sidebar .t-row.agent-row .agent-trailing[data-tone="age"] { color: var(--muted-foreground); font-family: var(--font-mono); }
@@ -880,7 +872,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
       background: radial-gradient(circle, currentColor 1px, transparent 1.2px) 0 0 / 4px 4px;
       opacity: .33; }
     & > .logo { width: 15px; height: 15px; }
-    & .agent-main > .agent-title { font-size: var(--fs-lg); }
+    & > .agent-title { font-size: var(--fs-lg); }
     & > .agent-trailing { font-size: var(--fs-sm); }
     & > .st { margin-left: 1px; }
     & > .st:is(.seen,.complete):not(.background)::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }

@@ -814,13 +814,9 @@ test('Agent controls reflow at 200% text without badge collisions or narrow-side
   const model = tabCssCascade(['.t-row.agent-row .agent-model', '#sidebar .t-row.agent-row .agent-model']);
   assert.equal(model['min-width'], '0');
   assert.equal(model['max-width'], 'min(31%, 86px)');
-  // The title and its preview now share the row's flexible column.
-  const titleColumn = tabCssCascade(['#sidebar .t-row.agent-row .agent-main']);
-  assert.equal(titleColumn['min-width'], '0');
-  assert.equal(titleColumn['flex-grow'], '1');
-  const title = tabCssCascade(['.t-row.agent-row .agent-title', '#sidebar .t-row.agent-row .agent-main > .agent-title']);
+  const title = tabCssCascade(['.t-row.agent-row .agent-title', '#sidebar .t-row.agent-row .agent-title']);
   assert.equal(title['min-width'], '0');
-  assert.equal(title.width, '100%');
+  assert.equal(title['flex-grow'], '1');
   const agentRow = tabCssCascade(['.t-row.agent-row', '#sidebar .ws-card > .t-row.agent-row']);
   const rowContent = 220 - 16 - 8 - 25 - 12;
   const fixed = 10 + entryWidth + 3 * parseFloat(agentRow.gap) + 3 * digit;

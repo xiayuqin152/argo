@@ -1110,8 +1110,8 @@ function restoreTreeScroll(saved) {
 // patchChildren may keep an existing row element instead of the freshly built
 // one; keep the card's terminal → row map pointing at the mounted element.
 function updateAgentRows(card, placed) {
-  const rows = card?._agentRows;
-  if (!rows) return;
+  const rows = card._agentRows ??= new Map();
+  rows.clear();
   for (const r of placed) {
     const id = r?.dataset?.id;
     if (typeof id === 'string' && id.startsWith('agent:')) rows.set(id.slice('agent:'.length), r);
@@ -1180,7 +1180,6 @@ export function render() {
   const nextGroups = new Map();
   const nextLineage = new Map();
   const drawnItems = [];
-  const previewSyncs = [];
   let hostRows = 0;
   for (const list of lists) {
     const start = out.length;
@@ -1193,7 +1192,7 @@ export function render() {
     }
     const row = multi ? hostStatusRow(list) : null;
     if (row) { out.push(row); hostRows++; }
-    renderProjects(list, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards, previewSyncs });
+    renderProjects(list, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards });
     if (multi && out.length === start + 1) out.pop();
   }
   lineageCache = nextLineage;
@@ -1282,10 +1281,6 @@ export function render() {
     for (let i = 0; i < placedTop.length; i++) if (stable[i] === keep) keep = tabStopRow = placedTop[i];
     groups = keptGroups(nextGroups, placedTop);
   }
-  for (const s of previewSyncs) {
-    const rowNode = s.card?._agentRows?.get(s.item.terminalId);
-    if (rowNode?._previewSync) rowNode._previewSync(s.pv);
-  }
   scheduleWordTick(drawnItems);
   if (renameFocus) {
     const input = treeEl.querySelector(`.ws-rename[data-rename-ws="${CSS.escape(renameFocus.id)}"]`);
@@ -1372,9 +1367,19 @@ function renderPinned({ view, focused, workspaces, layout }, { projectMap, multi
 // The projects of one host with their workspaces. Every host keeps its own
 // expanded projects, workspaces, pinned items and session rows across host
 // switches; opening one on another host moves the page to that host first.
-function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards, previewSyncs }) {
+function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
   const hostID = view.id;
   const now = Date.now();
+  // A cached project or workspace skips agentRowEl. Refresh only the mounted
+  // rows' tooltips, without invalidating the layout for each new reply.
+  const keepAgentRows = (ws, visible) => {
+    const card = cards.get(`${hostID}|${ws.id}`);
+    drawnItems.push(...visible);
+    for (const item of visible) {
+      const row = card?._agentRows.get(item.terminalId);
+      if (row) row._previewSync(previewFor(ws, item, hostID, now));
+    }
+  };
   const hostLayout = layout || (focused ? app.projectLayout : null) || { groups: [], pinnedProjects: [], pinnedWorkspaces: [] };
   const pickedOnHost = !!(pickedAgent && sameHostID(pickedAgent.host, hostID));
   const hostCurrentAgent = pickedAgent ? (pickedOnHost ? pickedAgent.id : null) : (focused ? currentAgent : null);
@@ -1593,8 +1598,7 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
         const ind = sidebarRowIndicator(it);
         const tr = rowTrailingSignal({ word: wd, cache: ct, indicator: ind, age: ag });
         const nx = navSigs ? navExtraItemSig(it, ws.id) : null;
-        const pv = previewFor(ws, it, hostID, now);
-        rowMeta.set(it, { gi, ct, wd, ag, ind, tr, nx, pv });
+        rowMeta.set(it, { gi, ct, wd, ag, ind, tr, nx });
         if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
@@ -1617,15 +1621,10 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
     const cached = groupKey !== null && groups.get(groupId);
     if (cached && cached.key === groupKey) {
       if (open) {
-        const cachedCards = new Map();
-        for (const node of cached.nodes) if (node.dataset?.wsCard) cachedCards.set(node.dataset.wsCard, node);
-        for (const d of shown) {
-          const { ws, items, wsHit, hits } = d;
+        for (const { ws, items, wsHit, hits } of shown) {
           if (items.length > 0 && (!collapsed.has(ws.id) || filtering)) {
             const visible = statusFiltering || (needle && !projectHit && !wsHit) ? hits : items;
-            drawnItems.push(...visible);
-            const card = cachedCards.get(ws.id);
-            if (card) for (const item of visible) previewSyncs.push({ card, item, ws, hostID, pv: d.rowMeta?.get(item)?.pv });
+            keepAgentRows(ws, visible);
           }
         }
       }
@@ -1655,10 +1654,7 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       // carried by the mounted card, so removed/hidden cards retain no history.
       if (key !== null && previous?._sidebarKey === key) {
         previous._sidebarGroup = groupId;
-        if (agentOpen) {
-          drawnItems.push(...visible);
-          for (const item of visible) previewSyncs.push({ card: previous, item, ws, hostID, pv: rowMeta?.get(item)?.pv });
-        }
+        if (agentOpen) keepAgentRows(ws, visible);
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!hostCurrentAgent && visible.some((it) => it.terminalId === hostCurrentAgent);
@@ -1725,17 +1721,14 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
         h('span', { title: ws.path }, detail)), ws.path, detail));
       if (!sessionMode && disclosure) cardRows.push(disclosure);
       if (focused && ws.id === app.wsId && !filtering) cardRows.push(...sshDropRows(ws));
-      const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
       const previousSublists = showDelegates ? new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n])) : null;
-      const builtRows = new Map();
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = (pickedOnHost ? pickedAgent.ws === ws.id : (focused && ws.id === app.wsId)) && item.terminalId === hostCurrentAgent;
         const preview = showDelegates && delegatePreview(item, item.run && tasks.get(item.run), filtering);
         const badge = item.agent?.leader ? preview?.total || 0 : 0;
-        const rowEl = agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge, multi ? hostID : null);
-        builtRows.set(item.terminalId, rowEl);
-        cardRows.push(rowEl);
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previous?._agentRows.get(item.terminalId),
+          rowMeta?.get(item), badge, multi ? hostID : null, previewFor(ws, item, hostID, now)));
         if (!preview) continue;
         const { view, visible, total } = preview;
         const count = badge ? 0 : total;
@@ -1750,14 +1743,9 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
         hostID, wsSigOf(ws), focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
       card._sidebarKey = key;
       card._sidebarGroup = groupId;
-      card._agentRows = builtRows;
       // Some children already belong to the mounted card. Keep them attached
       // until render assigns tab stops and patchChildren places the final list.
       card._sidebarChildren = cardRows;
-      if (agentOpen) {
-        const mounted = previous || card;
-        for (const item of visible) previewSyncs.push({ card: mounted, item, ws, hostID, pv: rowMeta?.get(item)?.pv });
-      }
       out.push(card);
     }
     if (groupKey !== null) nextGroups.set(groupId, { key: groupKey, start: groupStart, end: out.length });
@@ -1873,7 +1861,7 @@ const SIDEBAR_MODELS = {
   'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
   'claude-haiku-4-5': 'haiku 4.5',
 };
-function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0, host = null) {
+function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0, host = null, pv = previewFor(ws, item, host)) {
   const sessionMode = app.settings?.workspaceMode === 'session';
   const showDelegates = !sessionMode;
   const gi = pre ? pre.gi : sidebarGroupItem(item, { showDelegates });
@@ -1884,7 +1872,11 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const trailing = pre ? pre.tr : rowTrailingSignal({ word, cache, indicator, age });
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
   const key = groupSig([ws.id, ws.hostID || '', host || '', showDelegates, gi, lvl, selected, total, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
-  if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
+  if (key !== null && previous?._sidebarKey === key) {
+    previous._previewSync(pv);
+    count('patch.sidebarAgentKept');
+    return previous;
+  }
   const title = agentTitle(item);
   const parts = titleParts(title);
   const topic = topicParts(parts.topic);
@@ -1929,14 +1921,6 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     parts.type ? h('span.agent-title-sep', ' | ') : null,
     h('span.agent-title-topic', h('span.agent-title-lead', topic.lead), topic.tail ? h('span.agent-title-tail', topic.tail) : null),
     tag ? h('span.agent-title-tag', '· ' + tag) : null);
-  // One-line preview + latest-task hint under the name. Both nodes are always
-  // present but hidden when empty, and sync in place after a cached render so
-  // a new reply/activity never rebuilds rows under the pointer (no height jump).
-  const hintEl = h('span.agent-hint', { hidden: true });
-  const previewTextEl = h('span.agent-preview-text');
-  const previewMetaEl = h('span.agent-preview-meta');
-  const previewEl = h('span.agent-preview', { hidden: true }, previewTextEl, previewMetaEl);
-  const mainNode = h('span.agent-main', titleNode, hintEl, previewEl);
   const timer = item.scheduled?.count ? scheduledChip({
     run: item.run, terminal: item.terminalId, scheduled: item.scheduled, compact: true,
   }, ws.hostID) : null;
@@ -1948,7 +1932,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     title: titleBase.join('\n'),
     kids: [statusEl(indicator, { sm: true, label: status }),
       cliLogo(item.profile, item.engine),
-      mainNode,
+      titleNode,
       item.status === 'working' && modelText ? h('span.agent-model', { title: model }, modelText) : null,
       timer,
       trailing && !(timer && trailing.tone === 'age') ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
@@ -1969,55 +1953,15 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     menu: (x, y) => agentMenu(x, y, ws, item, title),
     noMore: true,
   });
-  const syncPreview = (info = {}) => {
-    const hintText = info.hint || '';
-    if (hintText) {
-      if (hintEl.getAttribute('hidden') !== null) hintEl.removeAttribute('hidden');
-      if (hintEl.textContent !== hintText) hintEl.textContent = hintText;
-      const hintTitle = `最近任务：${info.hintFull || hintText}`;
-      if (hintEl.getAttribute('title') !== hintTitle) hintEl.setAttribute('title', hintTitle);
-    } else {
-      if (hintEl.getAttribute('hidden') === null) hintEl.setAttribute('hidden', '');
-      if (hintEl.textContent !== '') hintEl.textContent = '';
-      if (hintEl.getAttribute('title') !== null) hintEl.removeAttribute('title');
-    }
-    const pvText = info.text || '';
-    const pvMeta = info.meta || '';
-    const hasPreview = !!(pvText || pvMeta);
-    if (hasPreview) {
-      if (previewEl.getAttribute('hidden') !== null) previewEl.removeAttribute('hidden');
-    } else if (previewEl.getAttribute('hidden') === null) previewEl.setAttribute('hidden', '');
-    const kind = info.kind || '';
-    if ((previewEl.dataset.kind || '') !== kind) previewEl.dataset.kind = kind;
-    const unread = info.unreadReplies > 0 ? '1' : '0';
-    if ((previewEl.dataset.unread || '') !== unread) previewEl.dataset.unread = unread;
-    if (pvText) {
-      if (previewTextEl.getAttribute('hidden') !== null) previewTextEl.removeAttribute('hidden');
-      if (previewTextEl.textContent !== pvText) previewTextEl.textContent = pvText;
-    } else {
-      if (previewTextEl.getAttribute('hidden') === null) previewTextEl.setAttribute('hidden', '');
-      if (previewTextEl.textContent !== '') previewTextEl.textContent = '';
-    }
-    if (pvMeta) {
-      if (previewMetaEl.getAttribute('hidden') !== null) previewMetaEl.removeAttribute('hidden');
-      if (previewMetaEl.textContent !== pvMeta) previewMetaEl.textContent = pvMeta;
-    } else {
-      if (previewMetaEl.getAttribute('hidden') === null) previewMetaEl.setAttribute('hidden', '');
-      if (previewMetaEl.textContent !== '') previewMetaEl.textContent = '';
-    }
-    const pvTitle = info.full || info.text || info.meta || '';
-    if (pvTitle) {
-      if (previewEl.getAttribute('title') !== pvTitle) previewEl.setAttribute('title', pvTitle);
-    } else if (previewEl.getAttribute('title') !== null) previewEl.removeAttribute('title');
-    const cueAria = [info.hintFull ? `最近任务：${info.hintFull}` : '', info.full || info.text || '', info.meta].filter(Boolean);
-    const label = [...ariaBase, ...cueAria].filter(Boolean).join('，');
+  // Preview content lives only in the row's native tooltip and aria-label.
+  node._previewSync = ({ hintFull, full, meta }) => {
+    const cue = [hintFull && `最近任务：${hintFull}`, full, meta].filter(Boolean);
+    const label = [...ariaBase, ...cue].join('，');
     if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label', label);
-    const tip = [...titleBase, ...cueAria].filter(Boolean).join('\n');
+    const tip = [...titleBase, ...cue].join('\n');
     if (node.getAttribute('title') !== tip) node.setAttribute('title', tip);
   };
-  const pv = pre?.pv || previewFor(ws, item, host || ws.hostID || '', Date.now());
-  node._previewSync = syncPreview;
-  syncPreview(pv);
+  node._previewSync(pv);
   node._sidebarKey = key;
   return node;
 }

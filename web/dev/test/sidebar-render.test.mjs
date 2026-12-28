@@ -117,7 +117,7 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null, dep
     this.fixture = {
       init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
       render, getTree: () => treeEl, getSearch: () => searchEl, bus,
-      addAgentRowExtra, refreshAgentExtras, refreshRepoHints, chooseProjectRepos,
+      addAgentRowExtra, refreshAgentExtras, refreshRepoHints, chooseProjectRepos, renameWorkspace,
       collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
       terminals: rows => agentTerminalCache.set('all', rows),
     };
@@ -751,7 +751,16 @@ test('a host change during folder selection cannot mix either the write or the e
     ['focus', 'original', 'w0', '/repo', '/original', '/repo/new']]);
 });
 
-test('Agent rows show one-line reply preview, latestTitle hint, unread replies and waiting time in both sidebar styles', () => {
+function assertSingleLineRow(row, mode = '') {
+  assert.equal(row.querySelector('.agent-main'), null, `${mode}: no multi-line wrapper`);
+  assert.equal(row.querySelector('.agent-hint'), null, `${mode}: no hint line`);
+  assert.equal(row.querySelector('.agent-preview'), null, `${mode}: no preview line`);
+  const title = row.querySelector(':scope > .agent-title');
+  assert.ok(title, `${mode}: title is a direct child of the agent row`);
+  return title;
+}
+
+test('both sidebar styles keep summaries in the tooltip and accessible name only', () => {
   const now = Date.now();
   const p = page({ workspaces: 1, sessions: 1 });
   const card = p.app.agentsByWs.get('w0')[0];
@@ -766,36 +775,33 @@ test('Agent rows show one-line reply preview, latestTitle hint, unread replies a
     p.render();
     const row = p.row('term-0-0');
     assert.ok(row, mode);
-    const preview = row.querySelector('.agent-preview');
-    assert.equal(preview.getAttribute('hidden'), null, mode);
-    const text = preview.querySelector('.agent-preview-text').textContent;
-    assert.match(text, /^第一行 第二行 已完成修复与验证/, mode);
-    assert.ok(Array.from(text).length <= 64 && text.endsWith('…'), `${mode}: clipped preview`);
-    assert.ok(preview.getAttribute('title').length > text.length, `${mode}: hover title is longer`);
-    assert.equal(preview.querySelector('.agent-preview-meta').textContent, '2 条新回复 · 等了 5 分钟');
-    assert.equal(preview.dataset.unread, '1');
-    const hint = row.querySelector('.agent-hint');
-    assert.equal(hint.getAttribute('hidden'), null);
-    assert.equal(hint.textContent, '修复 | 账单链路');
-    assert.equal(hint.getAttribute('title'), '最近任务：修复 | 账单链路');
-    assert.equal(row.querySelector('.agent-title').textContent.includes('我的自定义名称'), true, 'custom title stays');
-    assert.match(row.getAttribute('aria-label'), /我的自定义名称/);
-    assert.match(row.getAttribute('aria-label'), /2 条新回复 · 等了 5 分钟/);
+    const titleNode = assertSingleLineRow(row, mode);
+    assert.match(titleNode.textContent, /我的自定义名称/, mode);
+    assert.doesNotMatch(row.textContent, /第一行|账单链路|条新回复|等了 5 分钟/, mode);
+    for (const attr of ['title', 'aria-label']) {
+      const text = row.getAttribute(attr);
+      assert.match(text, /我的自定义名称/, mode);
+      assert.match(text, /最近任务：修复 \| 账单链路/, mode);
+      assert.match(text, /第一行 第二行 (已完成修复与验证。){8}/, mode);
+      assert.match(text, /2 条新回复 · 等了 5 分钟/, mode);
+    }
     assert.equal(card.unread, true, 'preview never marks the card seen');
     assert.equal(card.waitingIDs, undefined);
   }
 });
 
-test('old cards without preview fields render no blank line, and seen/focus updates refresh previews without rebuilding cached rows', () => {
+test('cached rows refresh tooltip activity and unread counts without marking replies seen', () => {
   const p = page({ workspaces: 1, sessions: 1 });
   const card = p.app.agentsByWs.get('w0')[0];
-  Object.assign(card, { state: 'working', unread: false, createdAt: undefined, created: '2026-11-01T00:00:00Z' });
+  Object.assign(card, { state: 'working', unread: true, createdAt: undefined, created: '2026-11-01T00:00:00Z' });
   delete card.reply; delete card.said; delete card.activity; delete card.latestTitle; delete card.unreadReplies;
   p.render();
   let row = p.row('term-0-0');
-  assert.notEqual(row.querySelector('.agent-preview').getAttribute('hidden'), null);
-  assert.notEqual(row.querySelector('.agent-hint').getAttribute('hidden'), null);
+  assertSingleLineRow(row);
   assert.ok(!row.getAttribute('title').includes('undefined'));
+  assert.ok(!row.getAttribute('title').includes('最近任务：'));
+  assert.ok(!row.getAttribute('title').includes('新回复'));
+  assert.ok(!row.getAttribute('aria-label').includes('undefined'));
 
   p.reset();
   card.activity = '读取账单文件';
@@ -803,9 +809,10 @@ test('old cards without preview fields render no blank line, and seen/focus upda
   row = p.row('term-0-0');
   assert.equal(p.created, 0, 'activity preview updates in place');
   assert.equal(p.counts['patch.sidebarGroupKept'], 1);
-  assert.equal(row.querySelector('.agent-preview').getAttribute('hidden'), null);
-  assert.equal(row.querySelector('.agent-preview-text').textContent, '读取账单文件');
-  assert.equal(row.querySelector('.agent-preview').dataset.kind, 'activity');
+  assert.ok(row.getAttribute('title').includes('读取账单文件'));
+  assert.ok(row.getAttribute('aria-label').includes('读取账单文件'));
+  assert.ok(!row.textContent.includes('读取账单文件'), 'activity stays out of row text');
+  assert.equal(card.unread, true, 'activity refresh never clears unread');
 
   // Focus/seen: the reply + unread reply count arrives, then reading clears the
   // unread cue; the row never mutates the card itself.
@@ -813,16 +820,38 @@ test('old cards without preview fields render no blank line, and seen/focus upda
   Object.assign(card, { state: 'done', unread: true, unreadReplies: 2, reply: '本轮回复摘要', latestTitle: '修复 | 账单链路', stateStartedAt: doneAt });
   p.render();
   row = p.row('term-0-0');
-  assert.equal(row.querySelector('.agent-preview-text').textContent, '本轮回复摘要');
-  assert.equal(row.querySelector('.agent-preview-meta').textContent, '2 条新回复 · 等了 2 分钟');
+  assertSingleLineRow(row);
+  assert.ok(row.getAttribute('title').includes('本轮回复摘要'));
+  assert.ok(row.getAttribute('title').includes('最近任务：修复 | 账单链路'));
+  assert.ok(row.getAttribute('title').includes('2 条新回复 · 等了 2 分钟'));
+  assert.ok(row.getAttribute('aria-label').includes('2 条新回复 · 等了 2 分钟'));
+  assert.ok(!row.textContent.includes('本轮回复摘要'));
   Object.assign(card, { unread: false });
   delete card.unreadReplies;
   p.render();
   row = p.row('term-0-0');
-  assert.equal(row.querySelector('.agent-preview-text').textContent, '本轮回复摘要');
-  assert.equal(row.querySelector('.agent-preview-meta').textContent, '');
-  assert.equal(row.querySelector('.agent-preview').dataset.unread, '0');
+  assert.ok(row.getAttribute('title').includes('本轮回复摘要'));
+  assert.ok(row.getAttribute('title').includes('最近任务：修复 | 账单链路'));
+  assert.ok(!row.getAttribute('title').includes('条新回复'));
+  assert.ok(!row.getAttribute('title').includes('等了 2 分钟'));
+  assert.ok(!row.getAttribute('aria-label').includes('条新回复'));
   assert.equal(card.unread, false);
+});
+
+test('workspace rename keeps live tooltips and closed sessions leave the row index', () => {
+  const p = page({ workspaces: 1, sessions: 2, deps: { CSS: { escape: String } } });
+  p.Node.prototype.select = noop;
+  const sessions = p.app.agentsByWs.get('w0');
+  const row = p.row('term-0-0');
+  sessions[0].activity = '检查新版本';
+  sessions.pop();
+  p.renameWorkspace(p.app.ws);
+  assert.ok(p.getTree().querySelector('.ws-rename'));
+  assert.equal(p.row('term-0-0'), row);
+  assert.match(row.getAttribute('title'), /检查新版本/);
+  assert.doesNotMatch(row.textContent, /检查新版本/);
+  assert.equal(p.row('term-0-1'), null);
+  assert.deepEqual([...p.card('w0')._agentRows.values()], [row]);
 });
 
 test('same-id card from another host never leaks its preview into this host sidebar', () => {
@@ -834,9 +863,14 @@ test('same-id card from another host never leaks its preview into this host side
   });
   p.render();
   const row = p.row('term-0-0');
-  assert.notEqual(row.querySelector('.agent-preview').getAttribute('hidden'), null);
-  assert.notEqual(row.querySelector('.agent-hint').getAttribute('hidden'), null);
-  assert.equal(row.querySelector('.agent-preview-text').textContent, '');
-  assert.ok(!row.getAttribute('aria-label').includes('其他主机的秘密回复'));
+  assertSingleLineRow(row);
+  assert.ok(row.getAttribute('title').includes('Session 0'));
+  assert.match(row.getAttribute('title'), /codex/i);
+  assert.ok(row.getAttribute('title').includes('gpt-6.1-sol'));
   assert.ok(!row.getAttribute('title').includes('其他主机的秘密回复'));
+  assert.ok(!row.getAttribute('title').includes('其他主机任务'));
+  assert.ok(!row.getAttribute('title').includes('条新回复'));
+  assert.ok(!row.getAttribute('aria-label').includes('其他主机的秘密回复'));
+  assert.ok(!row.getAttribute('aria-label').includes('其他主机任务'));
+  assert.ok(!row.textContent.includes('其他主机的秘密回复'));
 });
