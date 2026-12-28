@@ -90,6 +90,7 @@ export function rowDetail(t) {
   return [
     t.name,
     t.team && '分组：' + t.team,
+    Number.isInteger(t.depth) && t.depth >= 1 && t.depth <= 3 ? `层级：L${t.depth}` : '',
     `${t.cli}${t.role ? ' · ' + t.role : ''} · ${autonomyLabel(t.autonomy)}`,
     rowState(t),
     t.queueMessage && t.state === 'queued' ? '排队原因：' + t.queueMessage : '',
@@ -168,8 +169,11 @@ export function limitsForm(cap) {
 export function limitsBase(cap) {
   const limits = {};
   for (const r of cap?.rows || []) limits[r.key] = r.limit;
-  return { limit: cap?.total ?? 0, limits, maxLoad: cap?.maxLoad || 0, maxCPU: cap?.maxCPU || 0, maxMem: cap?.maxMem || 0,
+  const out = { limit: cap?.total ?? 0, limits, maxLoad: cap?.maxLoad || 0, maxCPU: cap?.maxCPU || 0, maxMem: cap?.maxMem || 0,
     upstream: cap?.upstream === true, upstreamErrors: cap?.upstreamErrors ?? 5, upstreamSessions: cap?.upstreamSessions ?? 3, upstreamHold: cap?.upstreamHold || '10m' };
+  if (cap?.tierReserved && Object.keys(cap.tierReserved).length) out.tierReserved = { ...cap.tierReserved };
+  if (cap?.tierLimits && Object.keys(cap.tierLimits).length) out.tierLimits = { ...cap.tierLimits };
+  return out;
 }
 
 const posInt = (s) => (/^\s*\d+\s*$/.test(String(s)) && +s >= 1 ? +s : null);
@@ -219,8 +223,13 @@ export function limitsEdit(base, form) {
   if (upstreamErrors == null || upstreamSessions == null) return { error: '上游错误次数和会话数都要填正整数' };
   const upstreamHold = String(form.upstreamHold ?? '').trim();
   if (!upstreamHold) return { error: '上游暂缓时间要填时长，例如 10m' };
-  return { next: { limit, limits, maxLoad, maxCPU: cpu.value, maxMem: mem.value,
-    upstream: form.upstream === true, upstreamErrors, upstreamSessions, upstreamHold } };
+  const next = { limit, limits, maxLoad, maxCPU: cpu.value, maxMem: mem.value,
+    upstream: form.upstream === true, upstreamErrors, upstreamSessions, upstreamHold };
+  if (form.tierReserved !== undefined) next.tierReserved = { ...form.tierReserved };
+  else if (base?.tierReserved && Object.keys(base.tierReserved).length) next.tierReserved = { ...base.tierReserved };
+  if (form.tierLimits !== undefined) next.tierLimits = { ...form.tierLimits };
+  else if (base?.tierLimits && Object.keys(base.tierLimits).length) next.tierLimits = { ...base.tierLimits };
+  return { next };
 }
 
 // limitsLiveText is the form's live line: this host's current CPU and memory

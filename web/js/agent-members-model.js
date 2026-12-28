@@ -49,6 +49,7 @@ export function memberTasks(agent) {
     const t = member.task;
     if (!t || t.latest && t.latest !== t.id || t.run && t.run !== agent.run) continue;
     tasks.push({ id: t.id, taskID: t.taskID, name: member.name, run: agent.run, cli: t.cli, model: t.model || member.model,
+      depth: member.depth ?? null, parentTaskId: member.parentId ?? null,
       state: t.state, outcome: t.outcome, autoNext: t.autoNext, autoPending: t.autoPending,
       created: t.created || member.started, started: member.started, finished: member.ended, ask: taskAsk(t), progress: t.progress, summary: t.report?.summary });
   }

@@ -35,6 +35,9 @@ func TaskTranscriptSnapshot(id string, offset int64, generation int) (t TaskMeta
 // TaskTranscriptSnapshotContext shares the generation lock with native readers
 // and cancels both lock waiting and transcript reads with the request.
 func TaskTranscriptSnapshotContext(ctx context.Context, id string, offset int64, generation int) (t TaskMeta, text string, next int64, err error) {
+	if err := AuthorizeTaskObservationReadOnly(id); err != nil {
+		return TaskMeta{}, "", offset, err
+	}
 	err = withTaskReadLockContext(ctx, id, func() error {
 		var err error
 		t, err = ReadTask(id)

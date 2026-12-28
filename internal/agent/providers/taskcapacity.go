@@ -48,12 +48,25 @@ type CapacityRow struct {
 	KeepFull bool   `json:"keepFull,omitempty"`
 }
 
+type TierCapacityRow struct {
+	Key      string `json:"key"`
+	Limit    int    `json:"limit,omitempty"`
+	Reserved int    `json:"reserved,omitempty"`
+	Running  int    `json:"running"`
+	Queued   int    `json:"queued"`
+	Free     int    `json:"free"`
+}
+
 // TaskCapacity is every task's share of the limits, on the whole machine.
 type TaskCapacity struct {
-	Total  int           `json:"total"`
-	Active int           `json:"active"`
-	Rows   []CapacityRow `json:"rows"`  // largest limit first
-	Other  int           `json:"other"` // active tasks no per-CLI limit applies to
+	Total        int               `json:"total"`
+	Active       int               `json:"active"`
+	Waiting      int               `json:"waiting,omitempty"`
+	Rows         []CapacityRow     `json:"rows"`  // largest limit first
+	TierReserved map[string]int    `json:"tierReserved,omitempty"`
+	TierLimits   map[string]int    `json:"tierLimits,omitempty"`
+	TierRows     []TierCapacityRow `json:"tierRows,omitempty"`
+	Other        int               `json:"other"` // active tasks no per-CLI limit applies to
 	// LoadQueued: a task waits for the load (tasks.maxLoad); a new one would
 	// wait too, so there is nothing to fill.
 	LoadQueued bool   `json:"loadQueued,omitempty"`
@@ -81,6 +94,41 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 	for k, v := range l.Per {
 		rows[k] = &CapacityRow{Key: k, Limit: v}
 	}
+	if len(l.TierReserved) > 0 {
+		out.TierReserved = make(map[string]int, len(l.TierReserved))
+		for k, v := range l.TierReserved {
+			out.TierReserved[k] = v
+		}
+	}
+	if len(l.TierLimits) > 0 {
+		out.TierLimits = make(map[string]int, len(l.TierLimits))
+		for k, v := range l.TierLimits {
+			out.TierLimits[k] = v
+		}
+	}
+	tierRows := map[string]*TierCapacityRow{}
+	tierLimitKeys := make([]string, 0, len(l.TierLimits))
+	for k := range l.TierLimits {
+		tierLimitKeys = append(tierLimitKeys, k)
+	}
+	sort.Strings(tierLimitKeys)
+	for _, k := range tierLimitKeys {
+		ck := canonicalTierKey(k)
+		tierRows[ck] = &TierCapacityRow{Key: k, Limit: l.TierLimits[k]}
+	}
+	tierResKeys := make([]string, 0, len(l.TierReserved))
+	for k := range l.TierReserved {
+		tierResKeys = append(tierResKeys, k)
+	}
+	sort.Strings(tierResKeys)
+	for _, k := range tierResKeys {
+		ck := canonicalTierKey(k)
+		if r, ok := tierRows[ck]; ok {
+			r.Reserved = l.TierReserved[k]
+		} else {
+			tierRows[ck] = &TierCapacityRow{Key: k, Reserved: l.TierReserved[k]}
+		}
+	}
 	// A row counts what admission counts for the profiles it applies to
 	// (limitHold, BG159-01): an engine key every task of that engine, a CLI
 	// key every task of that CLI. A key that names an engine of some task is
@@ -96,8 +144,14 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 		}
 		return strings.EqualFold(k, t.CLI)
 	}
+	activeNonWaiting := make([]TaskMeta, 0, len(tasks))
 	for _, t := range tasks {
 		if taskActive(t, now) {
+			if t.waitingSlot || taskWaitingLeaseAlive(t) {
+				out.Waiting++
+				continue
+			}
+			activeNonWaiting = append(activeNonWaiting, t)
 			out.Active++
 			if _, _, ok := l.LimitFor(t); !ok {
 				out.Other++
@@ -105,6 +159,11 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 			for k, r := range rows {
 				if in(k, t) {
 					r.Running++
+				}
+			}
+			for _, tr := range tierRows {
+				if matchesTierKey(tr.Key, t) {
+					tr.Running++
 				}
 			}
 			continue
@@ -126,9 +185,17 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 				r.Queued++
 			}
 		}
+		for _, tr := range tierRows {
+			if matchesTierKey(tr.Key, t) {
+				tr.Queued++
+			}
+		}
 	}
+	unrankedProbe := TaskMeta{}
+	reservedUnfilled := l.neededReservedForOther(activeNonWaiting, unrankedProbe)
+	sharedFree := max(0, l.Total-out.Active-reservedUnfilled)
 	for _, r := range rows {
-		r.Free = max(0, min(r.Limit-r.Running, l.Total-out.Active))
+		r.Free = max(0, min(r.Limit-r.Running, sharedFree))
 		for _, k := range keep.Keys {
 			r.KeepFull = r.KeepFull || strings.EqualFold(k, r.Key)
 		}
@@ -140,6 +207,52 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 		}
 		return out.Rows[i].Key < out.Rows[j].Key
 	})
+	if len(tierRows) > 0 {
+		tiersTable, _, _ := LoadModelTiers()
+		probeForTierKey := func(key string) TaskMeta {
+			if ar := tierRankAlias(key); ar > 0 {
+				return TaskMeta{TierRank: ar}
+			}
+			p := TaskMeta{Tier: key, TierRank: initialModelTier(key).Rank}
+			if p.TierRank == 0 {
+				for _, mt := range tiersTable {
+					if strings.EqualFold(mt.ID, key) {
+						p.TierRank = mt.Rank
+						break
+					}
+				}
+			}
+			if p.TierRank == 0 {
+				for _, t := range tasks {
+					if strings.EqualFold(t.Tier, key) && taskEffectiveRank(t) > 0 {
+						p.TierRank = taskEffectiveRank(t)
+						break
+					}
+				}
+			}
+			return p
+		}
+		out.TierRows = make([]TierCapacityRow, 0, len(tierRows))
+		for _, tr := range tierRows {
+			probe := probeForTierKey(tr.Key)
+			otherReserved := l.neededReservedForOther(activeNonWaiting, probe)
+			avail := max(0, l.Total-out.Active-otherReserved)
+			if matchKey, effLim, ok := l.TierLimitFor(probe); ok {
+				same := 0
+				for _, a := range activeNonWaiting {
+					if matchesTierKey(matchKey, a) {
+						same++
+					}
+				}
+				avail = max(0, min(effLim-same, avail))
+			}
+			tr.Free = avail
+			out.TierRows = append(out.TierRows, *tr)
+		}
+		sort.Slice(out.TierRows, func(i, j int) bool {
+			return out.TierRows[i].Key < out.TierRows[j].Key
+		})
+	}
 	return out
 }
 

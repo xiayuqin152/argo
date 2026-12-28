@@ -15,6 +15,26 @@ func activeWaitIDs(f *flag.FlagSet, refs *taskRefs, ids []string, processOnly bo
 	return providers.SelectActiveTaskIDs(refs.run, processOnly)
 }
 
+func activeChildWaitIDs(f *flag.FlagSet, refs *taskRefs, ids []string, processOnly bool) ([]string, error) {
+	explicitRun := ""
+	mixedRef, emptyExplicitRun := false, false
+	f.Visit(func(option *flag.Flag) {
+		switch option.Name {
+		case "run":
+			explicitRun = refs.run
+			if explicitRun == "" {
+				emptyExplicitRun = true
+			}
+		case "team", "family", "name":
+			mixedRef = true
+		}
+	})
+	if len(ids) > 0 || mixedRef || emptyExplicitRun {
+		return nil, usageError(errors.New("task wait --children cannot mix with ids, --family, --name, --team, or empty --run"))
+	}
+	return providers.SelectActiveChildTaskIDs(explicitRun, processOnly)
+}
+
 // Distinct IDs can converge on one automatic successor. Keep its first
 // position, preferring a ready observation over one held by an ancestor's
 // runner lock so --any never asks the caller to collect it twice.

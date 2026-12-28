@@ -301,18 +301,39 @@ func workflowViews(list []model.Workflow) []workflowView {
 	return out
 }
 
+type usageRollupView struct {
+	Nodes               int               `json:"nodes"`
+	Descendants         int               `json:"descendants"`
+	Requests            int64             `json:"requests,omitempty"`
+	InputTokens         int64             `json:"inputTokens,omitempty"`
+	OutputTokens        int64             `json:"outputTokens,omitempty"`
+	CacheReadTokens     int64             `json:"cacheReadTokens,omitempty"`
+	CacheCreationTokens int64             `json:"cacheCreationTokens,omitempty"`
+	TokensUsed          int64             `json:"tokensUsed"`
+	TokensTotal         int64             `json:"tokensTotal"`
+	TokensKnown         bool              `json:"tokensKnown"`
+	Cost                *float64          `json:"cost,omitempty"`
+	CostKnown           bool              `json:"costKnown"`
+	CostUnknown         string            `json:"costUnknown,omitempty"`
+	Currency            string            `json:"currency,omitempty"`
+	Partial             bool              `json:"partial,omitempty"`
+	byModel             model.UsageByModel
+	fallbackModel       string
+}
+
 type memberView struct {
-	ID         string       `json:"id"`
-	Name       string       `json:"name"`
-	ParentID   *string      `json:"parentId"` // team.id or another member.id; null when unrecorded/missing
-	Depth      *int         `json:"depth"`    // Lead is 0; null when ancestry is unknown
-	Status     model.Status `json:"status"`
-	CLI        string       `json:"cli,omitempty"`
-	Now        string       `json:"now"`
-	Tone       string       `json:"tone"`
-	Started    time.Time    `json:"started"`
-	Ended      time.Time    `json:"ended"` // zero while it still runs
-	Usage      usageView    `json:"usage"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	ParentID     *string          `json:"parentId"` // team.id or another member.id; null when unrecorded/missing
+	Depth        *int             `json:"depth"`    // Lead is 0; null when ancestry is unknown
+	Status       model.Status     `json:"status"`
+	CLI          string           `json:"cli,omitempty"`
+	Now          string           `json:"now"`
+	Tone         string           `json:"tone"`
+	Started      time.Time        `json:"started"`
+	Ended        time.Time        `json:"ended"` // zero while it still runs
+	Usage        usageView        `json:"usage"`
+	SubtreeUsage *usageRollupView `json:"subtreeUsage,omitempty"`
 	Changes    int          `json:"changes"`
 	Ask        bool         `json:"ask"`
 	Task       *taskCard    `json:"task,omitempty"` // background tasks (v1.23)
@@ -434,11 +455,12 @@ type teamView struct {
 	// level applies when it is empty.
 	Notify  string       `json:"notify,omitempty"`
 	Budget  *budgetView  `json:"budget,omitempty"`
-	Status  model.Status `json:"status"`
-	Started time.Time    `json:"started"`
-	Ended   time.Time    `json:"ended"`
-	Seen    time.Time    `json:"seen"`
-	Usage   usageView    `json:"usage"`
+	Status    model.Status     `json:"status"`
+	Started   time.Time        `json:"started"`
+	Ended     time.Time        `json:"ended"`
+	Seen      time.Time        `json:"seen"`
+	Usage     usageView        `json:"usage"`
+	TreeUsage *usageRollupView `json:"treeUsage,omitempty"`
 	Now     string       `json:"now"`
 	Tone    string       `json:"tone"`
 	Reply   string       `json:"reply,omitempty"` // FT61-01: the finished turn's answer gist
@@ -630,8 +652,9 @@ type agentCard struct {
 	PermissionFrom    string   `json:"permissionFrom,omitempty"`
 	PermissionAllowed []string `json:"permissionAllowed,omitempty"`
 	// Risky are the run's latest destructive commands, at most 3 (FT4-03).
-	Risky   []effectView `json:"risky,omitempty"`
-	Usage   usageView    `json:"usage"`
+	Risky     []effectView     `json:"risky,omitempty"`
+	Usage     usageView        `json:"usage"`
+	TreeUsage *usageRollupView `json:"treeUsage,omitempty"`
 	Busy    *busyView    `json:"busy,omitempty"`
 	Stuck   *stuckView   `json:"stuck,omitempty"`
 	Patrol  *patrolView  `json:"patrol,omitempty"`
@@ -1085,8 +1108,15 @@ func usage(u model.Usage) usageView {
 func busyStuck(snap model.Snapshot, now time.Time) (*busyView, *stuckView) {
 	var busy *busyView
 	var stuck *stuckView
+	leadID := ""
+	if len(snap.Agents) > 0 {
+		leadID = snap.Agents[0].ID
+	}
 	for i := range snap.Agents {
 		a := snap.Agents[i]
+		if i > 0 && a.OwnsRunner() && a.ParentID != "" && a.ParentID != leadID {
+			continue
+		}
 		s := state.Stuckness(a, now)
 		name := ""
 		if a.ParentID != "" {
@@ -1270,6 +1300,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			Said: saidLine(a), Workflow: a.Workflow, Phase: a.Phase,
 		})
 	}
+	populateTeamUsageRollups(m, snap, idxByID, &v)
 	v.WebSearch = runSearches(snap)
 	files := teamFiles(snap)
 	v.Files = len(files)
@@ -1280,8 +1311,11 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			v.Conflicts = append(v.Conflicts, conflictView{Label: f.Label, Path: absolute(f.Path, cwd), Owners: f.Owners, Members: f.Members})
 		}
 	}
-	for _, a := range snap.Agents {
+	for i, a := range snap.Agents {
 		if a.Ask == nil {
+			continue
+		}
+		if i > 0 && a.OwnsRunner() && a.ParentID != "" && a.ParentID != snap.Agents[0].ID {
 			continue
 		}
 		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, OptionPreviews: a.Ask.OptionPreviews, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
@@ -1608,6 +1642,7 @@ func changedSinceSlices(at time.Time, groups [][]fileView, r *symlinkResolver) i
 func summarize(v teamView) agentCard {
 	s := agentCard{Run: v.Run, WS: v.WS, Terminal: v.Terminal, Profile: v.Profile, Engine: v.Engine, CLI: v.CLI, Leader: v.Leader, Autonomy: v.Autonomy, Notify: v.Notify, Budget: v.Budget, Status: v.Status, Title: v.Title, LatestTitle: v.LatestTitle, Activity: v.Now, Tone: v.Tone, Reply: v.Reply, CWD: v.CWD, Members: v.Members, Tasks: len(v.Tasks), Done: v.Done, Created: v.Created, Updated: v.Updated, Fork: v.Fork, HandedTo: v.HandedTo, Error: v.Error, Upstream: v.Upstream, ResetsClock: v.ResetsClock, ResumeText: v.ResumeText, Plan: v.Plan, LastCheck: v.LastCheck, Lanes: v.Lanes, EphemeralEnvs: v.EphemeralEnvs, Continue: v.Continue, TrustNotice: v.TrustNotice, Cleared: v.Cleared, ExitCode: v.ExitCode, EndReason: v.EndReason, EndMemory: v.EndMemory, EarlyEnd: v.EarlyEnd, HookFailure: v.HookFailure, Said: v.Said, Workflows: v.Workflows, Overlaps: v.Overlaps, Checkout: v.Checkout, EndsAsking: v.EndsAsking, Wakeup: v.Wakeup, BackgroundNames: v.BackgroundNames, View: v.View}
 	s.Usage = v.Usage
+	s.TreeUsage = v.TreeUsage
 	s.summaryMembers = v.summaryMembers
 	s.ID = v.ID
 	s.ModelSelection = v.ModelSelection
@@ -1659,22 +1694,25 @@ type changeView struct {
 
 type memberDetail struct {
 	Run        string        `json:"run"`
-	ID         string        `json:"id"`
-	Name       string        `json:"name"`
-	Lead       bool          `json:"lead"`
-	Kind       string        `json:"kind"`
-	CLI        string        `json:"cli,omitempty"`
-	Engine     string        `json:"engine"`
-	MainCLI    string        `json:"mainCLI"`
-	Status     model.Status  `json:"status"`
-	Started    time.Time     `json:"started"`
-	Ended      time.Time     `json:"ended"`
-	Seen       time.Time     `json:"seen"`
-	CWD          string        `json:"cwd,omitempty"`
-	Compacting   bool          `json:"compacting,omitempty"`
-	CompactingAt time.Time     `json:"compactingAt,omitzero"`
-	Activity     string        `json:"activity"`
-	Usage      usageView     `json:"usage"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	ParentID     *string          `json:"parentId"`
+	Depth        *int             `json:"depth"`
+	Lead         bool             `json:"lead"`
+	Kind         string           `json:"kind"`
+	CLI          string           `json:"cli,omitempty"`
+	Engine       string           `json:"engine"`
+	MainCLI      string           `json:"mainCLI"`
+	Status       model.Status     `json:"status"`
+	Started      time.Time        `json:"started"`
+	Ended        time.Time        `json:"ended"`
+	Seen         time.Time        `json:"seen"`
+	CWD          string           `json:"cwd,omitempty"`
+	Compacting   bool             `json:"compacting,omitempty"`
+	CompactingAt time.Time        `json:"compactingAt,omitzero"`
+	Activity     string           `json:"activity"`
+	Usage        usageView        `json:"usage"`
+	SubtreeUsage *usageRollupView `json:"subtreeUsage,omitempty"`
 	Ask        *model.Ask    `json:"ask"`
 	Busy       *busyView     `json:"busy,omitempty"`
 	Stuck      *stuckView    `json:"stuck,omitempty"`
@@ -1711,15 +1749,24 @@ func buildMember(m model.Manifest, snap model.Snapshot, id string) (memberDetail
 }
 
 func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta, resetAt ...time.Time) (memberDetail, bool) {
+	idxByID := make(map[string]int, len(snap.Agents))
+	for j := range snap.Agents {
+		idxByID[snap.Agents[j].ID] = j
+	}
+	leadID := ""
+	if len(snap.Agents) > 0 {
+		leadID = snap.Agents[0].ID
+	}
 	for i, a := range snap.Agents {
 		if a.ID != id {
 			continue
 		}
+		parentID, depth := memberHierarchyByIndex(leadID, snap.Agents, idxByID, a)
 		v := memberDetail{
-			Run: m.ID, ID: a.ID, Name: memberName(a), Lead: a.ParentID == "", Kind: a.Kind, CLI: externalCLI(a.Kind),
+			Run: m.ID, ID: a.ID, Name: memberName(a), ParentID: parentID, Depth: depth, Lead: a.ParentID == "", Kind: a.Kind, CLI: externalCLI(a.Kind),
 			Engine: m.Profile.Engine, MainCLI: profileCLI(m.Profile), Status: a.Status, Started: a.Started, Ended: ended(a), Seen: a.Seen,
 			CWD: a.Cwd, Compacting: a.Compacting, CompactingAt: compactingTime(a.Compacting, a.CompactingAt),
-			Activity: model.Clean(a.Activity), Usage: usage(a.Usage), Ask: a.Ask,
+			Activity: model.Clean(a.Activity), Usage: usage(a.Usage), SubtreeUsage: computeMemberSubtreeUsage(m, snap, idxByID, i), Ask: a.Ask,
 			NoRecord: a.Source == "" && !m.Demo, Process: []processItem{}, Changes: []changeView{},
 		}
 		v.Dispatch = a.Task

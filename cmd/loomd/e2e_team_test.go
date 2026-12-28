@@ -197,7 +197,7 @@ func TestTeamOrchestration(t *testing.T) {
 		} `json:"roles"`
 	}
 	var roles rolesResp
-	if c := e.api(http.MethodGet, "/api/roles", nil, &roles); c != http.StatusOK || roles.Custom || len(roles.Roles) != 4 || roles.Roles[2].Name != "reviewer" {
+	if c := e.api(http.MethodGet, "/api/roles", nil, &roles); c != http.StatusOK || roles.Custom || len(roles.Roles) != 5 || roles.Roles[2].Name != "reviewer" || roles.Roles[4].Name != "sub-leader" {
 		t.Fatalf("default roles: %d %+v", c, roles)
 	}
 	table := []map[string]string{
@@ -405,7 +405,7 @@ func TestTeamOrchestration(t *testing.T) {
 		t.Fatalf("ping unknown: %d", c)
 	}
 
-	if c := e.api(http.MethodDelete, "/api/roles", nil, &roles); c != http.StatusOK || roles.Custom || len(roles.Roles) != 4 {
+	if c := e.api(http.MethodDelete, "/api/roles", nil, &roles); c != http.StatusOK || roles.Custom || len(roles.Roles) != 5 {
 		t.Fatalf("reset roles: %d %+v", c, roles)
 	}
 	e.api(http.MethodDelete, "/api/terminals/"+lead.ID, nil, nil)

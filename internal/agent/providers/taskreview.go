@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,16 +16,19 @@ import (
 	"time"
 	"unicode"
 
+	"loom/internal/agent/model"
 	"loom/internal/control"
+	"loom/internal/gitx"
 	"loom/internal/paths"
 	"loom/internal/statefile"
 )
 
 // The LD's review state of a task family (UT-09): pending, changes (sent
-// back), accepted (at a head) or merged (by a commit). It is a record, never
-// a gate: no task operation reads it to refuse anything. It lives in the
-// family's first execution directory as review.json; review notes are copied
-// beside it so the next send attaches exactly what was reviewed.
+// back), accepted (at a head + tree SHA) or merged (by a commit). By default
+// it is a record rather than a gate unless `task merge --require-reviewed` is
+// explicitly requested. It lives in the family's first execution directory as
+// review.json; review notes are copied beside it so the next send attaches
+// exactly what was reviewed.
 
 const (
 	ReviewPending  = "pending"
@@ -43,12 +47,13 @@ type TaskReviewNotes struct {
 
 // TaskReview is a family's review record.
 type TaskReview struct {
-	State string           `json:"state"`
-	Head  string           `json:"head,omitempty"`
-	Merge string           `json:"merge,omitempty"`
-	Into  string           `json:"into,omitempty"` // the checkout it was merged into
-	Notes *TaskReviewNotes `json:"notes,omitempty"`
-	At    time.Time        `json:"at"`
+	State   string           `json:"state"`
+	Head    string           `json:"head,omitempty"`
+	TreeSHA string           `json:"tree_sha,omitempty"`
+	Merge   string           `json:"merge,omitempty"`
+	Into    string           `json:"into,omitempty"` // the checkout it was merged into
+	Notes   *TaskReviewNotes `json:"notes,omitempty"`
+	At      time.Time        `json:"at"`
 }
 
 // A state change or merge advances At. Keep the original submission time
@@ -208,8 +213,12 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 		if err != nil {
 			return TaskReview{}, err
 		}
+		roByID := make(map[string]TaskMeta, len(roTasks))
+		for _, rt := range roTasks {
+			roByID[rt.ID] = rt
+		}
 		for _, r := range familyRounds(roTasks, FamilyID(preTarget)) {
-			if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+			if err := auth.authorizeTaskRecord(r, roByID, false); err != nil {
 				return TaskReview{}, err
 			}
 			if err := cap.checkTargetAutonomy("修改审查记录", r); err != nil {
@@ -221,7 +230,7 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 	if err != nil {
 		return TaskReview{}, err
 	}
-	if err := auth.authorizeRun("task", id, t.Run); err != nil {
+	if err := auth.authorizeTaskRecord(t, nil, false); err != nil {
 		return TaskReview{}, err
 	}
 	if err := cap.checkTargetAutonomy("修改审查记录", t); err != nil {
@@ -274,7 +283,7 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 			if err != nil {
 				return err
 			}
-			if err := auth.authorizeRun("task", id, curTask.Run); err != nil {
+			if err := auth.authorizeTaskRecord(curTask, nil, false); err != nil {
 				return err
 			}
 			if err := cap.checkTargetAutonomy("修改审查记录", curTask); err != nil {
@@ -282,7 +291,7 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 			}
 			if family != id {
 				if famTask, err := ReadTaskReadOnly(family); err == nil {
-					if err := auth.authorizeRun("task", family, famTask.Run); err != nil {
+					if err := auth.authorizeTaskRecord(famTask, nil, false); err != nil {
 						return err
 					}
 					if err := cap.checkTargetAutonomy("修改审查记录", famTask); err != nil {
@@ -292,13 +301,17 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 					return err
 				}
 			}
-			if cap.restricted() {
+			if cap.restricted() || auth.enforceSubtree {
 				lockedTasks, err := ListTasksReadOnly()
 				if err != nil {
 					return err
 				}
+				lockedByID := make(map[string]TaskMeta, len(lockedTasks))
+				for _, lt := range lockedTasks {
+					lockedByID[lt.ID] = lt
+				}
 				for _, r := range familyRounds(lockedTasks, family) {
-					if err := auth.authorizeRun("task", r.ID, r.Run); err != nil {
+					if err := auth.authorizeTaskRecord(r, lockedByID, false); err != nil {
 						return err
 					}
 					if err := cap.checkTargetAutonomy("修改审查记录", r); err != nil {
@@ -322,7 +335,12 @@ func SetTaskReview(id string, c ReviewChange) (TaskReview, error) {
 		if sha, err := commit("--head", c.Head); err != nil {
 			return err
 		} else if sha != "" {
+			tree, terr := gitTreeSHA(w.Repo, sha)
+			if terr != nil {
+				return reviewUsage("读取提交 %s 的 tree SHA 失败：%v", sha, terr)
+			}
 			out.Head = sha
+			out.TreeSHA = tree
 		}
 		if sha, err := commit("--merge", c.Merge); err != nil {
 			return err
@@ -526,4 +544,266 @@ func (d *reviewDelivery) markSent(next TaskMeta) error {
 		r.Notes.Attached = d.carrier
 		return r.write(family, nil)
 	})
+}
+
+func gitTreeSHA(repo, rev string) (string, error) {
+	if repo == "" || rev == "" {
+		return "", errors.New("missing repo or revision")
+	}
+	return gitTrim(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{tree}")
+}
+
+func shortSHA(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+// TaskReviewFreshness reports whether an accepted review record is stale
+// against w's current branch tree SHA (even across commit-message amends or
+// tree-preserving rebases, matching tree SHA stays fresh; any content change on
+// the branch turns it stale).
+func TaskReviewFreshness(r *TaskReview, w *TaskWorktree) (stale bool, reason string) {
+	if r == nil || w == nil || r.State != ReviewAccepted {
+		return false, ""
+	}
+	curHead, err := gitTrim(w.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+w.Branch+"^{commit}")
+	if err != nil || curHead == "" {
+		return true, "无法读取分支当前提交"
+	}
+	curTree, err := gitTreeSHA(w.Repo, curHead)
+	if err != nil || curTree == "" {
+		return true, "无法读取分支当前 tree SHA"
+	}
+	return checkReviewFreshnessAgainst(w.Repo, r, curHead, curTree)
+}
+
+func checkReviewFreshnessAgainst(repo string, r *TaskReview, curHead, curTree string) (stale bool, reason string) {
+	if r == nil || r.State != ReviewAccepted {
+		return false, ""
+	}
+	if curTree == "" {
+		return true, "无法读取分支当前 tree SHA"
+	}
+	wantTree := r.TreeSHA
+	if wantTree == "" && r.Head != "" {
+		if resolved, err := gitTreeSHA(repo, r.Head); err == nil && resolved != "" {
+			wantTree = resolved
+		} else if curHead != r.Head {
+			return true, fmt.Sprintf("分支提交已变化（验收 head %s，当前 head %s）", shortSHA(r.Head), shortSHA(curHead))
+		} else {
+			return false, ""
+		}
+	}
+	if wantTree == "" {
+		return true, "审查记录缺少验收提交与 tree SHA"
+	}
+	if curTree != wantTree {
+		return true, fmt.Sprintf("分支代码树已变化（验收 tree %s，当前 tree %s）", shortSHA(wantTree), shortSHA(curTree))
+	}
+	return false, ""
+}
+
+// prepareBlindReviewTask validates `--review-task <id>`, enforces team/subtree
+// authorization and anti-self-review, locks autonomy to readonly, and synthesizes
+// an unbiased blind-review prompt containing ONLY git diff facts and objective
+// runner checks/guards — never the author's prompt, transcript, or self-report.
+func prepareBlindReviewTask(spec *TaskSpec, callers []TaskMeta) (*TaskReviewTarget, error) {
+	targetID := strings.TrimSpace(spec.ReviewTask)
+	if targetID == "" {
+		return nil, reviewUsage("--review-task 不能为空")
+	}
+	if spec.Again != "" || spec.Handoff || spec.Worktree != "" || spec.AdoptWorktree ||
+		spec.Base != "" || spec.Sparse != "" || spec.SkipWorktreeSetup || spec.ForceShared || spec.Workdir != "" {
+		return nil, reviewUsage("--review-task 不能与 --again、--handoff、--worktree、--adopt-worktree、--base、--sparse、--skip-setup、--force-shared 或 -w 同时使用")
+	}
+	if spec.Autonomy != "" && spec.Autonomy != AutonomyReadonly {
+		return nil, reviewUsage("--review-task 强制只读（readonly），不能设置 --autonomy %s", spec.Autonomy)
+	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, err
+	}
+	preTarget, err := ReadTaskReadOnly(targetID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, reviewUsage("待审任务不存在：%s", model.OneLine(targetID))
+		}
+		return nil, err
+	}
+	if auth.scoped {
+		if err := auth.authorizeTaskRecord(preTarget, nil, false); err != nil {
+			return nil, err
+		}
+	}
+	family := FamilyID(preTarget)
+	if auth.callerTaskID != "" && (auth.callerTaskID == preTarget.ID || auth.callerFamilyID == family) {
+		return nil, fmt.Errorf("不能对自身任务 %s 发起盲审（反自审约束）；请由上级或独立评审会话执行", family)
+	}
+	rounds := familyRounds(callers, family)
+	if len(rounds) == 0 {
+		return nil, reviewUsage("待审任务不存在：%s", model.OneLine(targetID))
+	}
+	byID := make(map[string]TaskMeta, len(callers))
+	for _, t := range callers {
+		byID[t.ID] = t
+	}
+	for _, r := range rounds {
+		if err := auth.authorizeTaskRecord(r, byID, false); err != nil {
+			return nil, err
+		}
+	}
+	last := rounds[len(rounds)-1]
+	if !last.Ended() {
+		return nil, fmt.Errorf("待审任务 %s 的最新一轮 %s 还在 %s，结束后再发起盲审", family, last.ID, last.Status)
+	}
+	if CheckInProgress(last) {
+		return nil, fmt.Errorf("待审任务 %s 的最新一轮 %s 的复核还在运行，结束后再发起盲审", family, last.ID)
+	}
+	var w *TaskWorktree
+	for _, r := range rounds {
+		if r.Worktree != nil {
+			w = r.Worktree
+		}
+	}
+	if w == nil || w.RemovedAt != nil {
+		return nil, reviewUsage("待审任务 %s 没有活跃工作树，无法执行基于工作树快照的盲审", family)
+	}
+	wt := *w
+	if err := checkReusableWorktree(&wt); err != nil {
+		return nil, err
+	}
+	// Pass report=nil so author-declared commits/summary are never consulted.
+	source := InspectTaskDiffSource(context.Background(), w, nil)
+	if source.Error != "" || source.Head == "" || source.BaseCommit == "" {
+		return nil, fmt.Errorf("无法读取待审任务 %s 的分支与基线提交：%s", family, firstNonEmpty(source.Error, source.Message))
+	}
+	treeSHA, err := gitTreeSHA(w.Repo, source.Head)
+	if err != nil || treeSHA == "" {
+		return nil, fmt.Errorf("无法读取待审任务 %s 的分支 tree SHA：%v", family, err)
+	}
+	spec.Autonomy = AutonomyReadonly
+	spec.Workdir = w.Path
+	if spec.CLI == "" && spec.Role == "" && spec.Tier == "" {
+		spec.Role = "reviewer"
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		spec.Name = "盲审 " + firstNonEmpty(last.Name, family)
+	}
+	prompt, err := buildBlindReviewPrompt(family, last, w, source.BaseCommit, source.Head, treeSHA, spec.Prompt)
+	if err != nil {
+		return nil, err
+	}
+	spec.Prompt = prompt
+	return &TaskReviewTarget{
+		TaskID:     family,
+		RoundID:    last.ID,
+		Head:       source.Head,
+		TreeSHA:    treeSHA,
+		BaseCommit: source.BaseCommit,
+	}, nil
+}
+
+func buildBlindReviewPrompt(family string, last TaskMeta, w *TaskWorktree, baseCommit, head, treeSHA, focus string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gitStat := func(dir string, args ...string) string {
+		out, err := gitx.RunEnv(ctx, dir, []string{"GIT_NO_LAZY_FETCH=1"}, nil, args...)
+		if err != nil {
+			return ""
+		}
+		return model.Clip(strings.TrimSpace(string(out)), 3000)
+	}
+	committedStat := gitStat(w.Repo, "diff", "--stat", "--end-of-options", baseCommit+".."+head)
+	stagedStat := gitStat(w.Path, "diff", "--cached", "--stat")
+	unstagedStat := gitStat(w.Path, "diff", "--stat")
+	untracked := gitStat(w.Path, "ls-files", "--others", "--exclude-standard")
+
+	prevReviewedHead := ""
+	deltaStat := ""
+	if rev, err := ReadTaskReview(family); err == nil && rev != nil && rev.Head != "" && rev.Head != head {
+		if _, aerr := gitx.RunEnv(ctx, w.Repo, []string{"GIT_NO_LAZY_FETCH=1"}, nil, "merge-base", "--is-ancestor", "--end-of-options", rev.Head, head); aerr == nil {
+			prevReviewedHead = rev.Head
+			deltaStat = gitStat(w.Repo, "diff", "--stat", "--end-of-options", prevReviewedHead+".."+head)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("独立只读盲审任务（--review-task）：\n")
+	b.WriteString("你在不接触实现者提示词、过程记录与自述报告的前提下，仅基于真实代码树与客观校验记录独立审查此改动。\n")
+	b.WriteString("严禁读取或搜寻实现者的任务目录、报告或对话记录；严禁修改工作树中的任何文件或 Git 状态。\n\n")
+	fmt.Fprintf(&b, "- 待审任务族：%s（最新轮次：%s）\n", family, last.ID)
+	fmt.Fprintf(&b, "- 工作树目录：%s\n", w.Path)
+	fmt.Fprintf(&b, "- 分支：%s（基线 %s @ %s）\n", w.Branch, w.Base, baseCommit)
+	fmt.Fprintf(&b, "- 当前提交（HEAD）：%s（tree %s）\n", head, treeSHA)
+	if prevReviewedHead != "" {
+		fmt.Fprintf(&b, "- 上次审查提交：%s（可优先核查增量 %s..%s，同时兼顾全量 %s..%s）\n", prevReviewedHead, shortSHA(prevReviewedHead), shortSHA(head), shortSHA(baseCommit), shortSHA(head))
+	}
+
+	// Objective machine-recorded check & guard summaries only (zero author prose).
+	if last.Check != nil {
+		exitStr := "n/a"
+		if last.Check.ExitCode != nil {
+			exitStr = strconv.Itoa(*last.Check.ExitCode)
+		}
+		fmt.Fprintf(&b, "- Argo 自动复核（Check）：state=%s exit=%s cmd=%q\n", last.Check.State, exitStr, model.OneLineBounded(last.Check.Command, 160))
+	}
+	if len(last.Crosscheck) > 0 {
+		okCount, badCount := 0, 0
+		for _, cc := range last.Crosscheck {
+			if cc.Found == CrossOK {
+				okCount++
+			} else {
+				badCount++
+			}
+		}
+		fmt.Fprintf(&b, "- 验证命令交叉核对（客观计数）：共 %d 条（匹配通过 %d，缺失或失败 %d）\n", len(last.Crosscheck), okCount, badCount)
+	}
+	if last.Guard != nil && last.Guard.Total > 0 {
+		fmt.Fprintf(&b, "- 静态守卫告警（Guard）：共 %d 处命中（跳测/删测/抑制 lint）\n", last.Guard.Total)
+		for i, hit := range last.Guard.Hits {
+			if i >= 10 {
+				break
+			}
+			fmt.Fprintf(&b, "  * [%s] %s:%d\n", hit.Rule, model.OneLineBounded(hit.Path, 120), hit.Line)
+		}
+	}
+
+	b.WriteString("\n只读检查命令参考：\n")
+	fmt.Fprintf(&b, "  git -C %s diff %s..%s\n", strconv.Quote(w.Path), baseCommit, head)
+	fmt.Fprintf(&b, "  git -C %s log --oneline %s..%s\n", strconv.Quote(w.Path), baseCommit, head)
+	if prevReviewedHead != "" {
+		fmt.Fprintf(&b, "  git -C %s diff %s..%s\n", strconv.Quote(w.Path), prevReviewedHead, head)
+	}
+
+	if committedStat != "" {
+		b.WriteString("\n全量已提交改动概览（" + shortSHA(baseCommit) + ".." + shortSHA(head) + "）：\n" + committedStat + "\n")
+	} else {
+		b.WriteString("\n全量已提交改动概览：（无已提交文件改动）\n")
+	}
+	if deltaStat != "" {
+		b.WriteString("\n距上次审查的增量改动概览（" + shortSHA(prevReviewedHead) + ".." + shortSHA(head) + "）：\n" + deltaStat + "\n")
+	}
+	if stagedStat != "" {
+		b.WriteString("\n暂存区未提交改动（风险项）：\n" + stagedStat + "\n")
+	}
+	if unstagedStat != "" {
+		b.WriteString("\n工作区未提交改动（风险项）：\n" + unstagedStat + "\n")
+	}
+	if untracked != "" {
+		b.WriteString("\n未跟踪文件：\n" + untracked + "\n")
+	}
+
+	b.WriteString("\n审查输出要求：\n")
+	b.WriteString("1. 阅读改动文件及受影响的上下游调用链，验证正确性、并发安全、权限边界、错误处理、回归风险与测试覆盖。\n")
+	b.WriteString("2. 按严重度（P0 阻断缺陷 / P1 重要错误或安全漏洞 / P2 边界或可维护性隐患 / P3 轻微改进）列出实证问题，每项必须附带准确 `file:line`、触发条件与修复建议；无实质缺陷时明确写「无阻断问题」。\n")
+	b.WriteString("3. 按完成要求输出 `argo-task` `result` 帧（`report.changed` 与 `report.commits` 保持 `[]`）。\n")
+
+	if trimmedFocus := strings.TrimSpace(focus); trimmedFocus != "" {
+		b.WriteString("\n审查侧重点：\n")
+		b.WriteString(trimmedFocus)
+		b.WriteString("\n")
+	}
+	return b.String(), nil
 }

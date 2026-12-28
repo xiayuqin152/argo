@@ -52,6 +52,63 @@ func mergeConflicts(repo, a, b string) ([]string, error) {
 	return gitx.MergeTreeCached(context.Background(), repo, a, b)
 }
 
+// PreflightOptions narrows rows by direct-child hierarchy before running
+// MergePreflight.
+type PreflightOptions struct {
+	Into         string
+	Parent       string
+	LeadChildren bool
+}
+
+// MergePreflightWithOptions filters rows to direct child families when Parent
+// or LeadChildren is set and runs MergePreflight on the selected subset.
+func MergePreflightWithOptions(rows []BoardRow, opts PreflightOptions) Preflight {
+	if opts.Parent != "" && opts.LeadChildren {
+		return Preflight{Supported: true, Rows: []PreflightRow{}, Pairs: []PreflightPair{}}
+	}
+	if opts.Parent == "" && !opts.LeadChildren {
+		return MergePreflight(rows, opts.Into)
+	}
+	var parentIDs map[string]bool
+	if opts.Parent != "" {
+		parentIDs = map[string]bool{opts.Parent: true}
+		for _, r := range rows {
+			matched := r.Family == opts.Parent || r.Latest == opts.Parent
+			if !matched {
+				for _, rid := range r.roundIDs {
+					if rid == opts.Parent {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				parentIDs[r.Family] = true
+				parentIDs[r.Latest] = true
+				for _, rid := range r.roundIDs {
+					parentIDs[rid] = true
+				}
+			}
+		}
+	}
+	filtered := make([]BoardRow, 0, len(rows))
+	for _, r := range rows {
+		if r.ParentTaskID == nil {
+			continue
+		}
+		if opts.LeadChildren {
+			if *r.ParentTaskID == "" {
+				filtered = append(filtered, r)
+			}
+			continue
+		}
+		if *r.ParentTaskID != "" && parentIDs[*r.ParentTaskID] {
+			filtered = append(filtered, r)
+		}
+	}
+	return MergePreflight(filtered, opts.Into)
+}
+
 // MergePreflight checks every ended family of rows that has a worktree: its
 // branch against into (empty: the family's own base ref), and each pair of
 // branches of one repository against each other. Only committed work counts.

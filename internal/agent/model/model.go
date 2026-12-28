@@ -1307,6 +1307,14 @@ func (a Agent) Clone() Agent {
 		a.Background = background
 	}
 	a.Usage.ByModel = slices.Clone(a.Usage.ByModel)
+	if a.Usage.Telemetry != nil {
+		tel := *a.Usage.Telemetry
+		if tel.LastError != nil {
+			le := *tel.LastError
+			tel.LastError = &le
+		}
+		a.Usage.Telemetry = &tel
+	}
 	a.Entries = slices.Clone(a.Entries)
 	a.UserTurns = slices.Clone(a.UserTurns)
 	if a.Unindexed != nil {
@@ -1414,6 +1422,9 @@ type Snapshot struct {
 	Observed bool
 	// MemberRetention is the coverage of this load after history pruning.
 	MemberRetention *MemberRetention
+	// PrunedUsage retains non-overlapping token/model usage of ended members
+	// pruned by pruneTombstones so whole-tree rollups stay exact past 128 items.
+	PrunedUsage *Usage `json:"-"`
 	// ProcessExited distinguishes wrapper-exit evidence from a native turn
 	// error, so observers can attribute a PTY restart before forgetting it.
 	ProcessExited bool `json:"-"`

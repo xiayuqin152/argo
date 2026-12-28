@@ -22,6 +22,9 @@ func taskCompareReports(args []string) error {
 	if len(ids) != 1 {
 		return usageError(errors.New("usage: argo task compare-reports <execution-id> [--run RUN] [--json]"))
 	}
+	if err := providers.AuthorizeTaskObservationReadOnly(ids[0]); err != nil {
+		return err
+	}
 	// The declaration only selects the request. The existing socket gate
 	// authenticates it and the HTTP handler enforces the caller's run/workspace.
 	// Avoid cli.context, whose general-purpose read can migrate old manifests.

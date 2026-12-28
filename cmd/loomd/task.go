@@ -21,8 +21,8 @@ import (
 
 const taskHelp = `argo task — hand work to another CLI in the background
 
-  argo task start (--role <角色> | --cli <CLI> | --tier <ID>) [--model <model>] [--name N] [-w DIR] [-f FILE | PROMPT]
-      [--worktree <branch> [--base <ref>]] [--with FILE …] [--after <id>[,<id>]]
+  argo task start (--role <角色> | --cli <CLI> | --tier <ID> | --review-task <id>) [--model <model>] [--name N] [-w DIR] [-f FILE | PROMPT]
+      [--worktree <branch> [--base <ref>]] [--with FILE …] [--context-file FILE …] [--after <id>[,<id>]]
       [--add-dir DIR …] [--auto-continue N] [--team NAME] [--priority high|normal]
       [--adopt-worktree [--base <ref>]] [--force-shared]
       Starts the task and prints its id on the first line. --role takes the
@@ -74,7 +74,14 @@ const taskHelp = `argo task — hand work to another CLI in the background
       --force-shared starts it anyway and is kept by send/answer/--again.
       --with FILE prepends a shared rule file to the prompt (repeatable, in
       order); meta records each path and SHA-256. send/answer never reattach
-      them, and --again reuses the original prompt. A prompt from -f or stdin is
+      them, and --again reuses the original prompt. --context-file FILE copies a
+      regular non-secret file (no symlinks, ≤1 MiB each, ≤4 MiB total) to a 0400
+      read-only snapshot under tasks/<id>/context/ and injects only a compact
+      path+sha256 pointer block instead of inlining file contents.
+      --review-task <id> starts an independent readonly blind review of that
+      ended task family's worktree diff (defaults to reviewer role, enforces
+      anti-self-review, strips author prompt/report, and includes full/delta diff
+      stats plus objective Check/Guard records). A prompt from -f or stdin is
       limited to 16 MiB (usage error above that; use --with or split the task).
       --after <id>[,<id>] runs only after every prerequisite reports
       reported_done. A failed/cancelled/blocked prerequisite turns this task
@@ -159,9 +166,10 @@ const taskHelp = `argo task — hand work to another CLI in the background
   argo task events <id> [--after SEQ] [--wait] [--timeout 540] [--json]
       Reads typed messages and latest progress. --wait observes until new data
       or a semantic stop. Collection does not acknowledge messages.
-  argo task inbox [--run RUN] [--limit 50] [--after CURSOR] [--json]
+  argo task inbox [--run RUN] [--children] [--limit 50] [--after CURSOR] [--json]
       Reads this team's unacknowledged result/question/blocked messages across
-      all executions and retries, oldest first. Uses the same caller identity
+      all executions and retries, oldest first (--children limits to direct
+      child executions of the calling task or Leader). Uses the same caller identity
       as ack/answer. No refresh, queue dispatch, transcript scan or automatic ack.
       --limit is 1–200; --after takes next_cursor. JSON includes items, has_more,
       incomplete and diagnostics. Incomplete observations exit 1, usage errors 2.
@@ -176,6 +184,7 @@ const taskHelp = `argo task — hand work to another CLI in the background
       a declaration checked against it. A user terminal with no associated run
       may use --run; --run cannot override a verified identity.
   argo task wait <id…> [--timeout 540] [--json|--summary] [--process-only] [--any]
+  argo task wait --children [--run RUN] [--timeout 540] [--json|--summary] [--process-only] [--any]
   argo task wait --run RUN --active [--timeout 540] [--json|--summary] [--process-only] [--any]
       --active requires an explicit --run and cannot mix with ids, --family,
       --name or --team. It selects the verified team (including trusted resumed
@@ -226,7 +235,7 @@ const taskHelp = `argo task — hand work to another CLI in the background
   argo task read <id> [-n 60 | --tail 60] [-f]
                                          Prints its transcript (the last n lines; -f follows).
   argo task read <id> --report          Prints its declared report, without a diff scan.
-  argo task list [--run RUN] [--team NAME] [--json|--summary|--counts] [--active] [--latest]
+  argo task list [--run RUN] [--team NAME] [--children] [--json|--summary|--counts] [--active] [--latest]
       Lists executions, newest first. --summary prints compact JSON metadata
       (no full report, coordination, guard or transcript); --active keeps
       unfinished processes, --latest only the current round of each family.
@@ -237,6 +246,10 @@ const taskHelp = `argo task — hand work to another CLI in the background
       published metadata: no refresh, queue dispatch or state writes. Cannot
       combine with --summary; --json is optional. For this team's active rounds:
       argo task list --run RUN --active --latest --counts
+  argo task tree [<id>] [--parent ID] [--run RUN] [--team NAME] [--active] [--all-rounds] [--json]
+      Prints the read-only L0 -> L1 -> L2 -> L3 hierarchy tree with box-drawing
+      connectors, recorded level badges and per-subtree status rollups. No
+      queue dispatch, reconciliation or state writes.
   argo task du [--run RUN] [--json]
       Measure saved task records and distinct linked worktrees on demand.
       --run matches the recorded run exactly. Lists logical file sizes,
@@ -249,12 +262,20 @@ const taskHelp = `argo task — hand work to another CLI in the background
                                          comments, links) need --ignore-protection;
                                          other live processes need --ignore-occupants.
                                          A live Agent always refuses.
-  argo task stop <id>                   Requests a stop (TERM, then KILL after 10s).
+  argo task stop <id> [--keep-children|--cascade]
+                                         Requests a stop (TERM, then KILL after 10s),
+                                         cascading deepest-first to active descendants
+                                         unless --keep-children is given.
+  argo task stop --children [--run RUN]  Stops every active descendant execution in
+                                         the verified caller's subtree once.
   argo task stop --active --run RUN     Stops every active execution of the
                                          verified team once (same selection and
                                          run checks as task wait --active --run);
                                          explicit --run, no ids/--family/--name/
                                          --team. Empty selection exits 0.
+  argo task reparent <id> --to <parent-id|lead> [--json]
+                                         Atomically rebinds a task family's parent
+                                         and recomputes subtree levels (up to L3).
 ` + boardHelp + raceHelp
 
 // taskCommand starts and follows background tasks on other CLIs.
@@ -323,6 +344,9 @@ func taskCommand(args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := providers.AuthorizeTaskObservationReadOnly(t.ID); err != nil {
+			return err
+		}
 		return printOutput(t)
 	case "status":
 		return taskStatus(args[1:])
@@ -334,6 +358,8 @@ func taskCommand(args []string) error {
 		return taskRead(args[1:])
 	case "list", "ls":
 		return taskList(args[1:])
+	case "tree":
+		return taskTree(args[1:])
 	case "du":
 		return taskDU(args[1:])
 	case "board":
@@ -350,6 +376,8 @@ func taskCommand(args []string) error {
 		return taskRace(args[1:])
 	case "stop":
 		return taskStop(args[1:])
+	case "reparent":
+		return taskReparent(args[1:])
 	}
 	switch args[0] {
 	case "cancel":
@@ -417,6 +445,9 @@ func taskStatus(args []string) error {
 			continue
 		}
 		seen[id] = true
+		if err := providers.AuthorizeTaskObservationReadOnly(id); err != nil {
+			return err
+		}
 		t, err := providers.RefreshTask(id)
 		if err != nil {
 			return err
@@ -611,7 +642,7 @@ func promptTooLarge() error {
 func taskStart(args []string) error {
 	f := flag.NewFlagSet("task start", flag.ContinueOnError)
 	cli := f.String("cli", "", "CLI to run the task on: a profile name or command (see `argo-cli profiles`)")
-	role := f.String("role", "", "role from the role table: coder, executor, reviewer, researcher, …")
+	role := f.String("role", "", "role from the role table: coder, executor, reviewer, researcher, sub-leader, …")
 	tier := f.String("tier", "", "model tier ID from 设置 → Agent → 模型档位")
 	taskModel := f.String("model", "", "explicit native model on the selected profile")
 	again := f.String("again", "", "dispatch this task's prompt again")
@@ -633,6 +664,12 @@ func taskStart(args []string) error {
 		withFiles = append(withFiles, v)
 		return nil
 	})
+	var contextFiles []string
+	f.Func("context-file", "snapshot a regular non-secret file as 0400 read-only context and pass a compact pointer (repeatable)", func(v string) error {
+		contextFiles = append(contextFiles, v)
+		return nil
+	})
+	reviewTask := f.String("review-task", "", "start an independent readonly blind review of this task family's worktree diff")
 	autoContinue := -1 // not given: --again keeps the original's, start is off
 	f.Func("auto-continue", "continue the session by itself at most N times (0–5) after an unreported round or an upstream failure", func(v string) error {
 		n, err := strconv.Atoi(v)
@@ -668,7 +705,7 @@ func taskStart(args []string) error {
 	// The task record and its later runner outlive this invocation: call back
 	// through the install link, which pruning does not remove.
 	executable = install.StablePath(executable)
-	spec := providers.TaskSpec{CLI: *cli, Role: *role, Tier: *tier, Model: *taskModel, Name: *name, Workdir: *workdir, Autonomy: *autonomy, Worktree: *worktree, Base: *base, Sparse: *sparse, With: withFiles, After: after, AddDirs: addDirs, SkipWorktreeSetup: *skipSetup}
+	spec := providers.TaskSpec{CLI: *cli, Role: *role, Tier: *tier, Model: *taskModel, Name: *name, Workdir: *workdir, Autonomy: *autonomy, Worktree: *worktree, Base: *base, Sparse: *sparse, With: withFiles, ContextFiles: contextFiles, ReviewTask: *reviewTask, After: after, AddDirs: addDirs, SkipWorktreeSetup: *skipSetup}
 	spec.AutoLimit, spec.Team, spec.Priority = autoContinue, *team, *priority
 	spec.AdoptWorktree, spec.ForceShared, spec.Handoff = *adopt, *forceShared, *handoff
 	if *handoff && *again == "" {
@@ -687,16 +724,28 @@ func taskStart(args []string) error {
 		if len(withFiles) > 0 {
 			return errors.New("--again reuses the task's prompt, which already contains --with rules; do not pass --with again")
 		}
+		if len(contextFiles) > 0 {
+			return usageError(errors.New("--again 复用原任务的只读上下文快照指针，请勿再次传入 --context-file"))
+		}
+		if *reviewTask != "" {
+			return usageError(errors.New("--again 不能与 --review-task 同时使用"))
+		}
 		t, err = providers.AgainTask(*again, spec, executable)
 	} else {
-		if *cli == "" && *role == "" && *tier == "" {
-			return usageError(errors.New("--role, --cli or --tier is required"))
-		}
-		if spec.Prompt, err = readPrompt(*file, f.Args()); err != nil {
-			return err
-		}
-		if spec.Workdir == "" {
-			spec.Workdir = "."
+		if *reviewTask == "" {
+			if *cli == "" && *role == "" && *tier == "" {
+				return usageError(errors.New("--role, --cli or --tier is required"))
+			}
+			if spec.Prompt, err = readPrompt(*file, f.Args()); err != nil {
+				return err
+			}
+			if spec.Workdir == "" {
+				spec.Workdir = "."
+			}
+		} else if *file != "" || f.NArg() > 0 {
+			if spec.Prompt, err = readPrompt(*file, f.Args()); err != nil {
+				return err
+			}
 		}
 		spec.AutoLimit = max(spec.AutoLimit, 0)
 		spec.AutoLeft = spec.AutoLimit
@@ -846,8 +895,11 @@ func requireTasks(ids []string) error {
 func taskStop(args []string) error {
 	f := flag.NewFlagSet("task stop", flag.ContinueOnError)
 	active := f.Bool("active", false, "stop every active execution of the explicit verified --run team once")
+	children := f.Bool("children", false, "stop every active execution in the calling task/Leader subtree once")
+	cascade := f.Bool("cascade", false, "explicitly cascade stop to active descendants (default)")
+	keepChildren := f.Bool("keep-children", false, "stop only the target execution without cascading to its children")
 	var run *string // An explicit --run= also conflicts with an execution ID.
-	f.Func("run", "team to stop with --active", func(value string) error {
+	f.Func("run", "team to stop with --active or --children", func(value string) error {
 		run = &value
 		return nil
 	})
@@ -855,8 +907,11 @@ func taskStop(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *cascade && *keepChildren {
+		return usageError(errors.New("--cascade 和 --keep-children 不能同时使用"))
+	}
 	switch {
-	case *active && run != nil && len(ids) == 0:
+	case *active && !*children && !*cascade && !*keepChildren && run != nil && len(ids) == 0:
 		ids, err := providers.StopActiveTasks(*run)
 		for _, id := range ids {
 			fmt.Printf("stopped %s\n", id)
@@ -869,16 +924,66 @@ func taskStop(args []string) error {
 			return nil
 		}
 		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), *run)
-	case !*active && run == nil && len(ids) == 1:
-		if err := providers.StopTask(ids[0]); err != nil {
+	case *children && !*active && !*cascade && !*keepChildren && len(ids) == 0:
+		explicitRun := ""
+		if run != nil {
+			if strings.TrimSpace(*run) == "" {
+				return usageError(errors.New("task stop --children: --run 不能为空"))
+			}
+			explicitRun = *run
+		}
+		stopped, err := providers.StopActiveChildTasks(explicitRun)
+		for _, id := range stopped {
+			fmt.Printf("stopped %s\n", id)
+		}
+		if err != nil {
+			return err
+		}
+		if len(stopped) == 0 {
+			fmt.Println("No active child executions; nothing to stop")
+			return nil
+		}
+		fmt.Printf("stopped %d active child execution(s)\n", len(stopped))
+	case !*active && !*children && run == nil && len(ids) == 1:
+		if _, err := providers.StopTaskWithOptions(ids[0], providers.StopTaskOptions{KeepChildren: *keepChildren}); err != nil {
 			return err
 		}
 	default:
-		return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
+		return usageError(errors.New("usage: argo task stop <id> [--keep-children|--cascade]（或 --children [--run RUN] / --active --run RUN）"))
 	}
 	// A queued task can stop at once; a running one frees its slot when its
 	// runner exits (and drains the queue itself).
 	return providers.DrainQueue()
+}
+
+func taskReparent(args []string) error {
+	f := flag.NewFlagSet("task reparent", flag.ContinueOnError)
+	to := f.String("to", "", "new parent execution id or 'lead'")
+	asJSON := f.Bool("json", false, "print the updated task record as JSON")
+	ids, err := collectIDs(f, args)
+	if err != nil {
+		return err
+	}
+	if len(ids) != 1 || strings.TrimSpace(*to) == "" {
+		return usageError(errors.New("usage: argo task reparent <id> --to <parent-id|lead> [--json]"))
+	}
+	updated, err := providers.ReparentTask(ids[0], *to)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(updated)
+	}
+	parentLabel := "lead (L0)"
+	if updated.ParentTaskID != nil && *updated.ParentTaskID != "" {
+		parentLabel = *updated.ParentTaskID
+	}
+	level := 0
+	if updated.Level != nil {
+		level = *updated.Level
+	}
+	fmt.Printf("reparented %s -> %s (L%d)\n", updated.ID, parentLabel, level)
+	return nil
 }
 
 func taskWait(args []string) error {
@@ -889,12 +994,18 @@ func taskWait(args []string) error {
 	processOnly := f.Bool("process-only", false, "explicitly wait for process exit only")
 	anyReady := f.Bool("any", false, "return as soon as one task is ready")
 	active := f.Bool("active", false, "select the explicit verified --run team's active executions once; no queue dispatch or successor following")
+	children := f.Bool("children", false, "select active direct child executions of the calling task/Leader once")
 	refs := addTaskRefs(f)
 	ids, err := collectIDs(f, args)
 	if err == nil {
-		if *active {
+		switch {
+		case *active && *children:
+			err = usageError(errors.New("task wait: --active 和 --children 不能同时使用"))
+		case *active:
 			ids, err = activeWaitIDs(f, refs, ids, *processOnly)
-		} else {
+		case *children:
+			ids, err = activeChildWaitIDs(f, refs, ids, *processOnly)
+		default:
 			ids, err = refs.resolve(f, ids, true)
 		}
 	}
@@ -904,7 +1015,8 @@ func taskWait(args []string) error {
 	if *summary {
 		*asJSON = true
 	}
-	if !*active {
+	frozenSet := *active || *children
+	if !frozenSet {
 		// A name, family and positional ID can select the same execution.
 		// Observe it once, preserving the caller's first-occurrence order.
 		seen := make(map[string]bool, len(ids))
@@ -930,12 +1042,16 @@ func taskWait(args []string) error {
 			return providers.WaitAnyTask(ids, timeout, *processOnly)
 		}
 	}
-	if *active {
+	if frozenSet {
 		wait = func(ids []string, timeout time.Duration) ([]providers.TaskMeta, error) {
 			return providers.WaitTaskExecutions(ids, timeout, *processOnly, *anyReady)
 		}
 		if len(ids) == 0 && !*asJSON {
-			fmt.Println("No active executions selected; collect settled results with task inbox --run", refs.run)
+			if *children {
+				fmt.Println("No active child executions selected; collect settled results with task inbox --children")
+			} else {
+				fmt.Println("No active executions selected; collect settled results with task inbox --run", refs.run)
+			}
 		}
 	}
 	tasks, err := wait(ids, timeout)
@@ -948,10 +1064,10 @@ func taskWait(args []string) error {
 	if err != nil && !errors.Is(err, providers.ErrWaitTimeout) {
 		return err
 	}
-	if !*active && len(tasks) > 1 {
+	if !frozenSet && len(tasks) > 1 {
 		tasks = uniqueWaitExecutions(tasks, *processOnly)
 	}
-	if !*active && *asJSON && !*summary {
+	if !frozenSet && *asJSON && !*summary {
 		for i := range tasks { // FT29-05: a dead runner's record reads as an error
 			tasks[i].Mutation = providers.MutationView(tasks[i])
 		}
@@ -960,18 +1076,18 @@ func taskWait(args []string) error {
 	// A wait that timed out says which of the still-running ones look stuck
 	// (FT129-02); it never returns early for it.
 	var stuck map[string]providers.TaskStuck
-	if timedOut && !*asJSON && !*active {
+	if timedOut && !*asJSON && !frozenSet {
 		stuck = stuckOf(tasks)
 	}
 	if *anyReady {
-		return printWaitAny(tasks, *asJSON, *summary, *processOnly, timedOut, stuck, *active)
+		return printWaitAny(tasks, *asJSON, *summary, *processOnly, timedOut, stuck, frozenSet)
 	}
-	ready, pending := partitionWaitTasks(tasks, *processOnly, *active)
+	ready, pending := partitionWaitTasks(tasks, *processOnly, frozenSet)
 
 	if *asJSON {
 		var rows any = tasks
 		if *summary {
-			rows = summarizeTasksMode(tasks, *active)
+			rows = summarizeTasksMode(tasks, frozenSet)
 		}
 		if err := json.NewEncoder(os.Stdout).Encode(rows); err != nil {
 			return err
@@ -984,7 +1100,7 @@ func taskWait(args []string) error {
 				}
 				fmt.Printf("=== %s ===\n", taskLine(t))
 			}
-			if *active {
+			if frozenSet {
 				printActiveWaitTask(t)
 			} else {
 				if err := printOutput(t); err != nil {
@@ -1128,11 +1244,17 @@ func taskRead(args []string) error {
 		if incompatible {
 			return usageError(errors.New("--report cannot be combined with -n/--tail/--lines or -f"))
 		}
+		if err := providers.AuthorizeTaskObservationReadOnly(id); err != nil {
+			return err
+		}
 		text, err := readTaskReport(id)
 		if err != nil {
 			return err
 		}
 		_, err = fmt.Print(text)
+		return err
+	}
+	if err := providers.AuthorizeTaskObservationReadOnly(id); err != nil {
 		return err
 	}
 	t, err := providers.RefreshTask(id)
@@ -1228,6 +1350,21 @@ func printStatus(t providers.TaskMeta) {
 	if t.CleanupWarning != "" {
 		fmt.Println("cleanup_warning:", model.Clean(t.CleanupWarning))
 	}
+	if t.Level != nil || t.ParentTaskID != nil {
+		lvl := "unrecorded"
+		if t.Level != nil {
+			lvl = fmt.Sprintf("L%d", *t.Level)
+		}
+		parent := "unrecorded"
+		if t.ParentTaskID != nil {
+			if *t.ParentTaskID == "" {
+				parent = "lead (L0)"
+			} else {
+				parent = *t.ParentTaskID
+			}
+		}
+		fmt.Printf("hierarchy: %s · parent %s\n", lvl, parent)
+	}
 	if t.Prev != "" {
 		fmt.Println("continues:", t.Prev)
 	}
@@ -1247,11 +1384,20 @@ func printStatus(t providers.TaskMeta) {
 	if path := providers.ReportPath(t); path != "" {
 		fmt.Println("report file:", path)
 	}
+	if rt := t.ReviewTarget; rt != nil {
+		fmt.Printf("review-task: %s (round %s · head %s · tree %s)\n", rt.TaskID, rt.RoundID, shortHash(rt.Head), shortHash(rt.TreeSHA))
+	}
+	for _, cf := range t.ContextFiles {
+		fmt.Printf("context-file: %s -> %s (%dB sha256:%s)\n", cf.Source, cf.Snapshot, cf.Bytes, shortHash(cf.SHA256))
+	}
 	if t.ForceShared {
 		fmt.Println("force-shared: 与同一检出里的交互 Agent 共用（--force-shared）")
 	}
 	if len(t.After) > 0 {
 		fmt.Println("after:", strings.Join(t.After, ", "))
+	}
+	if len(t.ActiveChildren) > 0 {
+		fmt.Println("active_children:", strings.Join(t.ActiveChildren, ", "))
 	}
 	if t.BlockedReason != "" {
 		fmt.Println("blocked:", model.Clean(t.BlockedReason))

@@ -99,7 +99,11 @@ type TaskMeta struct {
 	Role       string `json:"role,omitempty"`
 	// Model is the task's explicit selection, retained across send/answer and
 	// automatic continuation even if the tier table changes (task-meta v2).
-	Model    string `json:"model,omitempty"`
+	Model string `json:"model,omitempty"`
+	// statefile:discard-safe task-meta: 旧版丢弃后保留已解析的 cli 与 model，续跑与按模型分级仍正常运行。
+	Tier string `json:"tier,omitempty"`
+	// statefile:discard-safe task-meta: 旧版丢弃后回退按 model 推导档位等级，不影响任务运行与权限。
+	TierRank int `json:"tier_rank,omitempty"`
 	Autonomy string `json:"autonomy"` // full, workspace or readonly
 	Run      string `json:"run,omitempty"`
 	// A page can dispatch a batch without a Lead. Shared repository paths
@@ -114,6 +118,11 @@ type TaskMeta struct {
 	// A recorded L3 is a dispatch boundary; historical missing levels
 	// remain unknown and never come from environment or prompt claims.
 	Level *int `json:"level,omitempty"`
+	// ActiveChildren records unfinished or blocked child execution IDs observed
+	// when this execution attempted to settle as reported_done, alongside
+	// setting Report.Status = "partial".
+	// statefile:discard-safe task-meta: 旧版丢弃后 report.status 已记为 partial，结果仍保持 partial，不会误判为 reported_done。
+	ActiveChildren []string `json:"active_children,omitempty"`
 	// Team groups tasks started without a leader run (UT-01, task start
 	// --team): a name, not a process. send/--again keep it.
 	Team string `json:"team,omitempty"`
@@ -144,6 +153,12 @@ type TaskMeta struct {
 	ForceShared bool `json:"force_shared,omitempty"`
 	// With records the shared-rule files prepended to the prompt, in order.
 	With []TaskWithFile `json:"with,omitempty"`
+	// ContextFiles records immutable 0400 context snapshots (--context-file).
+	// statefile:discard-safe task-meta: 旧版丢弃后 prompt.md 指针与 context/ 0400 快照仍在原处，仅少状态展示行，不影响运行与权限。
+	ContextFiles []TaskContextFile `json:"context_files,omitempty"`
+	// ReviewTarget records the blind-reviewed target snapshot (--review-task).
+	// statefile:discard-safe task-meta: 旧版丢弃后盲审提示词与只读权限已固化在 prompt.md 与 autonomy 中，不影响运行与权限。
+	ReviewTarget *TaskReviewTarget `json:"review_target,omitempty"`
 	// Race and Check belong to a same-task race (v1.36, race.go): the member's
 	// identity, and the result of the --check command Argo ran after the member
 	// reported_done.
@@ -248,6 +263,7 @@ type TaskMeta struct {
 	// waitBusy retains an observer's runner/chain settling decision through
 	// CLI readiness classification. It is local to the snapshot, never persisted.
 	waitBusy     bool
+	waitingSlot  bool
 	missingSince time.Time
 }
 
@@ -760,6 +776,7 @@ func taskCloneMeta(t TaskMeta) TaskMeta {
 	}
 	t.ParentTaskID = taskCloneStringPtr(t.ParentTaskID)
 	t.Level = taskCloneIntPtr(t.Level)
+	t.ActiveChildren = slices.Clone(t.ActiveChildren)
 	if t.Worktree != nil {
 		w := *t.Worktree
 		w.RemovedAt = taskCloneTimePtr(w.RemovedAt)
@@ -771,6 +788,11 @@ func taskCloneMeta(t TaskMeta) TaskMeta {
 		t.FastForward = &ff
 	}
 	t.With = slices.Clone(t.With)
+	t.ContextFiles = slices.Clone(t.ContextFiles)
+	if t.ReviewTarget != nil {
+		rt := *t.ReviewTarget
+		t.ReviewTarget = &rt
+	}
 	if t.Race != nil {
 		r := *t.Race
 		r.Members = slices.Clone(r.Members)
@@ -1341,6 +1363,8 @@ type TaskSpec struct {
 	CLI      string // profile name or command; empty takes the role's
 	Role     string
 	Tier     string // selects a configured model tier; role still supplies autonomy
+	TierMeta string // resolved/inherited tier ID persisted on TaskMeta
+	TierRank int    // resolved/inherited tier rank (1=frontier, 2=engineering, 3=fast)
 	Model    string // explicit native --model / -m, retained for continuations
 	Autonomy string // empty takes the role's, else full
 	Name     string
@@ -1376,7 +1400,11 @@ type TaskSpec struct {
 	With []string
 	// WithMeta records already-prepared rule files (used by --again, whose
 	// prompt already contains them).
-	WithMeta []TaskWithFile
+	WithMeta         []TaskWithFile
+	ContextFiles     []string
+	ContextFilesMeta []TaskContextFile
+	ReviewTask       string
+	ReviewTargetMeta *TaskReviewTarget
 	// After lists prerequisite execution ids.
 	After []string
 	// Race marks the task as a member of a same-task race (v1.36).
@@ -1477,9 +1505,19 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	if err := recordTaskSpecParent(&parent, callers, spec); err != nil {
 		return TaskMeta{}, err
 	}
+	reviewTarget := spec.ReviewTargetMeta
+	if spec.ReviewTask != "" {
+		reviewTarget, err = prepareBlindReviewTask(&spec, callers)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+	}
 	spec, err = resolveTaskTier(spec)
 	if err != nil {
 		return TaskMeta{}, err
+	}
+	if spec.TierRank == 0 && spec.Model != "" {
+		spec.TierRank = initialModelTier(spec.Model).Rank
 	}
 	var role Role
 	if spec.Role != "" && !spec.Resume {
@@ -1548,6 +1586,13 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	if len(spec.WithMeta) == 0 && len(spec.With) > 0 {
 		var err error
 		if spec.Prompt, spec.WithMeta, err = prependSharedRules(spec.Prompt, spec.With); err != nil {
+			return TaskMeta{}, err
+		}
+	}
+	var stagedContexts []stagedContextFile
+	if len(spec.ContextFilesMeta) == 0 && len(spec.ContextFiles) > 0 {
+		var err error
+		if stagedContexts, err = loadContextFiles(spec.ContextFiles); err != nil {
 			return TaskMeta{}, err
 		}
 	}
@@ -1682,7 +1727,11 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		// explicit --base had its own fetch decision.
 		if spec.Base == "" && spec.BaseCommit == "" {
 			if top := gitx.Toplevel(workdir); top != "" {
-				localFF = workspace.SyncLocalDefault(context.Background(), top)
+				if realTop, rerr := filepath.EvalSymlinks(top); rerr == nil {
+					if main, merr := mainWorktree(realTop); merr == nil && main == realTop {
+						localFF = workspace.SyncLocalDefault(context.Background(), top)
+					}
+				}
 			}
 		}
 		if worktree, err = planTaskWorktreeAtSparse(workdir, spec.Worktree, spec.Base, spec.BaseCommit, root, spec.Sparse); err != nil {
@@ -1754,6 +1803,8 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		Engine:      p.Engine,
 		Role:        spec.Role,
 		Model:       spec.Model,
+		Tier:        spec.TierMeta,
+		TierRank:    spec.TierRank,
 		Autonomy:    spec.Autonomy,
 		Run:         spec.Run,
 		WorkspaceID: spec.WorkspaceID,
@@ -1767,8 +1818,10 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		Workdir:     workdir,
 		Worktree:    worktree,
 		FastForward: localFF,
-		With:        spec.WithMeta,
-		After:       spec.After,
+		With:         spec.WithMeta,
+		ContextFiles: spec.ContextFilesMeta,
+		ReviewTarget: reviewTarget,
+		After:        spec.After,
 		AddDirs:     addDirs,
 		AutoLimit:   spec.AutoLimit, AutoContinue: spec.AutoLeft, AutoRound: spec.AutoRound, AutoReason: spec.AutoReason, NotBefore: spec.NotBefore,
 		Race:       spec.Race,
@@ -1957,7 +2010,16 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		if t.TaskID == "" {
 			t.TaskID = id
 		}
-		if err := os.WriteFile(filepath.Join(dir, "prompt.md"), []byte(spec.Prompt), 0600); err != nil {
+		promptText := spec.Prompt
+		if len(stagedContexts) > 0 {
+			ctxMeta, cerr := writeContextSnapshots(dir, stagedContexts)
+			if cerr != nil {
+				return cerr
+			}
+			t.ContextFiles = ctxMeta
+			promptText = prependContextFilePointers(promptText, ctxMeta)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "prompt.md"), []byte(promptText), 0600); err != nil {
 			return err
 		}
 		if len(t.After) > 0 || t.QueueReason != "" {
@@ -2089,15 +2151,30 @@ func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) err
 		// delegated worker cannot continue an execution at or above its own
 		// level (or an unlevelled execution), which would reset delegation depth
 		// and bypass the L3 ceiling.
+		var byID map[string]TaskMeta
 		for _, owner := range owners {
 			if err := taskRunMatches(*orig, owner.task.Run); err != nil {
 				return err
+			}
+			if owner.task.Run == "" && orig.Run == "" && owner.task.Team != orig.Team {
+				return fmt.Errorf("task %s belongs to team %q, not %q", orig.ID, orig.Team, owner.task.Team)
 			}
 			if owner.task.Level != nil && (orig.Level == nil || *orig.Level <= *owner.task.Level) {
 				if orig.Level == nil {
 					return fmt.Errorf("task %s is L%d: cannot continue unlevelled task %s (would bypass L3 delegation limit)", owner.task.ID, *owner.task.Level, orig.ID)
 				}
 				return fmt.Errorf("task %s is L%d: cannot continue L%d task %s (would bypass L3 delegation limit)", owner.task.ID, *owner.task.Level, *orig.Level, orig.ID)
+			}
+			if owner.task.ParentTaskID != nil {
+				if byID == nil {
+					byID = make(map[string]TaskMeta, len(tasks))
+					for _, t := range tasks {
+						byID[t.ID] = t
+					}
+				}
+				if !isTaskInSubtree(*orig, owner.task.ID, FamilyID(owner.task), byID) {
+					return fmt.Errorf("task %s is outside caller task %s's subtree", model.OneLine(orig.ID), model.OneLine(owner.task.ID))
+				}
 			}
 		}
 		if lead != "" {
@@ -2306,10 +2383,11 @@ func sendTaskNamed(id, text, question, roundName, executable string, force bool)
 		return TaskMeta{}, err
 	}
 	return startTaskSpec(TaskSpec{
-		CLI: p.Name, Role: orig.Role, Model: orig.Model, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
+		CLI: p.Name, Role: orig.Role, Model: orig.Model, TierMeta: orig.Tier, TierRank: orig.TierRank, Autonomy: orig.Autonomy, Name: firstNonEmpty(roundName, orig.Name), Workdir: orig.Workdir,
 		Prompt: text, Run: orig.Run, Prev: orig.ID, SessionID: orig.SessionID, Resume: true, Origin: orig.Origin,
 		TaskID: firstNonEmpty(orig.TaskID, orig.ID), NativeHome: orig.NativeHome, HomeSource: orig.HomeSource,
 		ReuseWorktree: orig.Worktree, InReplyTo: question, AddDirs: orig.AddDirs,
+		ContextFilesMeta: orig.ContextFiles, ReviewTargetMeta: orig.ReviewTarget,
 		// A continuation the user or lead asks for renews the budget.
 		AutoLimit: orig.AutoLimit, AutoLeft: orig.AutoLimit, Team: orig.Team, Check: orig.CheckSpec, Priority: firstNonEmpty(orig.Priority, "normal"),
 		ForceShared: orig.ForceShared || force,
@@ -2323,9 +2401,33 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	preOrig, err := ReadTaskReadOnly(id)
 	if err != nil {
 		return TaskMeta{}, err
+	}
+	if auth.scoped {
+		if err := taskRunMatches(preOrig, auth.run); err != nil {
+			return TaskMeta{}, err
+		}
+		if err := auth.authorizeRunWithTeam("task", preOrig.ID, preOrig.Run, preOrig.Team); err != nil {
+			return TaskMeta{}, err
+		}
+		if auth.callerLevel != nil && *auth.callerLevel >= 3 {
+			return TaskMeta{}, fmt.Errorf("task %s is L%d: L3 cannot start or continue tasks", auth.callerTaskID, *auth.callerLevel)
+		}
+		if auth.callerLevel != nil && (preOrig.Level == nil || *preOrig.Level <= *auth.callerLevel) {
+			if preOrig.Level == nil {
+				return TaskMeta{}, fmt.Errorf("task %s is L%d: cannot continue unlevelled task %s (would bypass L3 delegation limit)", auth.callerTaskID, *auth.callerLevel, preOrig.ID)
+			}
+			return TaskMeta{}, fmt.Errorf("task %s is L%d: cannot continue L%d task %s (would bypass L3 delegation limit)", auth.callerTaskID, *auth.callerLevel, *preOrig.Level, preOrig.ID)
+		}
+		if err := auth.authorizeSubtree(preOrig, nil); err != nil {
+			return TaskMeta{}, err
+		}
 	}
 	if cap.restricted() {
 		if err := cap.checkTargetAutonomy("重跑任务", preOrig); err != nil {
@@ -2372,6 +2474,8 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 		}
 		if spec.Model == "" {
 			spec.Model = orig.Model
+			spec.TierMeta = orig.Tier
+			spec.TierRank = orig.TierRank
 		}
 	}
 	if spec.Autonomy == "" {
@@ -2392,7 +2496,15 @@ func AgainTask(id string, spec TaskSpec, executable string) (TaskMeta, error) {
 	if len(spec.With) > 0 {
 		return TaskMeta{}, errors.New("--again reuses the task's prompt, which already contains --with rules; do not pass --with again")
 	}
+	if len(spec.ContextFiles) > 0 {
+		return TaskMeta{}, &control.Error{Msg: "--again 复用原任务的只读上下文快照指针，请勿再次传入 --context-file", Code: control.CodeUsage}
+	}
+	if spec.ReviewTask != "" {
+		return TaskMeta{}, &control.Error{Msg: "--again 不能与 --review-task 同时使用", Code: control.CodeUsage}
+	}
 	spec.WithMeta = orig.With
+	spec.ContextFilesMeta = orig.ContextFiles
+	spec.ReviewTargetMeta = orig.ReviewTarget
 	if len(spec.After) == 0 {
 		spec.After = orig.After
 	}
@@ -2879,6 +2991,7 @@ func planTaskRetry(t *TaskMeta) bool {
 		delay = taskRetryMax
 	}
 	at := time.Now().UTC().Add(delay)
+	clearWaitingLeases(t.ID)
 	t.Attempts++
 	t.Status, t.RetryAt = TaskStarting, &at
 	t.setError(fmt.Sprintf("上游暂时不可用，%s 后第 %d 次重试", delay.Round(time.Second), t.Attempts), "", "")
@@ -3036,36 +3149,164 @@ func (t *TaskMeta) recordFailure(cause error) {
 	}
 }
 
-// StopTask requests cancellation; the runner ends the group and records stopped.
+// StopTaskOptions controls whether stopping a parent execution also cascades
+// deepest-first to active descendants in its subtree.
+type StopTaskOptions struct {
+	KeepChildren bool
+}
+
+// StopTask requests cancellation of id and cascades deepest-first to active
+// descendants in its subtree; the runner ends the group and records stopped.
 func StopTask(id string) error {
+	_, err := StopTaskWithOptions(id, StopTaskOptions{})
+	return err
+}
+
+// StopTaskCascade stops id and all active descendants in its subtree, returning
+// the ordered list of execution IDs requested to stop.
+func StopTaskCascade(id string) ([]string, error) {
+	return StopTaskWithOptions(id, StopTaskOptions{KeepChildren: false})
+}
+
+// StopTaskWithOptions stops id and, unless opts.KeepChildren is true, cascades
+// deepest-first across active/settling descendants of id's family under the
+// queue lock after atomically authorizing all targets.
+func StopTaskWithOptions(id string, opts StopTaskOptions) ([]string, error) {
 	cap, err := callerTaskCapReadOnly()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	auth, err := callerTaskTeamAuth()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var preTarget TaskMeta
 	if auth.scoped {
 		preTarget, err = auth.authorizeTaskReadOnly(id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	} else if cap.restricted() {
 		preTarget, err = ReadTaskReadOnly(id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if cap.restricted() {
 		if err := cap.checkTargetAutonomy("停止任务", preTarget); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// Creation and dispatch already take queue -> task. Take the same order,
-	// and retain it while following a persisted automatic handoff.
-	return withQueueLock(func() error { return stopTaskLockedWithAuth(id, &auth, &cap) })
+	// and retain it while following a persisted automatic handoff or cascade.
+	var stopped []string
+	err = withQueueLock(func() error {
+		visited := map[string]bool{}
+		if !opts.KeepChildren {
+			descendants, byID, derr := collectStopDescendants(id)
+			if derr != nil {
+				return derr
+			}
+			for _, d := range descendants {
+				if err := auth.authorizeRun("task", d.ID, d.Run); err != nil {
+					return err
+				}
+				if err := auth.authorizeSubtree(d, byID); err != nil {
+					return err
+				}
+				if err := cap.checkTargetAutonomy("停止任务", d); err != nil {
+					return err
+				}
+			}
+			for _, d := range descendants {
+				if err := stopTaskLockedVisited(d.ID, &auth, &cap, visited, &stopped); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+		}
+		return stopTaskLockedVisited(id, &auth, &cap, visited, &stopped)
+	})
+	return stopped, err
+}
+
+func collectStopDescendants(rootID string) ([]TaskMeta, map[string]TaskMeta, error) {
+	tasks, _, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil || len(tasks) == 0 {
+		return nil, nil, err
+	}
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	root, ok := byID[rootID]
+	if !ok {
+		return nil, byID, nil
+	}
+	var teamRuns map[string]bool
+	if root.Run != "" {
+		if r, rerr := TeamRuns(root.Run); rerr == nil {
+			teamRuns = r
+		}
+	}
+	inSameTeam := func(t TaskMeta) bool {
+		if root.Run == "" {
+			return t.Run == "" && t.Team == root.Team
+		}
+		if teamRuns != nil {
+			return teamRuns[t.Run]
+		}
+		return t.Run == root.Run
+	}
+	rootFam := FamilyID(root)
+	dist := map[string]int{root.ID: 0}
+	for _, t := range tasks {
+		if inSameTeam(t) && FamilyID(t) == rootFam {
+			dist[t.ID] = 0
+		}
+	}
+	for pass := 0; pass < 8; pass++ {
+		changed := false
+		for _, t := range tasks {
+			if _, seen := dist[t.ID]; seen || !inSameTeam(t) {
+				continue
+			}
+			if t.ParentTaskID == nil || *t.ParentTaskID == "" {
+				continue
+			}
+			if d, ok := dist[*t.ParentTaskID]; ok {
+				dist[t.ID] = d + 1
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	type item struct {
+		task TaskMeta
+		dist int
+	}
+	var items []item
+	for _, t := range tasks {
+		d, ok := dist[t.ID]
+		if !ok || d <= 0 {
+			continue
+		}
+		if !t.Ended() || checkQueued(t.Check) || t.AutoPending {
+			items = append(items, item{task: t, dist: d})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].dist != items[j].dist {
+			return items[i].dist > items[j].dist // deepest leaves first
+		}
+		return items[i].task.ID < items[j].task.ID
+	})
+	out := make([]TaskMeta, len(items))
+	for i, it := range items {
+		out[i] = it.task
+	}
+	return out, byID, nil
 }
 
 // stopTask stops id from already-authorized internal paths (auto-continue race
@@ -3079,9 +3320,22 @@ func stopTaskLocked(id string) error {
 }
 
 func stopTaskLockedWithAuth(id string, auth *taskTeamAuth, cap *callerCap) error {
+	return stopTaskLockedVisited(id, auth, cap, map[string]bool{}, nil)
+}
+
+func stopTaskLockedVisited(id string, auth *taskTeamAuth, cap *callerCap, visited map[string]bool, stopped *[]string) error {
+	if visited[id] {
+		return nil
+	}
+	visited[id] = true
 	var authErr error
+	didMutate := false
 	t, err := updateTask(id, func(t *TaskMeta) bool {
 		if err := auth.authorizeRun("task", id, t.Run); err != nil {
+			authErr = err
+			return false
+		}
+		if err := auth.authorizeSubtree(*t, nil); err != nil {
 			authErr = err
 			return false
 		}
@@ -3093,6 +3347,7 @@ func stopTaskLockedWithAuth(id string, auth *taskTeamAuth, cap *callerCap) error
 		// checkout now, without waiting for another drain.
 		if t.Status == TaskQueued {
 			t.cancelBeforeLaunch()
+			didMutate = true
 			return true
 		}
 		if t.Ended() {
@@ -3109,16 +3364,21 @@ func stopTaskLockedWithAuth(id string, auth *taskTeamAuth, cap *callerCap) error
 				changed = changed || t.AutoPending || t.AutoError != autoCancelled
 				t.AutoPending, t.AutoError = false, autoCancelled
 			}
+			didMutate = changed
 			return changed
 		}
 		if t.StopRequested {
 			return false
 		}
 		t.StopRequested = true
+		didMutate = true
 		return true
 	})
 	if authErr != nil {
 		return authErr
+	}
+	if err == nil && stopped != nil && (didMutate || !t.Ended() || t.StopRequested) {
+		*stopped = append(*stopped, id)
 	}
 	if err != nil || !t.Ended() || t.Status == TaskCancelled {
 		return err
@@ -3130,10 +3390,13 @@ func stopTaskLockedWithAuth(id string, auth *taskTeamAuth, cap *callerCap) error
 	if err := auth.authorizeRun("task", next.ID, next.Run); err != nil {
 		return err
 	}
+	if err := auth.authorizeSubtree(next, nil); err != nil {
+		return err
+	}
 	if err := cap.checkTargetAutonomy("停止任务", next); err != nil {
 		return err
 	}
-	return stopTaskLockedWithAuth(next.ID, auth, cap)
+	return stopTaskLockedVisited(next.ID, auth, cap, visited, stopped)
 }
 
 func signalTaskGroup(pid int, signal syscall.Signal) error {
@@ -3576,6 +3839,19 @@ func TaskExecutionReady(t TaskMeta, processOnly bool) bool {
 }
 
 func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen bool) ([]TaskMeta, error) {
+	if auth, err := callerTaskTeamAuth(); err != nil {
+		return nil, err
+	} else if auth.scoped {
+		for _, id := range ids {
+			target, rerr := ReadTaskReadOnly(id)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if err := auth.authorizeTaskRecord(target, nil, true); err != nil {
+				return nil, err
+			}
+		}
+	}
 	ctx := context.Background()
 	deadline := time.Now().Add(timeout)
 	if timeout > 0 {
@@ -3583,6 +3859,10 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
+	callerMeta, waitTargets := resolveWaitingCallerTask(ids)
+	var lease *waitingLeaseHandle
+	leaseNeedDrain := false
+	defer func() { lease.release() }()
 	var drained time.Time
 	var rereadOnly bool
 	tasks := make([]TaskMeta, len(ids))
@@ -3641,6 +3921,21 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		}
 		if !final && ctx.Err() != nil {
 			continue
+		}
+		if pending && !wake && !final && lease == nil && callerMeta != nil {
+			lease = acquireWaitingLease(callerMeta, waitTargets)
+			if lease != nil {
+				leaseNeedDrain = true
+			}
+		}
+		if lease != nil && scan.Err() == nil && (leaseNeedDrain || (frozen && queued && time.Since(drained) >= 2*time.Second)) {
+			didDrain, _ := tryDrainQueue(scan)
+			if didDrain {
+				leaseNeedDrain = false
+				drained = time.Now()
+				rereadOnly = wake
+				continue
+			}
 		}
 		if refresh && queued && scan.Err() == nil && time.Since(drained) >= 2*time.Second {
 			didDrain, err := tryDrainQueue(scan)

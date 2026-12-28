@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -441,6 +442,7 @@ type hookInputWire struct {
 	ErrorDetails     string        `json:"error_details"`
 	LastAssistant    string        `json:"last_assistant_message"`
 	Source           string        `json:"source"`
+	StopHookActive   bool          `json:"stop_hook_active"`
 	BackgroundTasks  claudeRawJSON `json:"background_tasks"`
 	ToolInput        claudeRawJSON `json:"tool_input"`
 	ToolResponse     claudeRawJSON `json:"tool_response"`
@@ -800,6 +802,121 @@ func ReceiveHookForRun(id, launchID string, input io.Reader) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// StopHookBlockReason checks whether an L0 Leader session attempting a native
+// Claude Stop still has active non-blocked delegated child tasks or unacked
+// direct L1 questions/blocked/result messages. It fires at most once per turn
+// (`!stop_hook_active`) so the user or Leader is never trapped in a loop.
+func StopHookBlockReason(runID string, payload []byte) (string, bool) {
+	if runID == "" || len(payload) == 0 {
+		return "", false
+	}
+	var w struct {
+		Event          string `json:"hook_event_name"`
+		AgentID        string `json:"agent_id"`
+		StopHookActive bool   `json:"stop_hook_active"`
+	}
+	if json.Unmarshal(payload, &w) != nil || w.Event != "Stop" || w.AgentID != "" || w.StopHookActive {
+		return "", false
+	}
+	m, err := store.ManifestReadOnly(runID)
+	if err != nil || !m.Leader {
+		return "", false
+	}
+	runs, err := TeamRuns(runID)
+	if err != nil || len(runs) == 0 {
+		return "", false
+	}
+	tasks, _, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil || len(tasks) == 0 {
+		return "", false
+	}
+	now := time.Now()
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	// Propagate transitive --after blocks to fixed point so un-drained blocked
+	// dependency chains never falsely block L0 Stop.
+	for pass := 0; pass < 8; pass++ {
+		changed := false
+		for id, t := range byID {
+			if t.Status != TaskQueued || t.BlockedReason != "" || len(t.After) == 0 {
+				continue
+			}
+			if _, blocked := afterState(t, byID); blocked != "" {
+				t.BlockedReason = blocked
+				t.Outcome = OutcomeBlocked
+				byID[id] = t
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	latest := LatestTaskRounds(tasks)
+	var activeL1IDs []string
+	var activeDeepIDs []string
+	var unreadIDs []string
+	for _, raw := range tasks {
+		t := byID[raw.ID]
+		if !runs[t.Run] || t.ParentTaskID == nil {
+			continue
+		}
+		if t.StopRequested {
+			continue
+		}
+		isActive := taskActive(t, now) || (t.Status == TaskQueued && t.BlockedReason == "")
+		if isActive {
+			if *t.ParentTaskID == "" {
+				activeL1IDs = append(activeL1IDs, t.ID)
+			} else {
+				activeDeepIDs = append(activeDeepIDs, t.ID)
+			}
+			continue
+		}
+		if *t.ParentTaskID != "" {
+			continue
+		}
+		if t.Status == TaskCancelled || t.Status == TaskFailed || t.Status == TaskCrashed {
+			continue
+		}
+		if cur := latest[FamilyID(t)]; cur == nil || cur.ID != t.ID {
+			continue
+		}
+		if t.ProtocolVersion == TaskProtocolVersion && t.Coordination != nil {
+			for _, msg := range t.Coordination.Messages {
+				if msg.Seq > t.Coordination.AckedThrough && (msg.Kind == "question" || msg.Kind == "blocked" || msg.Kind == "result") {
+					unreadIDs = append(unreadIDs, t.ID)
+					break
+				}
+			}
+		}
+	}
+	sort.Strings(activeL1IDs)
+	sort.Strings(activeDeepIDs)
+	sort.Strings(unreadIDs)
+	clipIDs := func(ids []string) string {
+		if len(ids) <= 5 {
+			return strings.Join(ids, "、")
+		}
+		return fmt.Sprintf("%s 等 %d 个", strings.Join(ids[:5], "、"), len(ids))
+	}
+	var parts []string
+	if len(activeL1IDs) > 0 {
+		parts = append(parts, fmt.Sprintf("仍有运行中的直属下级任务（%s），请执行 argo task wait --children --any --timeout 540 收割或 argo task stop 停止", clipIDs(activeL1IDs)))
+	} else if len(activeDeepIDs) > 0 {
+		parts = append(parts, fmt.Sprintf("仍有运行中的下级任务（%s），请执行 argo task wait --active --run %s --any --timeout 540 收割或 argo task stop 停止", clipIDs(activeDeepIDs), runID))
+	}
+	if len(unreadIDs) > 0 {
+		parts = append(parts, fmt.Sprintf("仍有未确认的直属 L1 汇报/提问（%s），请用 argo task inbox --children 查看并 ack/answer", clipIDs(unreadIDs)))
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, "；"), true
 }
 
 func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {

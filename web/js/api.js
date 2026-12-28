@@ -837,6 +837,8 @@ export function createApi(hostClient) {
   taskHistory: (ws, filters, signal) => req('GET', `/api/tasks?${qs({ ws, history: 1, ...filters })}`, undefined, { signal, quiet: true }),
   tasks: (ws, conditional = null) => req('GET', `/api/tasks?${qs({ ws })}`, undefined, { quiet: true, conditional, signal: conditional?.signal || null }), // UT-01, read-only
   stopTask: (id, expected) => req('POST', `/api/tasks/${enc(id)}/stop`, { pid: expected.pid, start: expected.start }),
+  taskStopPreview: (id) => req('GET', `/api/tasks/${enc(id)}/stop-preview`),
+  stopTaskTree: (id, cascade = false) => req('POST', `/api/tasks/${enc(id)}/stop-tree`, { cascade }),
   taskCapacity: () => req('GET', '/api/tasks/capacity'), // FT89-01
   taskCheckFix: (id) => req('GET', `/api/tasks/${enc(id)}/check-fix`), // FT115-02
   sendTask: (id, text, roundName) => req('POST', `/api/tasks/${enc(id)}/send`, { text, ...(roundName ? { roundName } : {}) }),

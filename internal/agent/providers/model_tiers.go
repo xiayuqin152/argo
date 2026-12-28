@@ -345,7 +345,7 @@ func resolveTaskTier(spec TaskSpec) (TaskSpec, error) {
 				return spec, errors.New("--cli 与所选档位的 CLI 不一致")
 			}
 		}
-		spec.CLI, spec.Model = t.CLI, t.Model
+		spec.CLI, spec.Model, spec.TierMeta, spec.TierRank = t.CLI, t.Model, t.ID, t.Rank
 		return spec, nil
 	}
 	return spec, fmt.Errorf("没有模型档位 %q；在设置 → Agent → 模型档位查看 ID", spec.Tier)

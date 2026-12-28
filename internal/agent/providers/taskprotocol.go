@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
 
 	"loom/internal/agent/model"
+	"loom/internal/control"
 	"loom/internal/redact"
 )
 
@@ -404,6 +406,9 @@ func taskOutcome(t TaskMeta) string {
 	if !t.Report.verifiedDone() {
 		return OutcomePartial
 	}
+	if len(t.ActiveChildren) > 0 {
+		return OutcomePartial
+	}
 	return OutcomeReportedDone
 }
 
@@ -558,22 +563,183 @@ func sameTaskTeam(run, target string) (bool, error) {
 // Unaffiliated callers (user terminals and loomd serve HTTP handlers) have
 // scoped=false and bypass team scoping.
 type taskTeamAuth struct {
-	run        string
-	scoped     bool
-	teamLoaded bool
-	team       map[string]bool
+	run               string
+	callerTeam        string
+	scoped            bool
+	callerTaskID      string
+	callerFamilyID    string
+	callerLevel       *int
+	enforceSubtree    bool
+	blindReviewTarget string
+	teamLoaded        bool
+	team              map[string]bool
 }
 
 func callerTaskTeamAuth() (taskTeamAuth, error) {
-	run, scoped, err := verifiedTaskRun(os.Getpid())
+	owners, err := verifiedTaskCapOwners(os.Getpid())
 	if err != nil {
 		return taskTeamAuth{}, err
 	}
-	return taskTeamAuth{run: run, scoped: scoped}, nil
+	if len(owners) == 0 {
+		run, err := AgentRunFromPeerReadOnly(os.Getpid())
+		if err != nil {
+			return taskTeamAuth{}, err
+		}
+		return taskTeamAuth{run: run, scoped: run != ""}, nil
+	}
+	run := owners[0].entry.run
+	samePIDCollision := false
+	for _, owner := range owners[1:] {
+		if err := taskRunMatches(TaskMeta{ID: owner.entry.id, Run: owner.entry.run}, run); err != nil {
+			return taskTeamAuth{}, fmt.Errorf("ambiguous task caller identity: %w", err)
+		}
+		if owner.pid == owners[0].pid && owner.entry.id != owners[0].entry.id {
+			samePIDCollision = true
+		}
+	}
+	if samePIDCollision {
+		var firstTeam string
+		for idx, owner := range owners {
+			if owner.pid != owners[0].pid {
+				break
+			}
+			full, rerr := ReadTaskReadOnly(owner.entry.dirID)
+			if rerr != nil {
+				return taskTeamAuth{}, fmt.Errorf("read caller task %s: %w", owner.entry.dirID, rerr)
+			}
+			if idx == 0 {
+				firstTeam = full.Team
+			} else if run == "" && full.Team != firstTeam {
+				return taskTeamAuth{}, fmt.Errorf("ambiguous task caller team at pid %d", owners[0].pid)
+			}
+			if full.ReviewTarget != nil {
+				return taskTeamAuth{}, fmt.Errorf("ambiguous blind-review caller identity at pid %d", owners[0].pid)
+			}
+		}
+		return taskTeamAuth{run: run, callerTeam: firstTeam, scoped: true}, nil
+	}
+	full, err := ReadTaskReadOnly(owners[0].entry.dirID)
+	if err != nil {
+		return taskTeamAuth{}, fmt.Errorf("read caller task %s: %w", owners[0].entry.dirID, err)
+	}
+	auth := taskTeamAuth{
+		run:            run,
+		callerTeam:     full.Team,
+		scoped:         true,
+		callerTaskID:   full.ID,
+		callerFamilyID: FamilyID(full),
+		callerLevel:    taskCloneIntPtr(full.Level),
+		enforceSubtree: full.ParentTaskID != nil,
+	}
+	if full.ReviewTarget != nil {
+		auth.blindReviewTarget = full.ReviewTarget.TaskID
+	}
+	return auth, nil
+}
+
+// isTaskInSubtree reports whether target is strictly a delegated descendant of
+// ancestorID (or any round in ancestorFamilyID). It walks ParentTaskID upward
+// in O(depth) steps with a cycle guard and never trusts unrecorded ancestry.
+func isTaskInSubtree(target TaskMeta, ancestorID, ancestorFamilyID string, byID map[string]TaskMeta) bool {
+	if ancestorID == "" && ancestorFamilyID == "" {
+		return false
+	}
+	if target.ID == ancestorID || (ancestorFamilyID != "" && FamilyID(target) == ancestorFamilyID) {
+		return false
+	}
+	seen := map[string]bool{target.ID: true}
+	cur := target
+	for steps := 0; steps < 16; steps++ {
+		if cur.ParentTaskID == nil || *cur.ParentTaskID == "" {
+			return false
+		}
+		pid := *cur.ParentTaskID
+		if pid == ancestorID || (ancestorFamilyID != "" && pid == ancestorFamilyID) {
+			return true
+		}
+		if seen[pid] {
+			return false
+		}
+		seen[pid] = true
+		var (
+			parent TaskMeta
+			ok     bool
+		)
+		if byID != nil {
+			parent, ok = byID[pid]
+		}
+		if !ok {
+			loaded, err := ReadTaskReadOnly(pid)
+			if err != nil {
+				return false
+			}
+			parent = loaded
+		}
+		if parent.ID == ancestorID || (ancestorFamilyID != "" && FamilyID(parent) == ancestorFamilyID) {
+			return true
+		}
+		cur = parent
+	}
+	return false
+}
+
+func (a *taskTeamAuth) checkBlindReviewBarrier(target TaskMeta) error {
+	if a == nil || a.blindReviewTarget == "" {
+		return nil
+	}
+	if target.ID == a.blindReviewTarget || FamilyID(target) == a.blindReviewTarget {
+		return fmt.Errorf("blind review task %s cannot access author metadata or reports of target %s", model.OneLine(a.callerTaskID), model.OneLine(target.ID))
+	}
+	return nil
+}
+
+func (a *taskTeamAuth) isSelfOrSubtree(target TaskMeta, byID map[string]TaskMeta) bool {
+	if a == nil {
+		return true
+	}
+	if a.checkBlindReviewBarrier(target) != nil {
+		return false
+	}
+	if !a.enforceSubtree {
+		return true
+	}
+	if target.ID == a.callerTaskID || (a.callerFamilyID != "" && FamilyID(target) == a.callerFamilyID) {
+		return true
+	}
+	return isTaskInSubtree(target, a.callerTaskID, a.callerFamilyID, byID)
+}
+
+func (a *taskTeamAuth) authorizeSubtree(target TaskMeta, byID map[string]TaskMeta) error {
+	if a == nil {
+		return nil
+	}
+	if err := a.checkBlindReviewBarrier(target); err != nil {
+		return err
+	}
+	if !a.enforceSubtree {
+		return nil
+	}
+	if isTaskInSubtree(target, a.callerTaskID, a.callerFamilyID, byID) {
+		return nil
+	}
+	return fmt.Errorf("task %s is outside caller task %s's subtree", model.OneLine(target.ID), model.OneLine(a.callerTaskID))
 }
 
 func (a *taskTeamAuth) authorizeRun(kind, id, targetRun string) error {
 	if a == nil || !a.scoped {
+		return nil
+	}
+	return a.authorizeRunWithTeam(kind, id, targetRun, a.callerTeam)
+}
+
+func (a *taskTeamAuth) authorizeRunWithTeam(kind, id, targetRun, targetTeam string) error {
+	if a == nil || !a.scoped {
+		return nil
+	}
+	if a.run == "" && targetRun == "" {
+		if a.callerTeam != targetTeam {
+			return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
+		}
 		return nil
 	}
 	if a.run == targetRun {
@@ -596,9 +762,29 @@ func (a *taskTeamAuth) authorizeRun(kind, id, targetRun string) error {
 	return nil
 }
 
+func (a *taskTeamAuth) authorizeTaskRecord(target TaskMeta, byID map[string]TaskMeta, allowSelf bool) error {
+	if a == nil || !a.scoped {
+		return nil
+	}
+	if err := a.authorizeRunWithTeam("task", target.ID, target.Run, target.Team); err != nil {
+		return err
+	}
+	if err := a.checkBlindReviewBarrier(target); err != nil {
+		return err
+	}
+	if allowSelf {
+		if !a.isSelfOrSubtree(target, byID) {
+			return fmt.Errorf("task %s is outside caller task %s's subtree", model.OneLine(target.ID), model.OneLine(a.callerTaskID))
+		}
+		return nil
+	}
+	return a.authorizeSubtree(target, byID)
+}
+
 // authorizeTaskReadOnly reads id without migrating or converging it and
-// verifies team membership when a.scoped is true. When unscoped, it returns
-// without reading so callers keep their exact missing-target error paths.
+// verifies team membership (and subtree membership for hierarchy-scoped task
+// callers) when a.scoped is true. When unscoped, it returns without reading so
+// callers keep their exact missing-target error paths.
 func (a *taskTeamAuth) authorizeTaskReadOnly(id string) (TaskMeta, error) {
 	if a == nil || !a.scoped {
 		return TaskMeta{}, nil
@@ -607,10 +793,52 @@ func (a *taskTeamAuth) authorizeTaskReadOnly(id string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
-	if err := a.authorizeRun("task", id, target.Run); err != nil {
+	if err := a.authorizeTaskRecord(target, nil, false); err != nil {
 		return TaskMeta{}, err
 	}
 	return target, nil
+}
+
+// AuthorizeTaskObservationReadOnly enforces team, subtree (self or descendant),
+// and blind-review anti-peek boundaries before read/status/result/wait/diff
+// commands inspect or reconcile an execution.
+func AuthorizeTaskObservationReadOnly(id string) error {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return err
+	}
+	if !auth.scoped {
+		return nil
+	}
+	target, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return err
+	}
+	return auth.authorizeTaskRecord(target, nil, true)
+}
+
+// FilterVisibleTasksForCaller filters tasks down to executions visible to the
+// calling process (all tasks for unaffiliated/L0 callers within team, self+subtree
+// for hierarchy tasks, and excluding blind-review targets for blind reviewers).
+func FilterVisibleTasksForCaller(tasks []TaskMeta) ([]TaskMeta, error) {
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, err
+	}
+	if !auth.scoped {
+		return tasks, nil
+	}
+	byID := make(map[string]TaskMeta, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	out := make([]TaskMeta, 0, len(tasks))
+	for _, t := range tasks {
+		if auth.authorizeTaskRecord(t, byID, true) == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 func taskRunMatches(t TaskMeta, run string) error {
@@ -649,6 +877,9 @@ func UnacknowledgedTaskMessagesForHint(id, run string) (pending []string, addRun
 		if !ok {
 			return nil, "", false, true, nil
 		}
+		if teamAuth.scoped && teamAuth.authorizeTaskRecord(t, nil, false) != nil {
+			return nil, "", false, true, nil
+		}
 	} else if t.Run != "" {
 		addRunFlag = t.Run
 	}
@@ -670,17 +901,24 @@ func AckTask(id, through, run string) (TaskMeta, error) {
 	if err != nil {
 		return TaskMeta{}, err
 	}
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	verified, err := TaskRunIdentity(os.Getpid(), run, "")
 	if err != nil {
 		return TaskMeta{}, err
 	}
 	run = verified
-	if cap.restricted() {
+	if cap.restricted() || teamAuth.scoped {
 		preTarget, err := ReadTaskReadOnly(id)
 		if err != nil {
 			return TaskMeta{}, err
 		}
 		if err := taskRunMatches(preTarget, run); err != nil {
+			return TaskMeta{}, err
+		}
+		if err := teamAuth.authorizeTaskRecord(preTarget, nil, false); err != nil {
 			return TaskMeta{}, err
 		}
 		if err := cap.checkTargetAutonomy("确认收集消息", preTarget); err != nil {
@@ -694,6 +932,9 @@ func AckTask(id, through, run string) (TaskMeta, error) {
 			return err
 		}
 		if err := taskRunMatches(t, run); err != nil {
+			return err
+		}
+		if err := teamAuth.authorizeTaskRecord(t, nil, false); err != nil {
 			return err
 		}
 		if err := cap.checkTargetAutonomy("确认收集消息", t); err != nil {
@@ -725,6 +966,10 @@ func AckTask(id, through, run string) (TaskMeta, error) {
 }
 
 func AnswerTask(id, question, text, run, executable string) (TaskMeta, error) {
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	verified, err := TaskRunIdentity(os.Getpid(), run, "")
 	if err != nil {
 		return TaskMeta{}, err
@@ -735,6 +980,12 @@ func AnswerTask(id, question, text, run, executable string) (TaskMeta, error) {
 		return t, err
 	}
 	if err := taskRunMatches(t, run); err != nil {
+		return TaskMeta{}, err
+	}
+	if teamAuth.callerLevel != nil && *teamAuth.callerLevel >= 3 {
+		return TaskMeta{}, fmt.Errorf("task %s is L%d: L3 cannot start or continue tasks", teamAuth.callerTaskID, *teamAuth.callerLevel)
+	}
+	if err := teamAuth.authorizeTaskRecord(t, nil, false); err != nil {
 		return TaskMeta{}, err
 	}
 	return sendTask(id, text, question, executable, false)
@@ -758,10 +1009,11 @@ type TaskEvents struct {
 func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, error) {
 	// An ID selects an execution, never the caller's identity. Authorize
 	// before RefreshTaskContext can converge a foreign execution.
-	run, scoped, err := verifiedTaskRun(os.Getpid())
+	teamAuth, err := callerTaskTeamAuth()
 	if err != nil {
 		return TaskEvents{}, err
 	}
+	run, scoped := teamAuth.run, teamAuth.scoped
 	var targetRun string
 	if scoped {
 		target, err := ReadTaskReadOnly(id)
@@ -775,6 +1027,9 @@ func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, err
 		}
 		if !ok {
 			return TaskEvents{}, fmt.Errorf("task %s does not belong to the caller's team", model.OneLine(id))
+		}
+		if err := teamAuth.authorizeTaskRecord(target, nil, true); err != nil {
+			return TaskEvents{}, err
 		}
 	}
 	deadline := time.Now().Add(timeout)
@@ -824,4 +1079,155 @@ func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, err
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// ReparentTask atomically rebinds a task family (and recomputes its subtree's
+// recorded levels) to either "lead" (L0 direct child -> L1) or another same-team
+// task execution (parent L1/L2 -> child L2/L3), enforcing full autonomy, team
+// isolation, subtree encapsulation, cycle freedom, and the L3 depth ceiling.
+func ReparentTask(id, toParent string) (TaskMeta, error) {
+	if err := checkCallerFullAutonomyReadOnly("变更任务上级"); err != nil {
+		return TaskMeta{}, err
+	}
+	toParent = strings.TrimSpace(toParent)
+	if toParent == "" {
+		return TaskMeta{}, &control.Error{Msg: "--to 需要指定父任务执行 ID 或 lead", Code: control.CodeUsage}
+	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if _, err := auth.authorizeTaskReadOnly(id); err != nil {
+		return TaskMeta{}, err
+	}
+	toLead := strings.EqualFold(toParent, "lead") || strings.EqualFold(toParent, "l0")
+	if toLead && auth.enforceSubtree {
+		return TaskMeta{}, fmt.Errorf("task %s cannot reparent %s directly to Lead (outside caller's subtree)", model.OneLine(auth.callerTaskID), model.OneLine(id))
+	}
+	var result TaskMeta
+	err = withQueueLock(func() error {
+		tasks, err := ListTasks()
+		if err != nil {
+			return err
+		}
+		byID := make(map[string]TaskMeta, len(tasks))
+		for _, t := range tasks {
+			byID[t.ID] = t
+		}
+		target, ok := byID[id]
+		if !ok {
+			for _, t := range tasks {
+				if FamilyID(t) == id {
+					target = t
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			return os.ErrNotExist
+		}
+		if err := auth.authorizeTaskRecord(target, byID, false); err != nil {
+			return err
+		}
+		targetFam := FamilyID(target)
+		var newParentVal string
+		newLevel := 1
+		if !toLead {
+			np, exists := byID[toParent]
+			if !exists {
+				latest := LatestTaskRounds(tasks)
+				if lp := latest[toParent]; lp != nil {
+					np, exists = *lp, true
+				}
+			}
+			if !exists {
+				return fmt.Errorf("目标上级任务不存在：%s", model.OneLine(toParent))
+			}
+			if err := auth.authorizeRunWithTeam("task", np.ID, np.Run, np.Team); err != nil {
+				return err
+			}
+			sameTeam, serr := sameTaskTeam(target.Run, np.Run)
+			if serr != nil {
+				return serr
+			}
+			if !sameTeam || (target.Run == "" && np.Run == "" && target.Team != np.Team) {
+				return fmt.Errorf("task %s and parent %s belong to different teams", model.OneLine(target.ID), model.OneLine(np.ID))
+			}
+			if !auth.isSelfOrSubtree(np, byID) {
+				return fmt.Errorf("parent task %s is outside caller task %s's subtree", model.OneLine(np.ID), model.OneLine(auth.callerTaskID))
+			}
+			if np.ID == target.ID || FamilyID(np) == targetFam || isTaskInSubtree(np, target.ID, targetFam, byID) {
+				return &control.Error{Msg: fmt.Sprintf("不能将任务 %s 挂到自身或其下级任务 %s 下（会产生环）", targetFam, np.ID), Code: control.CodeUsage}
+			}
+			if np.Level == nil {
+				return fmt.Errorf("上级任务 %s 层级未记录，无法挂接子任务", np.ID)
+			}
+			if *np.Level >= 3 {
+				return fmt.Errorf("上级任务 %s 已是 L%d，超过 L3 层级上限", np.ID, *np.Level)
+			}
+			newParentVal = np.ID
+			newLevel = *np.Level + 1
+		}
+		// Compute relative depth of every execution in targetFam's subtree and enforce <= L3.
+		relDepth := map[string]int{}
+		changed := true
+		for _, t := range tasks {
+			if FamilyID(t) == targetFam {
+				relDepth[t.ID] = 0
+			}
+		}
+		for changed {
+			changed = false
+			for _, t := range tasks {
+				if _, seen := relDepth[t.ID]; seen {
+					continue
+				}
+				if t.ParentTaskID == nil || *t.ParentTaskID == "" {
+					continue
+				}
+				if d, ok := relDepth[*t.ParentTaskID]; ok {
+					relDepth[t.ID] = d + 1
+					changed = true
+				}
+			}
+		}
+		for tid, d := range relDepth {
+			if newLevel+d > 3 {
+				return fmt.Errorf("变更上级后下级任务 %s 将达到 L%d，超过 L3 层级上限", tid, newLevel+d)
+			}
+		}
+		idsToUpdate := make([]string, 0, len(relDepth))
+		for tid := range relDepth {
+			idsToUpdate = append(idsToUpdate, tid)
+		}
+		sort.Strings(idsToUpdate)
+		for _, tid := range idsToUpdate {
+			d := relDepth[tid]
+			lvl := newLevel + d
+			updated, uerr := updateTask(tid, func(m *TaskMeta) bool {
+				changed := false
+				if d == 0 {
+					if m.ParentTaskID == nil || *m.ParentTaskID != newParentVal {
+						p := newParentVal
+						m.ParentTaskID = &p
+						changed = true
+					}
+				}
+				if m.Level == nil || *m.Level != lvl {
+					l := lvl
+					m.Level = &l
+					changed = true
+				}
+				return changed
+			})
+			if uerr != nil {
+				return uerr
+			}
+			if tid == target.ID {
+				result = updated
+			}
+		}
+		return nil
+	})
+	return result, err
 }

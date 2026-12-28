@@ -742,7 +742,7 @@ teamHeaderExtras.push((p, d) => {
 const taskMember = (id) => 'task:' + id;
 // UT-03: families whose older rounds are listed, per run; page memory only.
 const expandedFamilies = new Set();
-memberOrder.push((records, p) => T.groupFamilies(records, p?.run, expandedFamilies));
+memberOrder.push((records, p) => T.orderTeamRecords(records, p?.run, { collapsed: p?.treeCollapsed, expandedFamilies }));
 function historyToggle(m, a, refresh) {
   const c = m.task;
   if (m.history || !refresh || !(c.rounds > 1)) return null;
@@ -1289,9 +1289,102 @@ function taskDependencyItem(m, pane, scope) {
     },
   };
 }
-function taskMoreMenu(c, anchor, parentItem = null, followup = null, bulk = null, dependencies = null) {
+function taskMoreMenu(c, anchor, parentItem = null, followup = null, bulk = null, dependencies = null, stopItem = null) {
   const r = anchor.getBoundingClientRect();
-  contextMenu(r.left, r.bottom + 2, [parentItem, dependencies, followup, bulk, { ...T.mutationItem(c), onClick: () => confirmMutation(c) }].filter(Boolean), { anchor, label: `任务 ${c.id} 的更多操作` });
+  contextMenu(r.left, r.bottom + 2, [parentItem, dependencies, followup, bulk, stopItem, { ...T.mutationItem(c), onClick: () => confirmMutation(c) }].filter(Boolean), { anchor, label: `任务 ${c.id} 的更多操作` });
+}
+
+function stopTaskItem(m, a, pane, scope) {
+  const c = m?.task;
+  if (!c || (T.stateEnded(c.state) && !c.autoPending && c.check?.state !== 'checking')) return null;
+  return {
+    label: '停止任务…',
+    icon: 'stop',
+    onClick: () => stopTaskDialog(m, a, pane, scope),
+  };
+}
+
+async function stopTaskDialog(m, a, pane, scope) {
+  const c = m?.task;
+  if (!c) return;
+  const focus = focusRef();
+  const hostApi = apiFor(scope?.hostID || a?.hostID || focus.hostID || activeHostID());
+  let activeDesc = [];
+  let totalDesc = 0;
+  if (typeof hostApi.taskStopPreview === 'function') {
+    try {
+      const preview = await hostApi.taskStopPreview(c.id);
+      if (Array.isArray(preview?.activeDescendants)) {
+        activeDesc = preview.activeDescendants;
+        totalDesc = preview.totalDescendants || activeDesc.length;
+      }
+    } catch {
+      const local = T.cascadeStopTargets(teamMembers(pane), m.id);
+      activeDesc = local.descendants.map((d) => ({
+        id: d.task?.id || String(d.id).replace(/^task:/, ''),
+        name: d.name || d.id,
+        cli: d.task?.cli || d.cli || '',
+        status: d.task?.state || d.status || '',
+        level: d.depth ?? d.level ?? null,
+      }));
+      totalDesc = local.totalDescendants;
+    }
+    if (!stillFocused(focus) || pane?.disposed) return;
+  } else {
+    const local = T.cascadeStopTargets(teamMembers(pane), m.id);
+    activeDesc = local.descendants.map((d) => ({
+      id: d.task?.id || String(d.id).replace(/^task:/, ''),
+      name: d.name || d.id,
+      cli: d.task?.cli || d.cli || '',
+      status: d.task?.state || d.status || '',
+      level: d.depth ?? d.level ?? null,
+    }));
+    totalDesc = local.totalDescendants;
+  }
+
+  const body = h('div.stop-preview-box',
+    h('p', activeDesc.length
+      ? `停止「${m.name || c.id}」时发现 ${activeDesc.length} 个仍在运行或排队的下级任务（共 ${totalDesc} 个下级节点）：`
+      : `确认停止任务「${m.name || c.id}」（${c.id}）？`));
+  if (activeDesc.length) {
+    body.append(h('ul.stop-preview-list', ...activeDesc.slice(0, 20).map((d) => h('li.stop-preview-item',
+      Number.isInteger(d.level) ? h('span.level-badge.level-' + d.level, `L${d.level}`) : null,
+      h('span.nm', d.name || d.id),
+      h('span.sub', `${d.cli ? d.cli + ' · ' : ''}${T.stateLabel(d.status)} · ${d.id}`)))));
+    if (activeDesc.length > 20) body.append(h('div.sub', `另有 ${activeDesc.length - 20} 个活跃下级任务…`));
+  }
+  const errBox = h('div.error-text', { role: 'alert' });
+  body.append(errBox);
+
+  const runStop = async (cascade) => {
+    errBox.textContent = '';
+    try {
+      const res = await hostApi.stopTaskTree(c.id, cascade);
+      const stoppedCount = Array.isArray(res?.stopped) && res.stopped.length ? res.stopped.length : (cascade ? 1 + activeDesc.length : 1);
+      toast(cascade && activeDesc.length ? `已请求级联停止 ${stoppedCount} 个任务` : `已请求停止任务 ${c.id}`, 'ok');
+      if (stillFocused(focus)) bus.emit('agents');
+      return res || true;
+    } catch (e) {
+      errBox.textContent = e?.message || String(e);
+      return false;
+    }
+  };
+
+  const buttons = activeDesc.length
+    ? [
+        { label: '取消', value: false },
+        { label: '仅停止此任务', onClick: () => runStop(false) },
+        { label: `级联停止全部（${1 + activeDesc.length}）`, danger: true, primary: true, onClick: () => runStop(true) },
+      ]
+    : [
+        { label: '取消', value: false },
+        { label: '停止任务', danger: true, primary: true, onClick: () => runStop(false) },
+      ];
+  await modal({
+    title: activeDesc.length ? '停止任务与下级子树' : '停止任务',
+    body,
+    buttons,
+  });
 }
 function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   const hostApi = apiFor(activeHostID());
@@ -1312,8 +1405,12 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
     // UT-13: one fixed-height line in the list; everything else is in the
     // member's detail, one click away (the row above opens it).
     const line = T.compactLine(c, m.history ? [] : preflightLines(c.taskID || c.id, sendScope.hostID));
-    return h('div.task-card.compact', { role: 'listitem', 'aria-label': `任务 ${c.id} 的状态与汇报`, title: line.text,
-      onclick: () => open(taskMember(c.id)) },
+    const stopItem = stopTaskItem(m, a, pane, sendScope);
+    return h('div.task-card.compact', {
+      role: 'listitem', 'aria-label': `任务 ${c.id} 的状态与汇报`, title: line.text,
+      style: Number.isFinite(m.treeDepth) && m.treeDepth > 1 ? { marginLeft: `${30 + (m.treeDepth - 1) * 14}px` } : undefined,
+      onclick: () => open(taskMember(c.id)),
+    },
       round ? h('span.tc-badge', { title: familyHint + (c.round === c.rounds ? `这个任务共 ${c.rounds} 轮，这是最新一轮` : `这个任务共 ${c.rounds} 轮，最新一轮是 ${c.latest}`) }, round) : null,
       h('span.tc-badge.' + T.stateTone(c.state), { title: '进程状态' }, '进程：' + T.stateLabel(c.state)),
       badge ? h('span.tc-badge.' + badge.tone, { title: badge.title }, badge.text) : null,
@@ -1336,7 +1433,7 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
       // 「更多」 opens the same menu without opening the member.
       guard ? h('span.tc-badge.' + guard.tone, { title: guard.title }, guard.text) : null,
       mutation ? h('span.tc-badge.tc-mutation.' + mutation.tone, { title: mutation.title }, mutation.text) : null,
-      h('button.btn.sm.tc-more', { type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); taskMoreMenu(c, e.currentTarget); } }, '更多'),
+      h('button.btn.sm.tc-more', { type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); taskMoreMenu(c, e.currentTarget, null, null, null, null, stopItem); } }, '更多'),
       h('span.tc-line' + (line.tone ? '.' + line.tone : ''), line.text),
       c.model ? h('span.tc-badge', { title: '任务选择的模型' }, c.model) : null,
       historyToggle(m, a, refresh),
@@ -1577,13 +1674,19 @@ function taskCard(m, a, { detail, open, refresh, pane, workspace = false }) {
   const sync = syncButton(c, a);
   const bulk = detail && !m.history && pane && (pane.agent?.leader || pane.detail?.leader) && c.latest === c.id && ['failed', 'crashed'].includes(c.state)
     ? { label: '选择失败成员续跑…', icon: 'agents', onClick: () => { if (current()) bulkResumeDialog(pane, a, sendScope); } } : null;
+  const stopItem = stopTaskItem(m, a, pane, sendScope);
+  const stopBtn = detail && stopItem ? h('button.btn.sm', {
+    type: 'button', title: '预览活跃下级任务并停止此任务或整棵子树',
+    onclick: (e) => { e.stopPropagation(); stopTaskDialog(m, a, pane, sendScope); },
+  }, icon('stop'), '停止…') : null;
   card.append(h('div.tc-acts',
     resume,
     handoff,
     viewChanges,
     sync,
+    stopBtn,
     h('button.btn.sm', { type: 'button', title: '在这个 Agent 终端旁用只读窗格实时滚动这个任务的过程', onclick: (e) => { e.stopPropagation(); openTranscript(c.id, a); } }, icon('terminal'), '在终端旁查看'),
-    h('button.btn.sm.tc-more', { type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); taskMoreMenu(c, e.currentTarget, taskParentItem(m, a, { open, pane }, sendScope), followup, bulk, taskDependencyItem(m, pane, sendScope)); } }, '更多')));
+    h('button.btn.sm.tc-more', { type: 'button', title: '更多操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: (e) => { e.stopPropagation(); taskMoreMenu(c, e.currentTarget, taskParentItem(m, a, { open, pane }, sendScope), followup, bulk, taskDependencyItem(m, pane, sendScope), stopItem); } }, '更多')));
   return card;
 }
 memberExtras.push(taskCard);

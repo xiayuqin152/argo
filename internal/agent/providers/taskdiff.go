@@ -58,6 +58,9 @@ func gitText(dir string, args ...string) (string, error) {
 // DiffTask reads the commits on the task branch after base and the committed,
 // staged, unstaged and untracked changes of its checkout. It never writes.
 func DiffTask(id, mode string) (TaskDiff, error) {
+	if err := AuthorizeTaskObservationReadOnly(id); err != nil {
+		return TaskDiff{}, err
+	}
 	t, err := ReadTaskReadOnly(id)
 	if err != nil {
 		return TaskDiff{}, err

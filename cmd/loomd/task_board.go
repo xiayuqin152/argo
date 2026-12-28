@@ -16,16 +16,18 @@ import (
 	"loom/internal/control"
 )
 
-const boardHelp = `  argo task board [<id…>] [--run RUN] [--team NAME] [-w DIR] [--since 24h] [--json]
+const boardHelp = `  argo task board [<id…>] [--run RUN] [--team NAME] [--parent ID|--children] [-w DIR] [--since 24h] [--json]
       The review board (UT-07): one line per task family (a start and all its
       send/answer/--again rounds) with rounds, state and outcome, commits,
       files and +/- lines of its worktree against base (committed and
       uncommitted), and the latest report's summary. Select by execution or
       family ids, by --run (default LOOM_RUN_ID when nothing else is given),
-      by --team (tasks without a lead started with --team), or by -w DIR (workdir or worktree repository inside DIR). --since
+      by --team (tasks without a lead started with --team), by --parent ID or
+      --children (only direct child families of ID or the calling task/Lead),
+      or by -w DIR (workdir or worktree repository inside DIR). --since
       leaves out families that ended before then. Read-only apart from
       reconciling unfinished rounds, like task list.
-  argo task preflight [<id…>] [--run RUN] [-w DIR] [--into REF] [--json]
+  argo task preflight [<id…>] [--run RUN] [--parent ID|--children] [-w DIR] [--into REF] [--json]
       Merge preflight (FT30-02) of the same families: for every ended one
       with a worktree, whether its branch merges cleanly into REF (default:
       its own base ref) and which files conflict, then each pair of branches
@@ -35,16 +37,17 @@ const boardHelp = `  argo task board [<id…>] [--run RUN] [--team NAME] [-w DIR
   argo task review <id> [--state pending|changes|accepted|merged] [--head REF]
       [--merge REF] [--notes FILE] [--json]
       The LD's review state of the task family (UT-09); without --state it
-      prints it. accepted without --head records the branch tip. --notes
-      copies FILE (≤1 MiB) and sends it once, before the text of the
-      family's next send or answer (the record keeps its sha256). A record,
-      never a gate: nothing is refused because of it.
-  argo task merge <id> --into <worktree> [--json]
+      prints it (and reports stale if the branch's tree SHA changed since
+      accepted). accepted without --head records the branch tip and tree SHA.
+      --notes copies FILE (≤1 MiB) and sends it once, before the text of the
+      family's next send or answer (the record keeps its sha256).
+  argo task merge <id> --into <worktree> [--require-reviewed] [--json]
       Merges the family's branch (git merge --no-ff) into an integration
       checkout of the same repository (UT-10): its latest round must have
       ended with everything committed; the target must be clean, on a branch
-      and not written by an unfinished task. A conflict is aborted and named.
-      Records the family as merged with the commit.
+      and not written by an unfinished task. --require-reviewed refuses unless
+      the family holds an accepted review matching its current branch tree SHA.
+      A conflict is aborted and named. Records the family as merged with the commit.
   --family <id> / --name <名字> [--run RUN] [--team NAME]
       send, wait, status, diff, read and result also take a family instead of
       an execution id and act on its latest round: --family takes the
@@ -193,14 +196,35 @@ func printPreflight(p providers.Preflight) {
 func boardRows(f *flag.FlagSet, args []string) ([]providers.BoardRow, error) {
 	run := f.String("run", "", "families with a round in this team/run")
 	team := f.String("team", "", "families started with this --team (tasks without a lead)")
+	parent := f.String("parent", "", "only direct child families of this parent task id")
+	children := f.Bool("children", false, "only direct child families of the calling task (or Lead run)")
 	dir := f.String("w", "", "families whose workdir or worktree repository is inside this directory")
 	since := f.String("since", "", "leave out families that ended before this long ago (e.g. 24h)")
 	ids, err := collectIDs(f, args)
 	if err != nil {
 		return nil, err
 	}
-	filter := providers.BoardFilter{IDs: ids, Run: *run, Team: *team}
-	if filter.Run == "" && filter.Team == "" && len(ids) == 0 && *dir == "" {
+	parentID := strings.TrimSpace(*parent)
+	if *children && parentID != "" {
+		return nil, usageError(errors.New("--children 和 --parent 不能同时使用"))
+	}
+	filter := providers.BoardFilter{IDs: ids, Run: *run, Team: *team, Parent: parentID}
+	if *children {
+		scope, err := providers.CallerChildScope(*run)
+		if err != nil {
+			return nil, err
+		}
+		filter.Run = scope.Run
+		if filter.Team == "" {
+			filter.Team = scope.Team
+		}
+		if scope.LeadChildren {
+			filter.LeadChildren = true
+		} else {
+			filter.Parent = firstNonEmptyStr(scope.CallerFamilyID, scope.CallerTaskID)
+		}
+	}
+	if filter.Run == "" && filter.Team == "" && len(ids) == 0 && *dir == "" && filter.Parent == "" && !filter.LeadChildren {
 		filter.Run = os.Getenv("LOOM_RUN_ID")
 	}
 	if *dir != "" {
@@ -286,10 +310,17 @@ func taskReview(args []string) error {
 	if err != nil {
 		return err
 	}
-	var r *providers.TaskReview
+	var (
+		r           *providers.TaskReview
+		stale       bool
+		staleReason string
+	)
 	if *state == "" {
 		if *head != "" || *merge != "" || *notes != "" {
 			return usageError(errors.New("--head/--merge/--notes 需要 --state"))
+		}
+		if err := providers.AuthorizeTaskObservationReadOnly(ids[0]); err != nil {
+			return err
 		}
 		t, err := providers.ReadTask(ids[0])
 		if err != nil {
@@ -297,6 +328,19 @@ func taskReview(args []string) error {
 		}
 		if r, err = providers.ReadTaskReview(providers.FamilyID(t)); err != nil {
 			return err
+		}
+		if r != nil && r.State == providers.ReviewAccepted {
+			w := t.Worktree
+			if w == nil {
+				if tasks, lerr := providers.ListTasksReadOnly(); lerr == nil {
+					for _, rt := range tasks {
+						if providers.FamilyID(rt) == providers.FamilyID(t) && rt.Worktree != nil {
+							w = rt.Worktree
+						}
+					}
+				}
+			}
+			stale, staleReason = providers.TaskReviewFreshness(r, w)
 		}
 	} else {
 		v, err := providers.SetTaskReview(ids[0], providers.ReviewChange{State: *state, Head: *head, Merge: *merge, Notes: *notes})
@@ -306,13 +350,25 @@ func taskReview(args []string) error {
 		r = &v
 	}
 	if *asJSON {
+		if r != nil && stale {
+			view := struct {
+				providers.TaskReview
+				Stale       bool   `json:"stale,omitempty"`
+				StaleReason string `json:"stale_reason,omitempty"`
+			}{TaskReview: *r, Stale: stale, StaleReason: staleReason}
+			return json.NewEncoder(os.Stdout).Encode(view)
+		}
 		return json.NewEncoder(os.Stdout).Encode(r)
 	}
 	if r == nil {
 		fmt.Println("没有审查记录")
 		return nil
 	}
-	fmt.Println(reviewText(*r))
+	text := reviewText(*r)
+	if stale {
+		text += " · 已失效（" + staleReason + "）"
+	}
+	fmt.Println(text)
 	return nil
 }
 
@@ -321,6 +377,9 @@ func reviewText(r providers.TaskReview) string {
 	text := words[r.State]
 	if r.Head != "" {
 		text += " · head " + shortHash(r.Head)
+	}
+	if r.TreeSHA != "" {
+		text += " · tree " + shortHash(r.TreeSHA)
 	}
 	if r.Merge != "" {
 		text += " · merge " + shortHash(r.Merge)
@@ -341,6 +400,7 @@ func reviewText(r providers.TaskReview) string {
 func taskMerge(args []string) error {
 	f := flag.NewFlagSet("task merge", flag.ContinueOnError)
 	into := f.String("into", "", "integration checkout to merge into")
+	requireReviewed := f.Bool("require-reviewed", false, "require an accepted review matching the current branch tree SHA")
 	asJSON := f.Bool("json", false, "print the result as JSON")
 	ids, err := addTaskRefs(f).ids(f, args, false)
 	if err != nil {
@@ -349,7 +409,7 @@ func taskMerge(args []string) error {
 	if *into == "" {
 		return usageError(errors.New("usage: argo task merge <id> --into <worktree>"))
 	}
-	res, err := providers.MergeTask(ids[0], *into)
+	res, err := providers.MergeTaskWithOptions(ids[0], *into, providers.MergeOptions{RequireReviewed: *requireReviewed})
 	if err != nil {
 		return raceError(err)
 	}

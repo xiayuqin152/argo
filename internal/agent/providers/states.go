@@ -172,14 +172,46 @@ func pruneTombstones(s *model.Snapshot, metadata map[string]TaskMeta, selected s
 		return
 	}
 	// Do not leave discarded transcripts referenced by the backing array.
+	leadHasClaudeOTel := len(s.Agents) > 0 && s.Agents[0].Kind == "claude" && s.Agents[0].Usage.Telemetry != nil
+	var pruned model.Usage
+	hasPruned := false
 	kept := make([]model.Agent, 0, count)
 	for i, a := range s.Agents {
 		if keep[i] {
 			kept = append(kept, a)
+			continue
+		}
+		if i > 0 && !(leadHasClaudeOTel && !a.OwnsRunner()) && a.Usage.Telemetry != nil {
+			if pruned.Telemetry == nil {
+				pruned.Telemetry = &model.TelemetryUsage{}
+			}
+			t := a.Usage.Telemetry
+			pruned.Telemetry.Requests += t.Requests
+			pruned.Telemetry.InputTokens += t.InputTokens
+			pruned.Telemetry.OutputTokens += t.OutputTokens
+			pruned.Telemetry.CacheReadTokens += t.CacheReadTokens
+			pruned.Telemetry.CacheCreationTokens += t.CacheCreationTokens
+			if len(a.Usage.ByModel) > 0 {
+				for _, part := range a.Usage.ByModel {
+					pruned.ByModel.Add(part)
+				}
+			} else {
+				pruned.ByModel.Add(model.ModelTokens{
+					Model:      a.Usage.Model,
+					Input:      t.InputTokens,
+					Output:     t.OutputTokens,
+					CacheRead:  t.CacheReadTokens,
+					CacheWrite: t.CacheCreationTokens,
+				})
+			}
+			hasPruned = true
 		}
 	}
 	s.Agents = kept
 	s.MemberRetention = &coverage
+	if hasPruned {
+		s.PrunedUsage = &pruned
+	}
 }
 
 // UnmanagedEngine recognises an agent CLI typed by hand in an ordinary

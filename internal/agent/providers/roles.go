@@ -94,6 +94,7 @@ func DefaultRoles() []Role {
 		{Name: "executor", CLI: AgentDisplayName("claude"), Autonomy: AutonomyFull, Desc: "跑脚本与批量操作，汇总结果"},
 		{Name: "reviewer", CLI: AgentDisplayName("codex"), Autonomy: AutonomyReadonly, Desc: "只读审查 diff，输出按严重度分级的问题表"},
 		{Name: "researcher", CLI: AgentDisplayName("claude"), Autonomy: AutonomyReadonly, Desc: "只读调研，读大量代码、日志、文档后总结，大上下文"},
+		{Name: "sub-leader", CLI: AgentDisplayName("claude"), Autonomy: AutonomyFull, Desc: "承接子目标，拆解并调度下级子树（--children），独立核验后向上级汇总交付"},
 	}
 }
 

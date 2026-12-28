@@ -190,3 +190,35 @@ button.kf-cap:hover { color: var(--foreground); }
 .team-member-goal p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .team-id-copy { cursor: pointer; border: 0; font: inherit; }
 .team-id-copy:hover { color: var(--foreground); }
+
+/* Stage 65: hierarchy tree connectors, collapse toggle, level badges, rollup pills & breadcrumbs */
+.list-row.tree-row { position: relative; }
+.tree-guides { position: absolute; inset: 0 auto 0 0; pointer-events: none; }
+.tree-guide { position: absolute; top: 0; bottom: 0; width: 10px; }
+.tree-guide.rail { border-left: 1px solid var(--border); }
+.tree-guide.elbow { border-left: 1px solid var(--border); }
+.tree-guide.elbow::after { content: ""; position: absolute; left: 0; top: 50%; width: 8px; border-top: 1px solid var(--border); }
+.tree-guide.elbow.last { bottom: 50%; }
+.tree-guide.elbow.last::after { top: auto; bottom: 0; }
+.tree-toggle { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--muted-foreground); cursor: pointer; flex: none; }
+.tree-toggle:hover { background: var(--accent); color: var(--foreground); }
+.tree-toggle svg { width: 12px; height: 12px; }
+.level-badge { display: inline-flex; align-items: center; padding: 0 4px; border-radius: var(--radius-xs); border: 1px solid var(--border); background: var(--secondary); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.4; flex: none; }
+.level-badge.level-3 { color: var(--status-warn); }
+.subtree-pill { display: inline-flex; align-items: center; padding: 0 6px; border-radius: 999px; border: 1px solid var(--border); background: var(--secondary); color: var(--muted-foreground); font-size: var(--fs-xs); line-height: 1.5; white-space: nowrap; flex: none; }
+.subtree-pill.active { color: var(--foreground); }
+.subtree-pill.ok { color: var(--status-ok); }
+.subtree-pill.warn { color: var(--status-warn); }
+.subtree-pill.bad { color: var(--status-bad); }
+.sec .tree-usage { margin-inline-start: auto; font-size: var(--fs-xs); font-family: var(--font-mono); }
+.asp-back-row { flex-wrap: wrap; gap: 6px; }
+.member-breadcrumb { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; font-size: var(--fs-sm); color: var(--muted-foreground); }
+.crumb-sep { color: var(--muted-foreground); user-select: none; }
+.crumb-link { display: inline-flex; align-items: center; gap: 4px; padding: 1px 4px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--link); font-size: var(--fs-sm); cursor: pointer; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumb-link:hover { background: var(--accent); color: var(--foreground); }
+.crumb-cur { display: inline-flex; align-items: center; gap: 4px; color: var(--foreground); font-size: var(--fs-sm); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumb-unknown { font-size: var(--fs-xs); color: var(--muted-foreground); }
+.stop-preview-list { margin: 8px 0; padding: 6px 8px; max-height: 220px; overflow: auto; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-md); display: flex; flex-direction: column; gap: 4px; }
+.stop-preview-item { display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm); }
+.stop-preview-item .nm { font-weight: 500; color: var(--foreground); }
+.stop-preview-item .sub { color: var(--muted-foreground); font-size: var(--fs-xs); }

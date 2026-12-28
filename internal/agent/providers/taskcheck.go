@@ -112,7 +112,7 @@ func resolveTaskCheck(spec TaskSpec, role Role, repo string) (*TaskCheckSpec, er
 	}
 	// A tier that may not run commands still gets the default: it shows as
 	// 「未复核」 until the user confirms it (CheckAwaitsConfirm).
-	if spec.Race != nil || spec.Resume {
+	if spec.Race != nil || spec.Resume || spec.ReviewTask != "" {
 		return nil, nil
 	}
 	cfg, _, err := worktreesetup.LoadConfig(repo)

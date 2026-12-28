@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -18,6 +19,10 @@ import (
 // edit runs (FT174-01, review.RecordEditBase) only when the current launch
 // accepted the event.
 func hookCommand(in io.Reader) error {
+	return hookCommandWithWriter(in, os.Stdout)
+}
+
+func hookCommandWithWriter(in io.Reader, out io.Writer) error {
 	run := os.Getenv("LOOM_RUN_ID")
 	if run == "" {
 		return errors.New("LOOM_RUN_ID is missing")
@@ -35,6 +40,9 @@ func hookCommand(in io.Reader) error {
 	}
 	if accepted {
 		review.RecordEditBase(context.Background(), run, b)
+		if reason, block := providers.StopHookBlockReason(run, b); block && out != nil {
+			_ = json.NewEncoder(out).Encode(map[string]string{"decision": "block", "reason": reason})
+		}
 	}
 	return nil
 }

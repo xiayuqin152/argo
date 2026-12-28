@@ -120,7 +120,7 @@ func TestRoleTable(t *testing.T) {
 	}
 	taskTestEnvironment(t)
 	roles, custom, err := LoadRoles()
-	if err != nil || custom || len(roles) != 4 || roles[0].Name != "coder" || roles[2].Name != "reviewer" || roles[2].Autonomy != AutonomyReadonly || roles[0].CLI == roles[2].CLI {
+	if err != nil || custom || len(roles) != 5 || roles[0].Name != "coder" || roles[2].Name != "reviewer" || roles[2].Autonomy != AutonomyReadonly || roles[4].Name != "sub-leader" || roles[4].Autonomy != AutonomyFull || roles[0].CLI == roles[2].CLI {
 		t.Fatalf("defaults: %+v %v %v", roles, custom, err)
 	}
 	for _, bad := range [][]Role{

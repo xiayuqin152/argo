@@ -172,10 +172,56 @@ export function reviewCell(row) {
   if (ldReviewState(row) === 'unknown') return { text: '审查状态未知', tone: 'bad', title: row.reviewError || '未知的 LD 审查记录状态' };
   const r = row?.review;
   if (!r) return { text: ldReviewState(row) === 'pending' ? '待审（无记录）' : '—', tone: 'idle', title: '还没有 LD 审查记录（argo task review）' };
-  const [text, tone] = REVIEW[r.state];
-  const lines = [r.head ? `head ${r.head.slice(0, 8)}` : '', r.merge ? `merge ${r.merge.slice(0, 8)}` : '', r.into ? `合到 ${r.into}` : '',
-    r.notes ? (r.notes.attached ? `审查意见已随 ${r.notes.attached} 发出` : '审查意见待随下一次 send 发出') : ''].filter(Boolean);
+  const [baseText, baseTone] = REVIEW[r.state];
+  const stale = r.state === 'accepted' && !!row?.reviewStale;
+  const text = stale ? '已验收（已失效）' : baseText;
+  const tone = stale ? 'warn' : baseTone;
+  const lines = [
+    stale ? (row.reviewStaleReason || '分支代码树已变化，需重新验收') : '',
+    r.head ? `head ${r.head.slice(0, 8)}` : '',
+    r.tree_sha ? `tree ${r.tree_sha.slice(0, 8)}` : '',
+    r.merge ? `merge ${r.merge.slice(0, 8)}` : '',
+    r.into ? `合到 ${r.into}` : '',
+    r.notes ? (r.notes.attached ? `审查意见已随 ${r.notes.attached} 发出` : '审查意见待随下一次 send 发出') : '',
+  ].filter(Boolean);
   return { text, tone, title: lines.join('\n') || text };
 }
 // A family can be merged once its latest round ended and it has a worktree.
 export const mergeable = (row) => rowEnded(row) && !!row?.worktree && !row.worktree.removed && row.review?.state !== 'merged';
+
+export function boardLevelBadge(row) {
+  const lvl = row?.level;
+  return Number.isInteger(lvl) && lvl >= 1 && lvl <= 3 ? `L${lvl}` : '';
+}
+
+export function boardTreeRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (list.length <= 1) return list.map((r) => ({ ...r, treeDepth: 0 }));
+  const nodes = list.map((row) => ({ row, parent: null, children: [] }));
+  const byExec = new Map();
+  for (const n of nodes) {
+    if (n.row?.family) byExec.set(String(n.row.family), n);
+    if (n.row?.latest) byExec.set(String(n.row.latest), n);
+  }
+  for (const n of nodes) {
+    const pid = n.row?.parentTaskId;
+    if (pid === null || pid === undefined || String(pid) === '') continue;
+    const p = byExec.get(String(pid));
+    if (p && p !== n) n.parent = p;
+  }
+  const roots = [];
+  for (const n of nodes) (n.parent ? n.parent.children : roots).push(n);
+  const out = [];
+  const visited = new Set();
+  const visit = (n, depth) => {
+    if (visited.has(n)) return;
+    visited.add(n);
+    out.push({ ...n.row, treeDepth: Math.min(2, depth) });
+    for (const c of n.children) visit(c, depth + 1);
+  };
+  for (const r of roots) visit(r, 0);
+  for (const n of nodes) {
+    if (!visited.has(n)) visit(n, 0);
+  }
+  return out;
+}

@@ -96,9 +96,16 @@ function boardRow(row, { selected, onSelect, actions, merge }) {
   });
   const w = row.worktree;
   const summary = B.summaryText(row);
+  const lvl = B.boardLevelBadge ? B.boardLevelBadge(row) : '';
+  const depth = Number.isInteger(row.treeDepth) && row.treeDepth > 0 ? row.treeDepth : 0;
   return h('tr', { key: row.family, dataset: { family: row.family } },
     h('td', box),
-    h('td.nm', { title: `${row.name} · ${row.cli}\n任务族 ${row.family}，最新 ${row.latest}${w ? `\n分支 ${w.branch}（base ${w.base}）${w.adopted ? '，接管的已有工作树' : ''}` : ''}` },
+    h('td.nm', {
+      style: depth > 0 ? { paddingLeft: `${8 + depth * 16}px` } : undefined,
+      title: `${row.name} · ${row.cli}${lvl ? ' · ' + lvl : ''}\n任务族 ${row.family}，最新 ${row.latest}${w ? `\n分支 ${w.branch}（base ${w.base}）${w.adopted ? '，接管的已有工作树' : ''}` : ''}`,
+    },
+      depth > 0 ? h('span.board-tree-branch', { 'aria-hidden': 'true' }, '└ ') : null,
+      lvl ? h('span.level-badge.level-' + row.level, lvl) : null,
       h('b', row.name), h('span.rc', row.cli)),
     h('td.num', { title: `共 ${row.rounds} 轮` }, String(row.rounds)),
     h('td', h('span.tc-badge.' + B.stateTone(row), B.stateText(row))),
@@ -258,7 +265,8 @@ export function openBoard(p) {
     }
     const names = new Map();
     for (let i = 0; i < rows.length; i++) names.set(rows[i].family, rows[i].name);
-    morph(tbody, visible.map((row) => boardRow(row, {
+    const orderedVisible = B.boardTreeRows ? B.boardTreeRows(visible) : visible;
+    morph(tbody, orderedVisible.map((row) => boardRow(row, {
       selected, actions, merge: B.preflightCell(row.family, preflight, names), onSelect: onRowSelect,
     })), { freeze: 'all' });
     for (const tr of tbody.childNodes) {

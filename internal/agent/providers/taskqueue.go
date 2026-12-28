@@ -93,6 +93,9 @@ const (
 	QueueUpstream = "upstream"
 	// QueueCheck: an Argo check is running in the task's directory (BG55-02).
 	QueueCheck = "check"
+	// QueueTierReserved: shared global slots are held in reserve for configured
+	// frontier/high-rank model tiers so flat L0 fan-out cannot starve deep nodes.
+	QueueTierReserved = "reserve:tier"
 )
 
 // Task priorities (TaskMeta.Priority); "" is normal.
@@ -297,8 +300,10 @@ func warmTaskUsageOpt(ctx context.Context, caller drainCallerScope, requireQueue
 
 // TaskLimits is the parsed "tasks" section of config.json.
 type TaskLimits struct {
-	Total int
-	Per   map[string]int
+	Total        int
+	Per          map[string]int
+	TierReserved map[string]int
+	TierLimits   map[string]int
 	// MaxLoad is the load average per CPU at which new tasks wait; 0 is off.
 	MaxLoad float64
 	// MaxCPU and MaxMem are the dispatch limits (share of all CPUs busy, of
@@ -341,6 +346,153 @@ func (l TaskLimits) LimitFor(t TaskMeta) (limit int, byEngine bool, ok bool) {
 	return 0, false, false
 }
 
+func taskEffectiveRank(t TaskMeta) int {
+	if t.TierRank > 0 {
+		return t.TierRank
+	}
+	if t.Model != "" {
+		return initialModelTier(t.Model).Rank
+	}
+	return 0
+}
+
+func tierRankAlias(key string) int {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "frontier", "rank:1":
+		return 1
+	case "rank:2":
+		return 2
+	case "rank:3":
+		return 3
+	default:
+		return 0
+	}
+}
+
+func canonicalTierKey(key string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if r := tierRankAlias(k); r > 0 {
+		return fmt.Sprintf("rank:%d", r)
+	}
+	return k
+}
+
+func matchesTierKey(key string, t TaskMeta) bool {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return false
+	}
+	if t.Tier != "" && strings.EqualFold(k, t.Tier) {
+		return true
+	}
+	if aliasRank := tierRankAlias(k); aliasRank > 0 {
+		return taskEffectiveRank(t) == aliasRank
+	}
+	return false
+}
+
+// TierLimitFor returns the per-tier limit applying to t (exact Tier ID first,
+// then canonical rank alias such as "frontier" / "rank:1").
+func (l TaskLimits) TierLimitFor(t TaskMeta) (key string, limit int, ok bool) {
+	if t.Tier != "" {
+		for k, v := range l.TierLimits {
+			if strings.EqualFold(k, t.Tier) {
+				return k, v, true
+			}
+		}
+	}
+	rank := taskEffectiveRank(t)
+	if rank > 0 {
+		// Deterministic lowest limit if a caller constructed an unparsed struct
+		// with both "frontier" and "rank:1".
+		bestKey := ""
+		bestLim := 0
+		for k, v := range l.TierLimits {
+			if tierRankAlias(k) == rank {
+				if bestKey == "" || v < bestLim || (v == bestLim && k < bestKey) {
+					bestKey, bestLim = k, v
+				}
+			}
+		}
+		if bestKey != "" {
+			return bestKey, bestLim, true
+		}
+	}
+	return "", 0, false
+}
+
+func (l TaskLimits) effectiveTierCap(rk string, rv int) int {
+	ck := canonicalTierKey(rk)
+	for lk, lv := range l.TierLimits {
+		if canonicalTierKey(lk) == ck && lv < rv {
+			rv = lv
+		}
+	}
+	return rv
+}
+
+func (l TaskLimits) neededReservedForOther(active []TaskMeta, t TaskMeta) int {
+	if l.Total <= 0 || len(l.TierReserved) == 0 {
+		return 0
+	}
+	rankRem := map[int]int{}
+	exactByRankRem := map[int]int{}
+	unrankedExactRem := 0
+	for rk, rv := range l.TierReserved {
+		rv = l.effectiveTierCap(rk, rv)
+		if rv <= 0 || matchesTierKey(rk, t) {
+			continue
+		}
+		used := 0
+		for _, a := range active {
+			if !a.waitingSlot && matchesTierKey(rk, a) {
+				used++
+			}
+		}
+		rem := max(0, rv-used)
+		if rem == 0 {
+			continue
+		}
+		if ar := tierRankAlias(rk); ar > 0 {
+			if rem > rankRem[ar] {
+				rankRem[ar] = rem
+			}
+			continue
+		}
+		// Infer rank of exact tier ID if known so exact + rank-alias reservations
+		// for the same rank coalesce instead of double-stranding slots.
+		subRank := initialModelTier(rk).Rank
+		if subRank == 0 {
+			for _, a := range active {
+				if strings.EqualFold(a.Tier, rk) && taskEffectiveRank(a) > 0 {
+					subRank = taskEffectiveRank(a)
+					break
+				}
+			}
+		}
+		if subRank > 0 {
+			exactByRankRem[subRank] += rem
+		} else {
+			unrankedExactRem += rem
+		}
+	}
+	needed := unrankedExactRem
+	for r := 1; r <= 3; r++ {
+		needed += max(rankRem[r], exactByRankRem[r])
+	}
+	return needed
+}
+
+func slotOccupiedCount(active []TaskMeta) int {
+	n := 0
+	for _, a := range active {
+		if !a.waitingSlot {
+			n++
+		}
+	}
+	return n
+}
+
 // Fits reports whether one more t may start given the active tasks.
 func (l TaskLimits) Fits(active []TaskMeta, t TaskMeta) bool {
 	reason, _ := l.limitHold(active, t)
@@ -349,8 +501,23 @@ func (l TaskLimits) Fits(active []TaskMeta, t TaskMeta) bool {
 
 // limitHold is why the concurrency limits keep t queued, or "" when it fits.
 func (l TaskLimits) limitHold(active []TaskMeta, t TaskMeta) (reason, message string) {
-	if l.Total > 0 && len(active) >= l.Total {
-		return QueueLimitTotal, fmt.Sprintf("等总名额（已运行 %d/%d）", len(active), l.Total)
+	occupied := slotOccupiedCount(active)
+	if l.Total > 0 && occupied >= l.Total {
+		return QueueLimitTotal, fmt.Sprintf("等总名额（已运行 %d/%d）", occupied, l.Total)
+	}
+	if tierKey, tierLim, ok := l.TierLimitFor(t); ok {
+		sameTier := 0
+		for _, a := range active {
+			if !a.waitingSlot && matchesTierKey(tierKey, a) {
+				sameTier++
+			}
+		}
+		if sameTier >= tierLim {
+			return "limit:tier:" + tierKey, fmt.Sprintf("等档位 %s 名额（已运行 %d/%d）", tierKey, sameTier, tierLim)
+		}
+	}
+	if neededOther := l.neededReservedForOther(active, t); neededOther > 0 && occupied+neededOther >= l.Total {
+		return QueueTierReserved, fmt.Sprintf("为高阶档位预留名额（已运行 %d/%d，预留 %d）", occupied, l.Total, neededOther)
 	}
 	limit, byEngine, ok := l.LimitFor(t)
 	if !ok {
@@ -358,6 +525,9 @@ func (l TaskLimits) limitHold(active []TaskMeta, t TaskMeta) (reason, message st
 	}
 	same := 0
 	for _, a := range active {
+		if a.waitingSlot {
+			continue
+		}
 		if byEngine && strings.EqualFold(a.Engine, t.Engine) || !byEngine && strings.EqualFold(a.CLI, t.CLI) {
 			same++
 		}
@@ -445,7 +615,7 @@ func (a *admission) hold(ctx context.Context, active []TaskMeta, t TaskMeta) (re
 	if err != nil {
 		return "", "", err
 	}
-	if gate.Mode == UpstreamRecovery && len(active) >= gate.Limit {
+	if gate.Mode == UpstreamRecovery && slotOccupiedCount(active) >= gate.Limit {
 		return QueueUpstream, gate.Reason, nil
 	}
 	return a.gate(ctx)
@@ -570,7 +740,7 @@ func (l TaskLimits) queueRank(priority string, since, now time.Time) int {
 }
 
 func defaultTaskLimits() TaskLimits {
-	return TaskLimits{Total: defaultTaskLimit, Per: map[string]int{}, MaxCPU: DefaultMaxCPU, MaxMem: DefaultMaxMem, Checks: defaultCheckLimit, AgeAfter: defaultAgeAfter, AdmitGap: defaultAdmitGap, CheckWait: defaultCheckWait,
+	return TaskLimits{Total: defaultTaskLimit, Per: map[string]int{}, TierReserved: map[string]int{}, TierLimits: map[string]int{}, MaxCPU: DefaultMaxCPU, MaxMem: DefaultMaxMem, Checks: defaultCheckLimit, AgeAfter: defaultAgeAfter, AdmitGap: defaultAdmitGap, CheckWait: defaultCheckWait,
 		UpstreamErrors: DefaultUpstreamErrors, UpstreamSessions: DefaultUpstreamSessions, UpstreamHold: DefaultUpstreamHold}
 }
 
@@ -594,6 +764,16 @@ func taskQueueCloneLimits(l TaskLimits) TaskLimits {
 		l.Per = map[string]int{}
 	} else {
 		l.Per = maps.Clone(l.Per)
+	}
+	if len(l.TierReserved) == 0 {
+		l.TierReserved = map[string]int{}
+	} else {
+		l.TierReserved = maps.Clone(l.TierReserved)
+	}
+	if len(l.TierLimits) == 0 {
+		l.TierLimits = map[string]int{}
+	} else {
+		l.TierLimits = maps.Clone(l.TierLimits)
 	}
 	return l
 }
@@ -687,9 +867,11 @@ func parseTaskLimits(path string, raw json.RawMessage) (TaskLimits, error) {
 		return out, nil
 	}
 	var cfg struct {
-		Limit     *int           `json:"limit"`
-		Limits    map[string]int `json:"limits"`
-		MaxLoad   *float64       `json:"maxLoad"`
+		Limit        *int           `json:"limit"`
+		Limits       map[string]int `json:"limits"`
+		TierReserved map[string]int `json:"tierReserved"`
+		TierLimits   map[string]int `json:"tierLimits"`
+		MaxLoad      *float64       `json:"maxLoad"`
 		MaxCPU    *float64       `json:"maxCPU"`
 		MaxMem    *float64       `json:"maxMem"`
 		Checks    *int           `json:"checks"`
@@ -786,6 +968,48 @@ func parseTaskLimits(path string, raw json.RawMessage) (TaskLimits, error) {
 		seen[lower] = name
 		out.Per[name] = limit
 	}
+	seenTierLim := map[string]string{}
+	for name, limit := range cfg.TierLimits {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return out, fmt.Errorf("%s 里的 tasks.tierLimits 不能有空键", path)
+		}
+		if limit < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.tierLimits[%q] 必须是正整数", path, name)
+		}
+		ck := canonicalTierKey(trimmed)
+		if prev, ok := seenTierLim[ck]; ok {
+			return out, fmt.Errorf("%s 里的 tasks.tierLimits 键 %q 与 %q 重复", path, name, prev)
+		}
+		seenTierLim[ck] = trimmed
+		out.TierLimits[trimmed] = limit
+	}
+	seenReserved := map[string]string{}
+	reservedSum := 0
+	for name, count := range cfg.TierReserved {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return out, fmt.Errorf("%s 里的 tasks.tierReserved 不能有空键", path)
+		}
+		if count < 1 {
+			return out, fmt.Errorf("%s 里的 tasks.tierReserved[%q] 必须是正整数", path, name)
+		}
+		ck := canonicalTierKey(trimmed)
+		if prev, ok := seenReserved[ck]; ok {
+			return out, fmt.Errorf("%s 里的 tasks.tierReserved 键 %q 与 %q 重复", path, name, prev)
+		}
+		for lk, lv := range out.TierLimits {
+			if canonicalTierKey(lk) == ck && count > lv {
+				return out, fmt.Errorf("%s 里的 tasks.tierReserved[%q]（%d）不能超过 tasks.tierLimits[%q]（%d）", path, name, count, lk, lv)
+			}
+		}
+		seenReserved[ck] = trimmed
+		out.TierReserved[trimmed] = count
+		reservedSum += count
+	}
+	if out.Total > 0 && reservedSum > out.Total {
+		return out, fmt.Errorf("%s 里的 tasks.tierReserved 预留总和（%d）不能超过 tasks.limit（%d）", path, reservedSum, out.Total)
+	}
 	return out, nil
 }
 
@@ -852,6 +1076,7 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 	active := make([]TaskMeta, 0, len(tasks))
 	for _, t := range tasks {
 		if taskActive(t, now) {
+			t.waitingSlot = taskWaitingLeaseAlive(t)
 			active = append(active, t)
 		}
 	}

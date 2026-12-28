@@ -213,25 +213,48 @@ export const raceRoles = (roles) => raceCandidates(roles);
 export const raceOf = (record) => record?.task?.race || null;
 
 // Race members stay together at the position of the race's first member; the
-// leader (index 0) and everything else keep their order.
+// leader (index 0) and everything else keep their order. Contiguous tree
+// descendants (`treeDepth` deeper than the race row) stay attached to their parent.
 export function groupRaceMembers(records) {
   const groups = new Map(), out = [];
-  records.forEach((record, i) => {
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
     const id = i && raceOf(record)?.id;
-    if (!id) { out.push(record); return; }
+    if (!id) { out.push(record); continue; }
     if (!groups.has(id)) {
       const members = [];
       groups.set(id, members);
       out.push(members);
     }
-    groups.get(id).push(record);
-  });
+    const bucket = groups.get(id);
+    bucket.push(record);
+    if (Number.isFinite(record.treeDepth)) {
+      const baseDepth = record.treeDepth;
+      while (i + 1 < records.length && Number.isFinite(records[i + 1].treeDepth) && records[i + 1].treeDepth > baseDepth) {
+        bucket.push(records[++i]);
+      }
+    }
+  }
   return out.flat();
 }
 
 // {key, label, id, count} for the group a record belongs to, else null.
 export function raceGroupOf(records, record) {
-  const race = raceOf(record);
+  let race = raceOf(record);
+  if (Number.isFinite(record?.treeDepth) && record.treeDepth > 1 && Array.isArray(records)) {
+    const idx = records.indexOf(record);
+    let targetDepth = record.treeDepth;
+    for (let j = idx - 1; j >= 1; j--) {
+      const d = records[j]?.treeDepth;
+      if (!Number.isFinite(d)) break;
+      if (d < targetDepth) {
+        targetDepth = d;
+        const ancRace = raceOf(records[j]);
+        if (ancRace) race = ancRace;
+        if (d <= 1) break;
+      }
+    }
+  }
   if (!race) return null;
   const count = records.filter((x) => raceOf(x)?.id === race.id).length;
   return { key: 'race:' + race.id, id: race.id, label: `同题对比 ${race.id}`, count };

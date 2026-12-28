@@ -311,9 +311,11 @@ type taskMember struct {
 	outputReadStamp string // meta.json stamp when output.md was already probed
 	promptRead      bool
 	prompt          string
-	claude          *claudeFile // a Claude-engine task's own transcript
-	events          *jsonlFile  // this execution only, for either engine
-	generation      int
+	claude                  *claudeFile // a Claude-engine task's own transcript
+	events                  *jsonlFile  // this execution only, for either engine
+	claudeUsageSeen         map[uint64]*ClaudeMessage
+	claudeSawAssistantUsage bool
+	generation              int
 	agent           model.Agent
 	missingSince    time.Time
 	// readOnly skips reconcileTask: a query must not converge anything
@@ -575,6 +577,133 @@ func (t *taskMember) resetAgent(id, parent string) {
 		Status:           model.Active,
 		StatusAt:         t.meta.Created,
 		Task:             t.prompt,
+		Usage:            model.Usage{Model: t.meta.Model},
+	}
+	t.claudeUsageSeen = nil
+	t.claudeSawAssistantUsage = false
+}
+
+func addTaskTelemetryTokens(u *model.Usage, modelName string, inTok, outTok, readTok, writeTok int64, countReq bool) {
+	if inTok == 0 && outTok == 0 && readTok == 0 && writeTok == 0 {
+		return
+	}
+	if u.Telemetry == nil {
+		u.Telemetry = &model.TelemetryUsage{}
+	}
+	if countReq {
+		u.Telemetry.Requests++
+	}
+	u.Telemetry.InputTokens += inTok
+	u.Telemetry.OutputTokens += outTok
+	u.Telemetry.CacheReadTokens += readTok
+	u.Telemetry.CacheCreationTokens += writeTok
+	if totalIn := u.Telemetry.InputTokens + u.Telemetry.CacheReadTokens + u.Telemetry.CacheCreationTokens; totalIn > 0 {
+		u.Telemetry.CacheHitRate = float64(u.Telemetry.CacheReadTokens) / float64(totalIn)
+	}
+	if modelName != "" && u.Model == "" {
+		u.Model = modelName
+	}
+	u.ByModel.Add(model.ModelTokens{
+		Model:      modelName,
+		Input:      inTok,
+		Output:     outTok,
+		CacheRead:  readTok,
+		CacheWrite: writeTok,
+	})
+}
+
+func (t *taskMember) observeClaudeTaskUsage(o object, a *model.Agent) {
+	switch str(o["type"]) {
+	case "assistant":
+		if isErr, _ := o["isApiErrorMessage"].(bool); isErr {
+			return
+		}
+		msg := obj(o["message"])
+		if msg == nil {
+			return
+		}
+		msgModel := strings.TrimSpace(str(msg["model"]))
+		if msgModel == "<synthetic>" {
+			return
+		}
+		u := obj(msg["usage"])
+		if u == nil {
+			return
+		}
+		inTok := tokenCount(u["input_tokens"])
+		outTok := tokenCount(u["output_tokens"])
+		readTok := tokenCount(u["cache_read_input_tokens"])
+		writeTok := tokenCount(u["cache_creation_input_tokens"])
+		if inTok == 0 && outTok == 0 && readTok == 0 && writeTok == 0 {
+			return
+		}
+		key := firstNonEmpty(str(msg["id"]), str(o["requestId"]), str(o["uuid"]))
+		if key != "" {
+			if t.claudeUsageSeen == nil {
+				t.claudeUsageSeen = map[uint64]*ClaudeMessage{}
+			}
+			hash := usageHash('m', key)
+			if prev := t.claudeUsageSeen[hash]; prev != nil {
+				dIn := grow(&prev.Input, inTok)
+				dOut := grow(&prev.Output, outTok)
+				dRead := grow(&prev.CacheRead, readTok)
+				dWrite := grow(&prev.CacheWrite, writeTok)
+				if msgModel != "" && prev.Model == "" {
+					prev.Model = msgModel
+				}
+				effModel := firstNonEmpty(msgModel, prev.Model, a.Usage.Model, t.meta.Model)
+				addTaskTelemetryTokens(&a.Usage, effModel, dIn, dOut, dRead, dWrite, false)
+				return
+			}
+			t.claudeUsageSeen[hash] = &ClaudeMessage{
+				Hash:       hash,
+				Model:      msgModel,
+				Input:      inTok,
+				Output:     outTok,
+				CacheRead:  readTok,
+				CacheWrite: writeTok,
+			}
+		}
+		t.claudeSawAssistantUsage = true
+		effModel := firstNonEmpty(msgModel, a.Usage.Model, t.meta.Model)
+		addTaskTelemetryTokens(&a.Usage, effModel, inTok, outTok, readTok, writeTok, true)
+	case "result":
+		if t.claudeSawAssistantUsage {
+			return
+		}
+		if isErr, _ := o["is_error"].(bool); isErr {
+			return
+		}
+		if mu := obj(o["modelUsage"]); len(mu) > 0 {
+			names := make([]string, 0, len(mu))
+			for name := range mu {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			first := true
+			for _, name := range names {
+				if name == "<synthetic>" {
+					continue
+				}
+				entry := obj(mu[name])
+				inTok := tokenCount(entry["inputTokens"])
+				outTok := tokenCount(entry["outputTokens"])
+				readTok := tokenCount(entry["cacheReadInputTokens"])
+				writeTok := tokenCount(entry["cacheCreationInputTokens"])
+				effModel := firstNonEmpty(strings.TrimSpace(name), a.Usage.Model, t.meta.Model)
+				addTaskTelemetryTokens(&a.Usage, effModel, inTok, outTok, readTok, writeTok, first)
+				first = false
+			}
+			return
+		}
+		if u := obj(o["usage"]); len(u) > 0 {
+			inTok := tokenCount(u["input_tokens"])
+			outTok := tokenCount(u["output_tokens"])
+			readTok := tokenCount(u["cache_read_input_tokens"])
+			writeTok := tokenCount(u["cache_creation_input_tokens"])
+			effModel := firstNonEmpty(a.Usage.Model, t.meta.Model)
+			addTaskTelemetryTokens(&a.Usage, effModel, inTok, outTok, readTok, writeTok, true)
+		}
 	}
 }
 
@@ -707,6 +836,7 @@ func (t *taskMember) refreshContents(ctx context.Context, id, parent string, det
 			}
 			recordID := taskRecordID(t.meta.Attempts, t.events.offset-int64(len(line)))
 			if t.meta.Engine == "claude" {
+				t.observeClaudeTaskUsage(o, a)
 				if str(o["parent_tool_use_id"]) != "" {
 					return nil
 				}
@@ -811,6 +941,9 @@ func hasEntry(a model.Agent, role, text string) bool {
 func applyCodexExecEvent(a *model.Agent, o object) {
 	at := time.Now().UTC()
 	a.Note(at)
+	if m := strings.TrimSpace(str(o["model"])); m != "" {
+		a.Usage.Model = m
+	}
 	switch str(o["type"]) {
 	case "item.started", "item.completed":
 		item := obj(o["item"])
@@ -870,6 +1003,11 @@ func applyCodexExecEvent(a *model.Agent, o object) {
 		if n, _ := usage["input_tokens"].(float64); n > 0 {
 			out, _ := usage["output_tokens"].(float64)
 			a.Usage.Context, a.Usage.At = int(n+out), at
+		}
+		tok := codexTokensOf(usage).normalized()
+		if tok.Input > 0 || tok.Output > 0 {
+			effModel := firstNonEmpty(strings.TrimSpace(str(o["model"])), a.Usage.Model)
+			addTaskTelemetryTokens(&a.Usage, effModel, tok.uncached(), tok.Output, tok.Read, tok.Write, true)
 		}
 	case "turn.failed":
 		a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "error", Text: str(nested(o["error"], "message"))})

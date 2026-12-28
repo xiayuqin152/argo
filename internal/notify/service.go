@@ -1255,6 +1255,11 @@ func (s *Service) PollTasksOnce() {
 		if task.Origin == providers.TaskOriginSchedule {
 			continue
 		}
+		// Sub-leader delegated descendants (L2/L3, non-empty ParentTaskID) report
+		// to their parent task rather than firing top-level user notifications.
+		if task.ParentTaskID != nil && *task.ParentTaskID != "" {
+			continue
+		}
 		if task.Race != nil {
 			races = append(races, task)
 			if task.Status != providers.TaskFailed && task.Status != providers.TaskCrashed {
