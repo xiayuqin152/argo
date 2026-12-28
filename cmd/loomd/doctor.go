@@ -749,7 +749,7 @@ func doctorCLIsWithCatalog(ctx context.Context, loadCatalog func() doctorCatalog
 		out = append(out, g...)
 	}
 	if cat.err == nil {
-		out = append(out, skillsCheck)
+		out = append(out, skillsCheck, doctorStatusLine(cat.list))
 	} else {
 		out = append(out, doctorCheck{ID: "profiles", Label: "Agent CLI 配置", Status: "error", Detail: cat.err.Error(), Remedy: "修正 " + cat.config + " 的 profiles 后重检"})
 	}

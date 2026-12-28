@@ -235,6 +235,9 @@ func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
 	}
 	s.agents.publish(ev)
 	s.queue.kick(run)
+	if omitProcessImages(r) {
+		v.Process = liteProcess(v.Process)
+	}
 	writeJSON(w, http.StatusOK, v)
 }
 

@@ -47,8 +47,8 @@ test('agent and member API reads forward caller cancellation to the real transpo
   await new Promise(setImmediate);
   assert.equal(requests.length, 2); run.abort(); member.abort(); await Promise.all(checks);
   assert.equal(requests[0].signal.aborted, true); assert.equal(requests[1].signal.aborted, true);
-  assert.equal(requests[0].path, '/api/agents/run?kit=1');
-  assert.equal(requests[1].path, '/api/agents/run/members/task%3Aone');
+  assert.equal(requests[0].path, '/api/agents/run?kit=1&images=0');
+  assert.equal(requests[1].path, '/api/agents/run/members/task%3Aone?images=0');
 });
 
 test('a cancelled pane read does not cancel another reader of the same run', async (t) => {

@@ -7,6 +7,7 @@ import {
   AUTO_RESUME_DEFAULT, resumeRefusal, errorIdentity, memberResumeCard, limitResetText, limitText, dayClock, cacheChip, nextCacheChange, CACHE_COLD_FOR, fallbackText,
   quotaNote, quotaResetAt,
   patrolOf, patrolText, nextPatrolChange, coldSend, nextColdSend, recacheNote, consumptionRows,
+  UNKNOWN_WINDOW_SOURCE, UNKNOWN_WINDOW_NOTE, UNKNOWN_WINDOW_WARN_TOKENS, UNKNOWN_WINDOW_BAD_TOKENS,
 } from '../../js/usage.js';
 import { setUserZone, userZone } from '../../js/time-text.js';
 
@@ -186,6 +187,86 @@ test('over 80% is a warning for context and the 5-hour window', () => {
   assert.equal(usageHead({ context: 172000, window: 200000, percent: 86, level: 1 }).level, 'warn');
   assert.equal(usageMetrics({ limits: [{ kind: 'five_hour', percent: 80 }] }).fiveHourWarn, false);
   assert.equal(usageMetrics({ limits: [{ kind: 'five_hour', percent: 81 }] }).fiveHourWarn, true);
+});
+
+// Unknown window (window=0, percent=-1): the fixed 20万/50万 input thresholds
+// are named as estimates, never dressed up as an unknown percentage or as a
+// window about to run out, and manual compaction stays available.
+test('unknown window: fixed input thresholds are named, never an invented share', () => {
+  assert.equal(UNKNOWN_WINDOW_WARN_TOKENS, 200_000);
+  assert.equal(UNKNOWN_WINDOW_BAD_TOKENS, 500_000);
+  const cases = [
+    [0, '', false],
+    [90_000, '', false],
+    [199_999, '', false],
+    [200_000, 'warn', true],
+    [250_000, 'warn', true],
+    [499_999, 'warn', true],
+    [500_000, 'bad', true],
+    [750_000, 'bad', true],
+  ];
+  for (const [context, level, warn] of cases) {
+    const u = { context, window: 0, percent: -1, level: level === '' ? 0 : level === 'warn' ? 1 : 2 };
+    const m = usageMetrics(u);
+    assert.equal(m.percent, null, `no percentage at ${context}`);
+    assert.equal(m.contextLevel, level, `level at ${context}`);
+    assert.equal(m.contextWarn, warn, `warn at ${context}`);
+    assert.equal(m.contextEstimate, context > 0 || level !== '', `estimate at ${context}`);
+    if (context > 0) {
+      assert.ok(m.contextEstimateLabel.includes(UNKNOWN_WINDOW_SOURCE));
+      assert.ok(m.contextEstimateLabel.includes('20万') && m.contextEstimateLabel.includes('50万'));
+      assert.equal(m.contextEstimateNote, UNKNOWN_WINDOW_NOTE);
+      assert.doesNotMatch(m.contextEstimateNote, /即将耗尽|（\d+%）/);
+      const head = usageHead(u);
+      assert.equal(head.percent, null);
+      assert.equal(head.level, level);
+      assert.match(head.text, /（估算）/);
+      assert.doesNotMatch(head.text, /%|跳/);
+      const tip = usageTooltip(u);
+      assert.ok(tip.includes(`上下文占用：${formatTokens(context)}\n`));
+      assert.ok(tip.includes(`估算口径：${UNKNOWN_WINDOW_NOTE}`));
+      assert.doesNotMatch(tip, /上下文占用：.*\//);
+      assert.doesNotMatch(tip, /（\d+%）|即将耗尽/);
+      const text = usageText(u);
+      assert.ok(text.includes(`上下文占用 ${formatTokens(context)}（${UNKNOWN_WINDOW_NOTE}）`));
+      assert.doesNotMatch(text, /（\d+%）|即将耗尽/);
+    }
+  }
+  // A payload without the server's level still uses the same fixed thresholds.
+  for (const [context, level] of [[199_999, ''], [200_000, 'warn'], [499_999, 'warn'], [500_000, 'bad']]) {
+    assert.equal(usageMetrics({ context, window: 0, percent: -1 }).contextLevel, level, `fallback at ${context}`);
+  }
+  // Manual compaction's gate (contextWarn) stays true on the estimate.
+  assert.equal(usageMetrics({ context: 200_000, window: 0, percent: -1, level: 0 }).contextWarn, true);
+  // With no context yet the old empty state is unchanged.
+  assert.equal(usageMetrics({ window: 0, percent: -1, level: 0 }).contextEstimate, false);
+  assert.equal(usageMetrics({ percent: -1 }).contextWarn, false);
+});
+
+// Known windows keep the exact backend thresholds (over 80%, from 95%),
+// including the rounding edge where 94.9995% displays as 95% and Codex's
+// 12k baseline. Server-supplied levels remain authoritative.
+test('known window: exact 80% / 95% thresholds match the server', () => {
+  for (const [u, level] of [
+    [{ context: 160_000, window: 200_000 }, ''],
+    [{ context: 160_001, window: 200_000, percent: 80 }, 'warn'],
+    [{ context: 189_999, window: 200_000, percent: 95 }, 'warn'], // rounded 95%, exact below 95
+    [{ context: 189_999, window: 200_000, percent: 95, level: 1 }, 'warn'],
+    [{ context: 190_000, window: 200_000 }, 'bad'],
+    [{ context: 190_000, window: 200_000, percent: 95, level: 2 }, 'bad'],
+  ]) assert.equal(usageMetrics(u).contextLevel, level, JSON.stringify(u));
+  for (const [context, window, level] of [
+    [73_898, 475_000, ''],
+    [400_000, 475_000, 'warn'],
+    [452_000, 475_000, 'bad'],
+    [12_000, 12_000, 'bad'],
+  ]) assert.equal(usageMetrics({ source: 'codex', context, window }).contextLevel, level, `codex ${context}/${window}`);
+  const { cases } = JSON.parse(fs.readFileSync(new URL('../../../internal/server/testdata/context-percent.json', import.meta.url), 'utf8'));
+  for (const c of cases) {
+    const want = c.level >= 2 ? 'bad' : c.level > 0 ? 'warn' : '';
+    assert.equal(usageMetrics({ source: c.source, context: c.context, window: c.window }).contextLevel, want, c.name);
+  }
+  assert.equal(usageMetrics({ context: 100_000, window: 0, percent: -1 }).contextLevel, '');
 });
 
 test('elapsed and busy/stuck text', () => {

@@ -31,6 +31,10 @@ type Component struct {
 	// is idle; "" when it cannot (Why says why and how it gets current).
 	Restart string `json:"restart,omitempty"`
 	Why     string `json:"why,omitempty"`
+	// BlockedBy names a dependency component that is not current yet;
+	// BlockedReason says why this component cannot restart until it is.
+	BlockedBy     string `json:"blockedBy,omitempty"`
+	BlockedReason string `json:"blockedReason,omitempty"`
 	// Pending: a restart was asked for and waits for Waiting (what is still
 	// busy); GaveUp: automatic retries stopped after MaxAttempts failures;
 	// Error is the last failed attempt.
@@ -67,6 +71,15 @@ type Restarter struct {
 	// KeepPendingOnSuccess keeps Pending=true after Run returns nil when the
 	// helper replaces serve asynchronously (e.g. supervise _restart-stack).
 	KeepPendingOnSuccess bool
+	// Requires names another source that must be current before this
+	// component may restart. While it is stale Request fails with ErrBlocked
+	// and Tick skips this restart. RequiresWhy explains the order.
+	Requires    string
+	RequiresWhy string
+	// Gate, when set, returns a non-empty reason why this restart cannot
+	// run now (for example an unverifiable supervisor). Request refuses and
+	// Tick skips it; the component row carries BlockedReason.
+	Gate func() string
 }
 
 // Identity tells processes apart by their executable.
@@ -97,6 +110,10 @@ type Board struct {
 	id      Identity
 	self    string // this build, as Build shows it
 
+	// Guard, when set, authorizes POST/DELETE component restarts before
+	// anything is queued or withdrawn. Returning an error refuses with 403.
+	Guard func(context.Context, string) error
+
 	mu         sync.Mutex
 	pending    map[string]*pending
 	running    bool // a Tick is in progress
@@ -104,6 +121,7 @@ type Board struct {
 	activeMode string
 	activeWhy  string
 	cached     []Component // List at the end of the last Tick
+	handoff    *HandoffReport
 	wake       chan struct{}
 }
 
@@ -146,6 +164,50 @@ var ErrUnknown = errors.New("没有这个组件，或它不能无损重启")
 
 // ErrCurrent: the component already runs this build.
 var ErrCurrent = errors.New("这个组件已经是当前版本")
+
+// ErrBlocked: a component this restart depends on is not current yet.
+var ErrBlocked = errors.New("需要先完成依赖组件的重启")
+
+type blockedError struct {
+	By     string
+	Reason string
+}
+
+func (e *blockedError) Error() string { return e.Reason }
+func (e *blockedError) Unwrap() error { return ErrBlocked }
+
+// blocked reports whether s cannot restart now because its dependency is
+// stale or its Gate refuses. by names the dependency source when known.
+func (b *Board) blocked(s Source) (by, reason string, ok bool) {
+	r := s.Restart
+	if r == nil {
+		return "", "", false
+	}
+	if r.Gate != nil {
+		if why := strings.TrimSpace(r.Gate()); why != "" {
+			return r.Requires, why, true
+		}
+	}
+	if r.Requires == "" {
+		return "", "", false
+	}
+	dep := b.source(r.Requires)
+	if dep == nil {
+		return "", "", false
+	}
+	if b.current(*dep) {
+		return "", "", false
+	}
+	why := strings.TrimSpace(r.RequiresWhy)
+	if why == "" {
+		label := dep.Label
+		if label == "" {
+			label = dep.Name
+		}
+		why = fmt.Sprintf("需要先重启%s并确认已是当前版本，再重启%s", label, s.Label)
+	}
+	return dep.Name, why, true
+}
 
 // List describes every running component, stale ones first.
 func (b *Board) List() []Component {
@@ -211,6 +273,9 @@ func (b *Board) List() []Component {
 		} else {
 			c.Build = strings.Join(uniq(stale), "、")
 			c.Restart, c.Why = s.restartModeAndWhy()
+			if by, reason, blocked := b.blocked(s); blocked {
+				c.BlockedBy, c.BlockedReason = by, reason
+			}
 		}
 		if !c.Current {
 			dispatched := false
@@ -256,7 +321,8 @@ func (b *Board) Cached() []Component {
 }
 
 // Request asks for a restart of name once it is idle. It is refused for a
-// component that cannot be restarted or is already current.
+// component that cannot be restarted, is already current or waits for a
+// stale dependency.
 func (b *Board) Request(name string) error {
 	s := b.source(name)
 	if s == nil || s.Restart == nil {
@@ -265,20 +331,35 @@ func (b *Board) Request(name string) error {
 	if b.current(*s) {
 		return ErrCurrent
 	}
+	if by, reason, blocked := b.blocked(*s); blocked {
+		return &blockedError{By: by, Reason: reason}
+	}
 	mode, why := s.restartModeAndWhy()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if p := b.pending[name]; p == nil || p.attempts >= MaxAttempts || (!p.dispatchedAt.IsZero() && time.Since(p.dispatchedAt) >= dispatchGrace) {
+	p := b.pending[name]
+	if p == nil || p.attempts >= MaxAttempts || (!p.dispatchedAt.IsZero() && time.Since(p.dispatchedAt) >= dispatchGrace) {
 		b.pending[name] = &pending{mode: mode, why: why} // a new click after giving up or expired dispatch tries again
+		// Publish the queued report together with the request. A concurrent
+		// Tick or Cancel must never be overwritten by a late notification.
+		if name == "ptyd" && mode == "hot" {
+			b.handoff = &HandoffReport{Status: HandoffQueued, At: time.Now().UTC()}
+		}
 	}
+	b.mu.Unlock()
 	return nil
 }
 
-// Cancel withdraws a requested restart.
+// Cancel withdraws a requested restart until it starts running.
 func (b *Board) Cancel(name string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.pending[name] == nil || b.activeName == name {
+		return
+	}
 	delete(b.pending, name)
+	if name == "ptyd" && b.handoff != nil && b.handoff.Status == HandoffQueued {
+		b.handoff = &HandoffReport{Status: HandoffCanceled, At: time.Now().UTC()}
+	}
 }
 
 // Tick runs the requested restarts whose component is idle now. A restart
@@ -333,16 +414,38 @@ func (b *Board) Tick(ctx context.Context) {
 			b.Cancel(n) // done (or replaced by someone else)
 			continue
 		}
+		if _, _, blocked := b.blocked(*s); blocked {
+			continue // wait until the dependency is confirmed current
+		}
 		if ok, _ := s.Restart.Idle(); !ok {
 			continue
 		}
 		mode, why := s.restartModeAndWhy()
 		b.mu.Lock()
+		// Re-check under the lock: a Cancel during the checks above must win.
+		if p := b.pending[n]; p == nil || p.attempts >= MaxAttempts || !p.dispatchedAt.IsZero() {
+			b.mu.Unlock()
+			continue
+		}
 		b.activeName, b.activeMode, b.activeWhy = n, mode, why
+		tracking := n == "ptyd" && (mode == "hot" || b.handoff != nil && b.handoff.Status == HandoffQueued)
+		if tracking {
+			b.handoff = &HandoffReport{Status: HandoffRunning, At: time.Now().UTC()}
+		}
 		b.mu.Unlock()
 		err := s.Restart.Run(ctx)
 		b.mu.Lock()
 		b.activeName, b.activeMode, b.activeWhy = "", "", ""
+		if tracking && b.handoff != nil {
+			if b.handoff.Status == HandoffRunning {
+				b.handoff = &HandoffReport{Status: HandoffUnknown, At: time.Now().UTC(), Reason: "未收到交接结果"}
+			}
+			// After dispatch the replacement might already be serving.
+			// Do not replay a handoff just because its observation failed.
+			if err != nil && (b.handoff.Status == HandoffUnknown || b.handoff.Status == HandoffPartial) {
+				delete(b.pending, n)
+			}
+		}
 		if p := b.pending[n]; p != nil {
 			if err != nil {
 				p.attempts++

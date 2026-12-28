@@ -41,6 +41,11 @@ function deferred() {
   const promise = new Promise((a, b) => { resolve = a; reject = b; });
   return { promise, resolve, reject };
 }
+function modelStateOf(agent) {
+  return { run: agent.run, terminal: agent.terminal, id: agent.id, engine: agent.engine,
+    profile: agent.profile, state: agent.state, usage: agent.usage || {},
+    modelSelection: agent.modelSelection, defaultModel: agent.defaultModel, effort: agent.effort };
+}
 function element(selector = '', attrs, ...children) {
   if (attrs == null || typeof attrs !== 'object' || attrs.selector) { children.unshift(attrs); attrs = {}; }
   return { selector, attrs, children, dataset: attrs.dataset || {}, textContent: '', value: attrs.value || '', disabled: false,
@@ -55,7 +60,7 @@ function fixture(engine = 'codex') {
   const requests = [], swaps = [], events = [], disposals = [], creations = [], toasts = [], values = new Map();
   const panes = new Map(), termCtx = new Map(), paneTypes = new Map();
   const restartEntered = deferred(), response = deferred(), catalog = deferred(), dialog = deferred();
-  let host = 'host-A', picked = 'explicit-model', phase = 'normal', attempt = 0;
+  let host = 'host-A', picked = 'explicit-model', phase = 'normal', attempt = 0, modelStates = null;
   const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
   const identity = { engine, run: 'run-A', session: 'native-A' };
   const agent = { run: 'run-A', engine, profile: 'Saved profile', state: 'done', usage: { model: 'observed-model' }, modelSelection: 'old-selection' };
@@ -76,7 +81,12 @@ function fixture(engine = 'codex') {
       assert.equal(client, hostClient, 'actual createApi preserves its original host client');
       requests.push({ host: client.hostID, method, url, body });
       if (url === '/api/health') return { capabilities: ['agents.await-viewer'] };
-      if (url === '/api/agents/run-A' && method === 'GET') return agent;
+      if (url === '/api/agents/run-A?images=0' && method === 'GET') return agent;
+      if (url === '/api/agents/run-A/model-state' && method === 'GET') {
+        const state = modelStates?.length ? modelStates.shift() : undefined;
+        return { ...modelStateOf(agent), ...(state ? { state } : {}) };
+      }
+      if (url === '/api/agents/run-A/interrupt' && method === 'POST') return { ok: true };
       if (url.endsWith('/chat/models') && method === 'GET') {
         return phase === 'catalog' ? catalog.promise : {
           engine, managed: true, profile: agent.profile,
@@ -143,6 +153,7 @@ function fixture(engine = 'codex') {
     registerReplacement: () => register(replacement),
     restoreStoredDraft: id => { const c = newChat(id); c.restoreDraft(); return c; },
     host: name => { host = name; }, pick: value => { picked = value; }, phase: value => { phase = value; },
+    modelStates: list => { modelStates = list; },
     context: () => chat.sessionContext(), run: () => chat.changeModel() };
 }
 
@@ -336,7 +347,8 @@ test('a failed explicit model restart can be retried from Chat after the detail 
   f.response.reject(Error('old CLI ended; fixture launch unavailable')); await first;
   assert.equal(f.chat.failedModelSwitch.model,'explicit-model');
   let posts=0;
-  f.chat.api.agent=async()=>{throw Object.assign(Error('no terminal'),{status:404});};
+  const gone=async()=>{throw Object.assign(Error('no terminal'),{status:404});};
+  f.chat.api.agentModelState=gone; f.chat.api.agent=gone;
   f.chat.api.restartAgent=async(run,body)=>{
     posts++; assert.equal(run,'run-A'); assert.equal(body.model,'explicit-model');
     assert.equal(body.target,f.chat.identity); assert.equal(body.force,false);
@@ -354,7 +366,8 @@ for (const boundary of ['no-prior-attempt','different-session','detail-error']) 
     f.response.reject(Error('fixture failed relaunch')); await first;
   }
   if(boundary==='different-session') f.chat.identity={...f.chat.identity,session:'other-native'};
-  f.chat.api.agent=async()=>{throw Object.assign(Error('detail unavailable'),{status:boundary==='detail-error'?500:404});};
+  const fail=async()=>{throw Object.assign(Error('detail unavailable'),{status:boundary==='detail-error'?500:404});};
+  f.chat.api.agentModelState=fail; f.chat.api.agent=fail;
   let posts=0; f.chat.api.restartAgent=async()=>{posts++; throw Error('must not post');};
   await f.run(); assert.equal(posts,0); assert.equal(f.swaps.length,0);
   assert.match(f.chat.notice.textContent,/detail unavailable/);
@@ -537,7 +550,10 @@ async function retryScenario(engine, missingDetail) {
   assert.equal(action?.label, '重试');
   assert.equal(f.chat.sameSession(f.chat.failedModelSwitch.context), true);
   f.agent.state = 'done';
-  if (missingDetail) f.chat.api.agent = async () => { throw Object.assign(Error('no terminal'), { status: 404 }); };
+  if (missingDetail) {
+    const gone = async () => { throw Object.assign(Error('no terminal'), { status: 404 }); };
+    f.chat.api.agentModelState = gone; f.chat.api.agent = gone;
+  }
   await action.run(); // actual toast retry -> changeModel -> picker -> validation
   assert.equal(posts.length, 2);
   assert.equal(posts[1].target, posts[0].target);
@@ -568,7 +584,7 @@ test('model retry: streaming or waiting reached during catalog await opens state
     const f = owned('codex');
     f.phase('catalog');
     const detail = deferred();
-    f.chat.api.agent = () => detail.promise;
+    f.chat.api.agentModelState = () => detail.promise;
     const seenButtons = [];
     f.scope.modal = async options => { seenButtons.push(Array.from(options.buttons, b => b.label)); return null; };
     const choosing = f.run();
@@ -576,7 +592,7 @@ test('model retry: streaming or waiting reached during catalog await opens state
     f.agent.state = state;
     // A real HTTP response is a fresh value; do not mutate an already returned
     // object as a substitute for receiving the newer streaming state.
-    detail.resolve({ ...f.agent });
+    detail.resolve({ ...modelStateOf(f.agent) });
     f.catalog.resolve({ engine: 'codex', managed: true, profile: f.agent.profile, current: {}, canSwitchInPlace: false, canRestartFresh: false, candidates: [], profiles: [] });
     await choosing;
     assert.equal(seenButtons.length, 1);
@@ -658,7 +674,7 @@ test('model retry: a fresh choice supersedes the failure and retires its old Toa
 test('model retry: detail from another launch never prefills the old failure', { timeout: 5000 }, async () => {
   for (const changed of [{ run: 'other-run' }, { engine: 'claude' }, { terminal: 'other-terminal' }]) {
     const f = owned('codex'), action = await failedChoice(f);
-    f.chat.api.agent = async () => ({ ...f.agent, ...changed });
+    f.chat.api.agentModelState = async () => ({ ...modelStateOf(f.agent), ...changed });
     const defaults = [];
     f.scope.modal = async options => { defaults.push(field(options).value); return null; };
     await action.run();
@@ -704,4 +720,36 @@ test('model retry: session or same-ID source rebind retires an in-flight retry',
     assert.equal(f.chat.input.value, 'initial draft');
     assert.equal(f.swaps.length, 0);
   }
+});
+
+test('long-session model open and interrupt wait use only the lightweight model-state route', { timeout: 5000 }, async t => {
+  const f = owned('claude');
+  f.modelStates(['working', 'working', 'done']);
+  f.agent.state = 'done'; // stale bound card must not decide the dialog or idle wait
+  f.scope.modal = async options => {
+    const input = field(options);
+    input.value = 'claude-next';
+    const interrupt = options.buttons.find(b => b.label === '打断并切换');
+    assert.ok(interrupt, 'working Claude offers interrupt-and-switch');
+    return interrupt.onClick();
+  };
+  const switching = f.run();
+  const deadline = Date.now() + 3000;
+  while (!f.requests.some(r => r.method === 'POST' && r.url === '/api/agents/run-A/model')) {
+    assert.ok(Date.now() < deadline, 'model switch never posted after the interrupt wait');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  const gets = f.requests.filter(r => r.method === 'GET');
+  const stateGets = gets.filter(r => r.url === '/api/agents/run-A/model-state');
+  assert.equal(stateGets.length, 3, 'one open read plus two idle polls');
+  assert.equal(gets.some(r => r.url.split('?')[0] === '/api/agents/run-A'), false, 'full detail with process/images is never fetched');
+  assert.ok(gets.some(r => r.url.endsWith('/chat/models')));
+  const posts = f.requests.filter(r => r.method === 'POST');
+  assert.deepEqual(posts.map(r => r.url), ['/api/agents/run-A/interrupt', '/api/agents/run-A/model']);
+  assert.equal(posts[1].body.resume, false);
+  f.response.resolve({ switched: true, model: 'claude-next', message: 'Set model to claude-next' });
+  await switching;
+  assert.match(f.chat.notice.textContent, /已将模型切换为 claude-next/);
+  assert.equal(f.swaps.length, 0);
+  t.diagnostic(JSON.stringify({ gets: gets.map(r => r.url), posts: posts.map(r => r.url) }));
 });

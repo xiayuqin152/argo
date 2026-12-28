@@ -30,7 +30,7 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
+import { agentRows, agentPreview, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
 import { unseenIn, markSeen } from './seen-all.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge } from './lead-badge-model.js';
@@ -53,8 +53,8 @@ import { count } from './perf.js';
 import { errorLine } from './error-model.js';
 import { endReason, earlyEnd } from './end-reason-model.js';
 import { pendingText } from './restore-model.js';
-import { HOOK_FAILURE_TEXT, RESTART_LABEL, hookFailureTitle, saidParts, runningWorkflows, workflowLine } from './agent-insight-model.js';
-import { askText, unmanagedAgents } from './manual-agents.js';
+import { HOOK_FAILURE_TEXT, RESTART_LABEL, hookFailureTitle, runningWorkflows, workflowLine } from './agent-insight-model.js';
+import { unmanagedAgents } from './manual-agents.js';
 import { acknowledgeWaiting } from './agentstate.js';
 import { requirementLine } from './taskflow-model.js';
 import { answerable, answerMenuItems } from './agent-answer.js';
@@ -1107,6 +1107,17 @@ function restoreTreeScroll(saved) {
   }
 }
 
+// patchChildren may keep an existing row element instead of the freshly built
+// one; keep the card's terminal → row map pointing at the mounted element.
+function updateAgentRows(card, placed) {
+  const rows = card?._agentRows;
+  if (!rows) return;
+  for (const r of placed) {
+    const id = r?.dataset?.id;
+    if (typeof id === 'string' && id.startsWith('agent:')) rows.set(id.slice('agent:'.length), r);
+  }
+}
+
 export function render() {
   if (!treeEl) return;
   // Never replace the row under a pressed pointer: the browser would then
@@ -1169,6 +1180,7 @@ export function render() {
   const nextGroups = new Map();
   const nextLineage = new Map();
   const drawnItems = [];
+  const previewSyncs = [];
   let hostRows = 0;
   for (const list of lists) {
     const start = out.length;
@@ -1181,7 +1193,7 @@ export function render() {
     }
     const row = multi ? hostStatusRow(list) : null;
     if (row) { out.push(row); hostRows++; }
-    renderProjects(list, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards });
+    renderProjects(list, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards, previewSyncs });
     if (multi && out.length === start + 1) out.pop();
   }
   lineageCache = nextLineage;
@@ -1244,6 +1256,7 @@ export function render() {
         if (children) {
           const placed = patchChildren(node, children);
           for (let i = 0; i < placed.length; i++) if (children[i] === keep) keep = tabStopRow = placed[i];
+          updateAgentRows(node, placed);
         }
         return node;
       }
@@ -1262,11 +1275,16 @@ export function render() {
         placed[i]._sidebarKey = next[i]._sidebarKey;
         if (next[i] === keep) keep = tabStopRow = placed[i];
       }
+      updateAgentRows(card, placed);
       return card;
     });
     const placedTop = patchChildren(treeEl, stable);
     for (let i = 0; i < placedTop.length; i++) if (stable[i] === keep) keep = tabStopRow = placedTop[i];
     groups = keptGroups(nextGroups, placedTop);
+  }
+  for (const s of previewSyncs) {
+    const rowNode = s.card?._agentRows?.get(s.item.terminalId);
+    if (rowNode?._previewSync) rowNode._previewSync(s.pv);
   }
   scheduleWordTick(drawnItems);
   if (renameFocus) {
@@ -1354,8 +1372,9 @@ function renderPinned({ view, focused, workspaces, layout }, { projectMap, multi
 // The projects of one host with their workspaces. Every host keeps its own
 // expanded projects, workspaces, pinned items and session rows across host
 // switches; opening one on another host moves the page to that host first.
-function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
+function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards, previewSyncs }) {
   const hostID = view.id;
+  const now = Date.now();
   const hostLayout = layout || (focused ? app.projectLayout : null) || { groups: [], pinnedProjects: [], pinnedWorkspaces: [] };
   const pickedOnHost = !!(pickedAgent && sameHostID(pickedAgent.host, hostID));
   const hostCurrentAgent = pickedAgent ? (pickedOnHost ? pickedAgent.id : null) : (focused ? currentAgent : null);
@@ -1574,7 +1593,8 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
         const ind = sidebarRowIndicator(it);
         const tr = rowTrailingSignal({ word: wd, cache: ct, indicator: ind, age: ag });
         const nx = navSigs ? navExtraItemSig(it, ws.id) : null;
-        rowMeta.set(it, { gi, ct, wd, ag, ind, tr, nx });
+        const pv = previewFor(ws, it, hostID, now);
+        rowMeta.set(it, { gi, ct, wd, ag, ind, tr, nx, pv });
         if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
@@ -1597,9 +1617,15 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
     const cached = groupKey !== null && groups.get(groupId);
     if (cached && cached.key === groupKey) {
       if (open) {
-        for (const { ws, items, wsHit, hits } of shown) {
+        const cachedCards = new Map();
+        for (const node of cached.nodes) if (node.dataset?.wsCard) cachedCards.set(node.dataset.wsCard, node);
+        for (const d of shown) {
+          const { ws, items, wsHit, hits } = d;
           if (items.length > 0 && (!collapsed.has(ws.id) || filtering)) {
-            drawnItems.push(...(statusFiltering || (needle && !projectHit && !wsHit) ? hits : items));
+            const visible = statusFiltering || (needle && !projectHit && !wsHit) ? hits : items;
+            drawnItems.push(...visible);
+            const card = cachedCards.get(ws.id);
+            if (card) for (const item of visible) previewSyncs.push({ card, item, ws, hostID, pv: d.rowMeta?.get(item)?.pv });
           }
         }
       }
@@ -1629,7 +1655,10 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       // carried by the mounted card, so removed/hidden cards retain no history.
       if (key !== null && previous?._sidebarKey === key) {
         previous._sidebarGroup = groupId;
-        if (agentOpen) drawnItems.push(...visible);
+        if (agentOpen) {
+          drawnItems.push(...visible);
+          for (const item of visible) previewSyncs.push({ card: previous, item, ws, hostID, pv: rowMeta?.get(item)?.pv });
+        }
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!hostCurrentAgent && visible.some((it) => it.terminalId === hostCurrentAgent);
@@ -1698,12 +1727,15 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       if (focused && ws.id === app.wsId && !filtering) cardRows.push(...sshDropRows(ws));
       const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
       const previousSublists = showDelegates ? new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n])) : null;
+      const builtRows = new Map();
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = (pickedOnHost ? pickedAgent.ws === ws.id : (focused && ws.id === app.wsId)) && item.terminalId === hostCurrentAgent;
         const preview = showDelegates && delegatePreview(item, item.run && tasks.get(item.run), filtering);
         const badge = item.agent?.leader ? preview?.total || 0 : 0;
-        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge, multi ? hostID : null));
+        const rowEl = agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge, multi ? hostID : null);
+        builtRows.set(item.terminalId, rowEl);
+        cardRows.push(rowEl);
         if (!preview) continue;
         const { view, visible, total } = preview;
         const count = badge ? 0 : total;
@@ -1718,9 +1750,14 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
         hostID, wsSigOf(ws), focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
       card._sidebarKey = key;
       card._sidebarGroup = groupId;
+      card._agentRows = builtRows;
       // Some children already belong to the mounted card. Keep them attached
       // until render assigns tab stops and patchChildren places the final list.
       card._sidebarChildren = cardRows;
+      if (agentOpen) {
+        const mounted = previous || card;
+        for (const item of visible) previewSyncs.push({ card: mounted, item, ws, hostID, pv: rowMeta?.get(item)?.pv });
+      }
       out.push(card);
     }
     if (groupKey !== null) nextGroups.set(groupId, { key: groupKey, start: groupStart, end: out.length });
@@ -1817,6 +1854,15 @@ function agentItems(ws, terminals = agentTerminals(), hostID = ws.hostID || acti
   return rows;
 }
 const agentTitle = (item) => rowTitle(item, cliLabel);
+// Preview content is read from this row's own host-bound summary/terminal;
+// a same-id card or terminal stamped with another host yields nothing.
+function previewFor(ws, item, hostID, now = Date.now()) {
+  const card = item?.managed ? item.agent : null;
+  const host = ws?.hostID || hostID || '';
+  const trusted = (!card?.hostID || !host || sameHostID(card.hostID, host))
+    && (!item?.hostID || !host || sameHostID(item.hostID, host));
+  return agentPreview(item, { trusted, now });
+}
 // FT129-03: a waiting row says when its prompt cache goes cold (≤ 5 min).
 const rowCacheText = (item) => item.managed ? cacheSoonText(item.status, item.agent?.usage?.cache?.expiresAt) : '';
 // Only explicit aliases shorten a reported model; unrecognised IDs stay exact.
@@ -1852,8 +1898,6 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const extra = (item.run || item.terminalId) ? navExtras.map((fn) => fn(navExtraArg(item, ws.id))).filter(Boolean) : [];
   // FT68-01: the run's own status hook fails, so the state shown may be stale.
   const hook = managed ? item.agent?.hookFailure : null;
-  // FT97-01: what it said last this turn, in the tooltip only.
-  const said = managed ? saidParts(item.agent?.said, item.status === 'working') : null;
   // Keep workflow progress in the complete row description.
   const run = showDelegates && runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0];
   const bgCount = managed ? (item.agent?.backgroundCommands || 0) : (item.backgroundCommands || 0);
@@ -1873,18 +1917,26 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     item.handed ? handedText(item.agent.handedTo) : '', riskyTip(item.agent?.risky),
     run && workflowLine(run).title, scheduledText(item.scheduled),
     terminalContinueText(item.terminalContinue),
-    managed && asking(item.agent) ? item.agent.endsAsking : '',
     managed && wakeupOf(item.agent) ? stateLabel(item.agent) : '',
     plan && chipLabel(plan), continueChip(item.agent?.continue || liveCard(item.run, hostByWs)?.continue),
     ...extra.map((x) => x.label),
   ].map((x) => typeof x === 'string' ? x : x?.title || x?.textContent).filter(Boolean);
   const status = [item.stateText || '状态未知', word?.text, age && `状态已持续 ${age}`].filter(Boolean).join('，');
-  const aria = [title, tag, engine, model || '模型未知', leadTitle, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
+  const ariaBase = [title, tag, engine, model || '模型未知', leadTitle, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean);
+  const titleBase = [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean);
   const titleNode = h('span.nm.agent-title' + (tag ? '.tagged' : ''),
     parts.type ? h('span.agent-title-field', parts.type) : null,
     parts.type ? h('span.agent-title-sep', ' | ') : null,
     h('span.agent-title-topic', h('span.agent-title-lead', topic.lead), topic.tail ? h('span.agent-title-tail', topic.tail) : null),
     tag ? h('span.agent-title-tag', '· ' + tag) : null);
+  // One-line preview + latest-task hint under the name. Both nodes are always
+  // present but hidden when empty, and sync in place after a cached render so
+  // a new reply/activity never rebuilds rows under the pointer (no height jump).
+  const hintEl = h('span.agent-hint', { hidden: true });
+  const previewTextEl = h('span.agent-preview-text');
+  const previewMetaEl = h('span.agent-preview-meta');
+  const previewEl = h('span.agent-preview', { hidden: true }, previewTextEl, previewMetaEl);
+  const mainNode = h('span.agent-main', titleNode, hintEl, previewEl);
   const timer = item.scheduled?.count ? scheduledChip({
     run: item.run, terminal: item.terminalId, scheduled: item.scheduled, compact: true,
   }, ws.hostID) : null;
@@ -1892,11 +1944,11 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const node = row({
     sig: host ? [host, agentRowSig(ws.id, item)] : agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, host, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' || indicator === 'background' ? ' is-working' : ''),
     selected,
-    label: aria,
-    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    label: ariaBase.join('，'),
+    title: titleBase.join('\n'),
     kids: [statusEl(indicator, { sm: true, label: status }),
       cliLogo(item.profile, item.engine),
-      titleNode,
+      mainNode,
       item.status === 'working' && modelText ? h('span.agent-model', { title: model }, modelText) : null,
       timer,
       trailing && !(timer && trailing.tone === 'age') ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
@@ -1917,6 +1969,55 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     menu: (x, y) => agentMenu(x, y, ws, item, title),
     noMore: true,
   });
+  const syncPreview = (info = {}) => {
+    const hintText = info.hint || '';
+    if (hintText) {
+      if (hintEl.getAttribute('hidden') !== null) hintEl.removeAttribute('hidden');
+      if (hintEl.textContent !== hintText) hintEl.textContent = hintText;
+      const hintTitle = `最近任务：${info.hintFull || hintText}`;
+      if (hintEl.getAttribute('title') !== hintTitle) hintEl.setAttribute('title', hintTitle);
+    } else {
+      if (hintEl.getAttribute('hidden') === null) hintEl.setAttribute('hidden', '');
+      if (hintEl.textContent !== '') hintEl.textContent = '';
+      if (hintEl.getAttribute('title') !== null) hintEl.removeAttribute('title');
+    }
+    const pvText = info.text || '';
+    const pvMeta = info.meta || '';
+    const hasPreview = !!(pvText || pvMeta);
+    if (hasPreview) {
+      if (previewEl.getAttribute('hidden') !== null) previewEl.removeAttribute('hidden');
+    } else if (previewEl.getAttribute('hidden') === null) previewEl.setAttribute('hidden', '');
+    const kind = info.kind || '';
+    if ((previewEl.dataset.kind || '') !== kind) previewEl.dataset.kind = kind;
+    const unread = info.unreadReplies > 0 ? '1' : '0';
+    if ((previewEl.dataset.unread || '') !== unread) previewEl.dataset.unread = unread;
+    if (pvText) {
+      if (previewTextEl.getAttribute('hidden') !== null) previewTextEl.removeAttribute('hidden');
+      if (previewTextEl.textContent !== pvText) previewTextEl.textContent = pvText;
+    } else {
+      if (previewTextEl.getAttribute('hidden') === null) previewTextEl.setAttribute('hidden', '');
+      if (previewTextEl.textContent !== '') previewTextEl.textContent = '';
+    }
+    if (pvMeta) {
+      if (previewMetaEl.getAttribute('hidden') !== null) previewMetaEl.removeAttribute('hidden');
+      if (previewMetaEl.textContent !== pvMeta) previewMetaEl.textContent = pvMeta;
+    } else {
+      if (previewMetaEl.getAttribute('hidden') === null) previewMetaEl.setAttribute('hidden', '');
+      if (previewMetaEl.textContent !== '') previewMetaEl.textContent = '';
+    }
+    const pvTitle = info.full || info.text || info.meta || '';
+    if (pvTitle) {
+      if (previewEl.getAttribute('title') !== pvTitle) previewEl.setAttribute('title', pvTitle);
+    } else if (previewEl.getAttribute('title') !== null) previewEl.removeAttribute('title');
+    const cueAria = [info.hintFull ? `最近任务：${info.hintFull}` : '', info.full || info.text || '', info.meta].filter(Boolean);
+    const label = [...ariaBase, ...cueAria].filter(Boolean).join('，');
+    if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label', label);
+    const tip = [...titleBase, ...cueAria].filter(Boolean).join('\n');
+    if (node.getAttribute('title') !== tip) node.setAttribute('title', tip);
+  };
+  const pv = pre?.pv || previewFor(ws, item, host || ws.hostID || '', Date.now());
+  node._previewSync = syncPreview;
+  syncPreview(pv);
   node._sidebarKey = key;
   return node;
 }

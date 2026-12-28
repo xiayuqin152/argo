@@ -1927,14 +1927,16 @@ function usageBlock(u) {
   const row = (label, value, warn, title) => h('div.ur', h('span.k', label), h('span.v' + (warn ? '.warn' : ''), { title: title || undefined }, value));
   const meter = ctxMeter();
   paintCtxMeter(meter, m.percent, m.contextLevel);
-  const context = m.percent === null ? (m.context || '—') : `${m.context || '?'} / ${m.window || '?'} · ${m.percent}%`;
+  const context = m.percent === null
+    ? (m.context ? `${m.context}${m.contextEstimate ? `（${m.contextEstimateLabel}）` : ''}` : '—')
+    : `${m.context || '?'} / ${m.window || '?'} · ${m.percent}%`;
   const cache = m.cacheHit === null ? '' : `${m.cacheHit}%${m.cacheCold ? ' · 未预热' : ''}${cacheExpiryNote(u)}`;
   const cacheTitle = m.cacheHit === null ? m.missingWhy : u?.cache ? `请求 ${u.cache.requests || 0} 次，未命中 ${u.cache.misses || 0} 次${u.cache.missCause ? '，最近原因：' + u.cache.missCause : ''}${m.cacheNote ? '，' + m.cacheNote : ''}` : '';
   return h('div.dr-usage', { role: 'group', 'aria-label': usageText(u) },
     h('div.sec', '用量'),
     h('div.ug',
       m.model === null ? null : row('模型', m.model),
-      m.percent === null && !m.context ? null : row('上下文', [context, meter], m.contextWarn),
+      m.percent === null && !m.context ? null : row('上下文', [context, meter], m.contextWarn, m.contextEstimateNote || undefined),
       m.compactions ? row('压缩', `${m.compactions} 次`) : null,
       cache ? row('缓存命中', cache, false, cacheTitle) : null,
       m.fiveHour === null ? null : row('5 小时额度', m.fiveHourText, m.fiveHourWarn, m.fiveHourTitle),

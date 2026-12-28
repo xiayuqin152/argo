@@ -128,9 +128,9 @@ try {
           ...(window.__planRun === a.run && window.__agentPlan ? { plan: window.__agentPlan } : {}),
         })));
       }
-      if (method === 'GET' && p.startsWith('/api/agents/')) {
-        const run = decodeURIComponent(p.slice('/api/agents/'.length));
-        if (window.__extraTurns && window.__extraTurns.run === run) {
+      if (method === 'GET' && /^\/api\/terminals\/[^/]+\/user-turns$/.test(p)) {
+        const id = decodeURIComponent(p.split('/')[3]);
+        if (window.__extraTurns && window.__extraTurns.terminal === id) {
           const j = await r.json().catch(() => null);
           if (j) return json({ ...j, userTurns: window.__extraTurns.turns });
         }
@@ -175,7 +175,7 @@ try {
   const pane = `__loom.term.paneOf(${JSON.stringify(otherTerm)})`;
   await until(`!!${pane}?.rail`, 'Agent 栏实例');
   const rail = `${pane}.rail`;
-  await ev(`window.__extraTurns = { run: ${JSON.stringify(agents.find((a) => a.id === otherTerm)?.run)}, turns: [{ nativeId: 'u1', text: '第一条' }, { nativeId: 'u2', text: '第二条' }] }; ${rail}.loadTurns()`);
+  await ev(`window.__extraTurns = { terminal: ${JSON.stringify(otherTerm)}, turns: [{ nativeId: 'u1', text: '第一条' }, { nativeId: 'u2', text: '第二条' }] }; ${rail}.loadTurns()`);
   await until(`${rail}.el.querySelectorAll('.agent-rail-tick').length === 2 && !!${rail}.el.querySelector('.agent-rail-tick')?.offsetParent`, '两条用户消息 tick');
   // The reload puts an earlier message in front, so every index shifts: the
   // click must still go to the message that was pressed (u1), not to whatever

@@ -118,6 +118,8 @@ function createHarness() {
     activeHostID: () => hostID,
     app,
     contextOf: () => null,
+    contextExists: (ws, key) => (ws?.roots || []).some((r) => `root:${r.path}` === key),
+    rootKey: (p) => 'root:' + p,
     beginNavigation: () => { const n = ++navSeq; return () => n === navSeq; },
     modal: async (opts) => { modals.push(opts); return true; },
     toast: (...a) => toasts.push(a),
@@ -145,6 +147,14 @@ function createHarness() {
     resolveTarget: model.resolveTarget,
     agentOptions: model.agentOptions,
     workspaceOptions: model.workspaceOptions,
+    localDateString: model.localDateString,
+    dayStep: model.dayStep,
+    historyAllowed: model.historyAllowed,
+    historyStatus: model.historyStatus,
+    historyNoticeText: model.historyNoticeText,
+    historyOpenSpec: model.historyOpenSpec,
+    collapseNoise: model.collapseNoise,
+    noiseSummary: model.noiseSummary,
   };
 
   const api = vm.runInNewContext(
@@ -367,4 +377,279 @@ test('BUG-21: filter chips toggle aria-pressed/selection dynamically, clear butt
   f.dispatch(presetSel, 'change');
   assert.equal(customWrap.hidden, true);
   assert.equal(overlay.querySelectorAll('input.at-datetime').length, 2);
+});
+
+test('历史会话开关：显式请求 history=1，说明实时窗口范围与部分/旧版状态，类型受限时禁用', async () => {
+  const f = createHarness();
+  f.api.openTimeline();
+  const overlay = f.document.querySelector('#activity-timeline');
+  const scope = overlay.querySelector('.at-scope');
+  const toggle = overlay.querySelector('.at-history-input');
+
+  assert.ok(toggle, '含历史会话控件存在');
+  assert.ok(scope && scope.getAttribute('role') === 'status', '查询范围/状态区域可被读屏播报');
+  assert.equal(f.requests[0].query.history, undefined);
+  f.requests[0].resolve({ items: makeEvents(3), sources: {} });
+  await flush();
+  assert.match(scope.textContent, /实时仅显示每个在列会话最近 100 条提问/);
+  assert.match(scope.textContent, /未读取历史会话/);
+  assert.equal(toggle.disabled, false);
+  assert.equal(toggle.checked, false);
+
+  // 显式勾选 -> 下次请求带 history=1，并展示服务端部分可读原因。
+  toggle.checked = true;
+  f.dispatch(toggle, 'change');
+  f.tick(120);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].query.history, '1');
+  f.requests[1].resolve({ items: makeEvents(3), sources: {}, history: { partial: true, reason: '有 2 个目录不可读' } });
+  await flush();
+  assert.match(scope.textContent, /实时仅显示每个在列会话最近 100 条提问/);
+  assert.match(scope.textContent, /历史会话部分可读 · 有 2 个目录不可读/);
+
+  // 只选「工具调用」不允许读取历史：控件禁用且请求不带 history。
+  const chipByLabel = (label) => [...overlay.querySelectorAll('.at-chip')].find((b) => b.textContent === label);
+  chipByLabel('工具调用').click();
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle.checked, false);
+  f.tick(120);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests[2].query.type, 'tool');
+  assert.equal(f.requests[2].query.history, undefined);
+  f.requests[2].resolve({ items: makeEvents(3), sources: {} });
+  await flush();
+  assert.match(scope.textContent, /当前类型不含「用户消息」/);
+
+  // 加入「用户消息」后恢复可用，保留用户的开启选择并重新带 history=1。
+  chipByLabel('用户消息').click();
+  assert.equal(toggle.disabled, false);
+  assert.equal(toggle.checked, true);
+  f.tick(120);
+  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests[3].query.history, '1');
+  // 旧版服务端不认识 history 参数、响应无 history 对象时明确提示，不假装已含历史。
+  f.requests[3].resolve({ items: makeEvents(3), sources: {} });
+  await flush();
+  assert.match(scope.textContent, /可能不支持「含历史会话」/);
+});
+
+test('按天翻看：本地日期输入、前一天/后一天和本地自然日 RFC3339 区间', async () => {
+  const f = createHarness();
+  f.api.openTimeline();
+  f.requests[0].resolve({ items: [], sources: {} });
+  await flush();
+  const overlay = f.document.querySelector('#activity-timeline');
+  const preset = overlay.querySelectorAll('select.at-select')[0];
+  const dayWrap = overlay.querySelector('.at-day');
+  assert.equal(dayWrap.hidden, true);
+
+  preset.value = 'day';
+  f.dispatch(preset, 'change');
+  assert.equal(dayWrap.hidden, false);
+  f.tick(120);
+  assert.equal(f.requests.length, 2);
+  const from0 = new Date(f.requests[1].query.from);
+  const to0 = new Date(f.requests[1].query.to);
+  assert.equal(from0.getHours(), 0);
+  assert.equal(from0.getMinutes(), 0);
+  assert.match(f.requests[1].query.to, /\.999999999Z$/);
+  assert.equal(to0.getTime() + 1, new Date(from0.getFullYear(), from0.getMonth(), from0.getDate() + 1).getTime());
+  f.requests[1].resolve({ items: [], sources: {} });
+  await flush();
+
+  const dateInput = overlay.querySelector('.at-date');
+  dateInput.value = '2026-12-20';
+  f.dispatch(dateInput, 'change');
+  f.tick(120);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests[2].query.from, new Date(2026, 11, 20, 0, 0, 0, 0).toISOString());
+  assert.equal(f.requests[2].query.to, new Date(2026, 11, 21, 0, 0, 0, -1).toISOString().replace('Z', '999999Z'));
+  f.requests[2].resolve({ items: [], sources: {} });
+  await flush();
+
+  const [prevBtn, nextBtn] = overlay.querySelectorAll('.at-day-nav');
+  nextBtn.click();
+  assert.equal(dateInput.value, '2026-12-21');
+  f.tick(120);
+  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests[3].query.from, new Date(2026, 11, 21, 0, 0, 0, 0).toISOString());
+  f.requests[3].resolve({ items: [], sources: {} });
+  await flush();
+
+  prevBtn.click();
+  assert.equal(dateInput.value, '2026-12-20');
+  f.tick(120);
+  assert.equal(f.requests.length, 5);
+  assert.equal(f.requests[4].query.from, new Date(2026, 11, 20, 0, 0, 0, 0).toISOString());
+});
+
+test('浏览器连接生命周期噪声默认折叠、可展开看原始记录，真实授权和其它操作保持可见', async () => {
+  const f = createHarness();
+  f.api.openTimeline();
+  const base = Date.UTC(2026, 10, 6, 10, 0);
+  const mkNoise = (i, kind) => ({
+    id: `browser/noise-${i}`, at: new Date(base + i * 1000).toISOString(), type: 'browser',
+    ws: '*', run: '', tab: '', kind, agent: '浏览器用户', text: `${kind} 连接生命周期 ${i}`,
+    target: { kind: 'session', ws: '*', run: '', terminal: '' },
+  });
+  const mk = (id, i, extra) => ({
+    id, at: new Date(base + i * 1000).toISOString(), type: 'browser', ws: 'ws-a', run: 'r1',
+    terminal: 't1', agent: 'Agent 1', text: id, target: { kind: 'session', ws: 'ws-a', run: 'r1', terminal: 't1' },
+    ...extra,
+  });
+  const items = [
+    mkNoise(0, 'grant'), mkNoise(1, 'revoke'), mkNoise(2, 'grant'), mkNoise(3, 'revoke'),
+    mk('real-tab-grant', 4, { kind: 'grant', tab: 't1', ws: '*', text: '授权 t1' }),
+    mk('real-open', 5, { kind: 'open', tab: 't2', text: '打开 t2' }),
+    mkNoise(6, 'revoke'),
+    mk('real-run-revoke', 7, { kind: 'revoke', run: 'r9', terminal: 't9', text: '撤销 r9' }),
+  ];
+  f.requests[0].resolve({ items, sources: {} });
+  await flush();
+  const overlay = f.document.querySelector('#activity-timeline');
+  const listEl = overlay.querySelector('.at-body');
+
+  // 默认折叠：可见行只有真实授权/打开/指定 run 撤销 + 2 个折叠组，原始噪声行不在 DOM。
+  assert.equal(listEl.querySelectorAll('.at-row').length, 3);
+  assert.equal(listEl.querySelectorAll('.at-noise-toggle').length, 2);
+  assert.equal(listEl.querySelector('[data-id="browser/noise-0"]'), null);
+  assert.ok(listEl.querySelector('[data-id="real-tab-grant"]'), '指定标签的真实授权可见');
+  assert.ok(listEl.querySelector('[data-id="real-open"]'), '其它浏览器操作可见');
+  assert.ok(listEl.querySelector('[data-id="real-run-revoke"]'), '指定会话的真实撤销可见');
+  const firstToggle = listEl.querySelector('.at-noise-toggle');
+  assert.equal(firstToggle.getAttribute('aria-expanded'), 'false');
+  assert.match(firstToggle.textContent, /浏览器连接 · 4 条（授权 2、撤销 2）/);
+
+  // 展开 -> 原始记录出现，aria-expanded 更新，按钮保持焦点。
+  firstToggle.click();
+  const expandedToggle = listEl.querySelector('.at-noise-toggle');
+  assert.equal(expandedToggle.getAttribute('aria-expanded'), 'true');
+  assert.match(expandedToggle.textContent, /4 条.*收起/);
+  assert.equal(listEl.querySelectorAll('.at-row').length, 7);
+  assert.ok(listEl.querySelector('[data-id="browser/noise-0"]'));
+  assert.ok(listEl.querySelector('[data-id="browser/noise-3"]'));
+  assert.equal(f.document.activeElement, expandedToggle);
+
+  // 收起 -> 恢复折叠且原始记录再次隐藏。
+  listEl.querySelector('.at-noise-toggle').click();
+  assert.equal(listEl.querySelector('.at-noise-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(listEl.querySelectorAll('.at-row').length, 3);
+  assert.equal(listEl.querySelector('[data-id="browser/noise-0"]'), null);
+});
+
+test('折叠噪声不阻止本地分页与服务端更早分页，展开状态在显示更多时保留', async () => {
+  const f = createHarness();
+  f.api.openTimeline();
+  const base = Date.UTC(2026, 10, 6, 9, 0);
+  const items = [];
+  for (let i = 0; i < 150; i++) {
+    items.push({
+      id: `noise-${i}`, at: new Date(base + i * 1000).toISOString(), type: 'browser', ws: '*',
+      run: '', tab: '', kind: i % 2 ? 'revoke' : 'grant', agent: '浏览器用户', text: `生命周期 ${i}`,
+      target: { kind: 'session', ws: '*', run: '', terminal: '' },
+    });
+  }
+  for (let i = 0; i < 300; i++) {
+    items.push({
+      id: `tool-${i}`, at: new Date(base + (150 + i) * 1000).toISOString(), type: 'tool', ws: 'ws-a',
+      run: 'r1', terminal: 't1', agent: 'Agent 1', text: `工具 ${i}`,
+      target: { kind: 'session', ws: 'ws-a', run: 'r1', terminal: 't1' },
+    });
+  }
+  f.requests[0].resolve({ items, nextCursor: 'cur-1', sources: {} });
+  await flush();
+  const overlay = f.document.querySelector('#activity-timeline');
+  const listEl = overlay.querySelector('.at-body');
+  const moreLocal = overlay.querySelector('.at-more-local');
+  const moreRemote = overlay.querySelector('.at-more-remote');
+
+  assert.equal(listEl.querySelectorAll('.at-noise-toggle').length, 1);
+  assert.equal(listEl.querySelectorAll('.at-row').length, 50);
+  assert.equal(moreLocal.hidden, false);
+  assert.equal(moreRemote.hidden, false);
+
+  // 展开折叠组后点「显示更多」：原始记录保留，新增行追加，不重新折叠。
+  listEl.querySelector('.at-noise-toggle').click();
+  assert.equal(listEl.querySelectorAll('.at-row').length, 200);
+  moreLocal.click();
+  assert.equal(listEl.querySelectorAll('.at-noise-toggle').length, 1);
+  assert.equal(listEl.querySelector('.at-noise-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(listEl.querySelectorAll('.at-row').length, 150 + 250);
+  moreLocal.click();
+  assert.equal(moreLocal.hidden, true);
+  assert.equal(listEl.querySelectorAll('.at-row').length, 150 + 300);
+
+  // 服务端更早分页仍可加载，并保留当前 history 参数状态。
+  moreRemote.click();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].query.cursor, 'cur-1');
+  assert.equal(f.requests[1].query.history, undefined);
+  f.requests[1].resolve({ items: [{ id: 'tool-old', at: new Date(base - 5000).toISOString(), type: 'tool', ws: 'ws-a', run: 'r1', terminal: 't1', agent: 'Agent 1', text: '更早工具', target: { kind: 'session', ws: 'ws-a', run: 'r1', terminal: 't1' } }], sources: {} });
+  await flush();
+  assert.ok(listEl.querySelector('[data-id="tool-old"]'));
+  assert.equal(listEl.querySelectorAll('.at-noise-toggle').length, 1);
+});
+
+test('history 目标只读打开并定位 offset，缺 source/主机切换/工作区消失均不触发打开', async () => {
+  const f = createHarness();
+  const opened = [];
+  f.bus.on('session-open', (payload) => {
+    assert.equal(f.api.timelineOpen(), false, '主界面接管导航前应先关闭弹层');
+    opened.push(payload);
+  });
+  f.api.openTimeline();
+  const histAt = new Date(Date.UTC(2026, 10, 6, 10, 0)).toISOString();
+  const hist = {
+    id: 'history-1', at: histAt, type: 'message', ws: 'ws-b', run: '', agent: '历史会话',
+    text: '旧会话里的消息',
+    target: { kind: 'history', ws: 'ws-b', engine: 'claude', session: 'sess-1', source: 'opaque-src', offset: 64 },
+  };
+  f.requests[0].resolve({ items: [hist], sources: {}, history: { partial: false } });
+  await flush();
+  const overlay = f.document.querySelector('#activity-timeline');
+  const row = overlay.querySelector('.at-row[data-id="history-1"]');
+  assert.ok(row);
+  assert.equal(row.disabled, false, '没有 run/terminal 的 history 目标也可点击');
+  assert.match(row.getAttribute('title'), /只读打开历史会话 sess-1/);
+
+  // 主机在请求之后切换：过期结果不可触发打开。
+  f.setHost('host-b');
+  row.click();
+  await flush();
+  assert.equal(opened.length, 0, 'host 已切换时不触发打开');
+  assert.equal(f.api.timelineOpen(), true);
+
+  // 回到原主机点击：复用 session-open 只读路径并携带 offset 定位。
+  f.setHost('host-a');
+  row.click();
+  await flush();
+  assert.equal(opened.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0])), {
+    hostID: 'host-a', ws: 'ws-b', ctx: 'root:/repo-b', query: '',
+    match: { offset: 64, at: histAt },
+    session: { engine: 'claude', id: 'sess-1', source: 'opaque-src', ws: 'ws-b', context: 'root:/repo-b' },
+  });
+  assert.equal(f.api.timelineOpen(), false, '打开历史会话后关闭时间线');
+
+  // 缺 source（旧版服务端数据）：明确提示，不发出 session-open。
+  f.api.openTimeline();
+  const noSource = {
+    ...hist, id: 'history-no-source',
+    target: { kind: 'history', ws: 'ws-b', engine: 'claude', session: 'sess-2' },
+  };
+  f.requests[1].resolve({ items: [noSource, hist], sources: {} });
+  await flush();
+  overlay.querySelector('.at-row[data-id="history-no-source"]').click();
+  await flush();
+  assert.equal(opened.length, 1);
+  assert.equal(f.api.timelineOpen(), true);
+  assert.match(f.toasts.at(-1)[0], /缺少会话来源/);
+
+  // 工作区已不存在：明确提示，不发出 session-open。
+  f.app.workspaces = f.app.workspaces.filter((w) => w.id !== 'ws-b');
+  overlay.querySelector('.at-row[data-id="history-1"]').click();
+  await flush();
+  assert.equal(opened.length, 1);
+  assert.equal(f.api.timelineOpen(), true);
+  assert.match(f.toasts.at(-1)[0], /工作区已经不存在/);
 });

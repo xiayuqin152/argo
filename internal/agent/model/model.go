@@ -290,17 +290,17 @@ type CodexRules struct {
 }
 
 type Runtime struct {
-	LaunchID     string     `json:"launch_id,omitempty"`
-	PID          int        `json:"pid"`
-	ProcessStart string     `json:"process_start_ticks,omitempty"`
+	LaunchID     string `json:"launch_id,omitempty"`
+	PID          int    `json:"pid"`
+	ProcessStart string `json:"process_start_ticks,omitempty"`
 	// TerminalID records the ptyd terminal hosting this wrapper so terminal
 	// scope checks keep enforcing the run's autonomy cap and team identity
 	// even after _agent exits or execs the fallback shell.
 	TerminalID string     `json:"terminal_id,omitempty"`
 	Started    time.Time  `json:"started"`
-	Exited       *time.Time `json:"exited,omitempty"`
-	ExitCode     *int       `json:"exit_code,omitempty"`
-	Error        string     `json:"error,omitempty"`
+	Exited     *time.Time `json:"exited,omitempty"`
+	ExitCode   *int       `json:"exit_code,omitempty"`
+	Error      string     `json:"error,omitempty"`
 	// EndReason is why this launch ended (UD-02), one of the End* values.
 	// The _agent wrapper writes what it can see itself (exit, signal:N, oom,
 	// hangup, ptyd_restart); loomd serve refines a hangup it caused or
@@ -514,7 +514,9 @@ func (e *Entry) SetAnswerRecord(r AnswerRecord) { e.answerRecord = &r }
 
 type Image struct {
 	Type string `json:"type"`
-	Data string `json:"data"`
+	// Data is omitted when a compact process response keeps only image
+	// metadata (type, count and order); the full response still includes it.
+	Data string `json:"data,omitempty"`
 }
 
 // maxEntryText bounds one entry's text.
@@ -2033,16 +2035,21 @@ func AddUserTurn(turns []Entry, e Entry) []Entry {
 		}
 	}
 	e.Owner = &PromptRef{ID: e.NativeID}
-	return appendBounded(turns, e, 100)
+	return appendBounded(turns, e, MaxUserTurns)
 }
 
-const maxEntries = 100
+// MaxEntries bounds the assistant/user entry window each agent keeps; readers
+// that need an exact answer must tell a complete window from a truncated one.
+const MaxEntries = 100
+
+// MaxUserTurns bounds the genuine prompt window each agent keeps.
+const MaxUserTurns = 100
 
 // RetainTurn collects already clipped entries for one requested historical
 // prompt, with the same limits as the live parser.
 func (a *Agent) RetainTurn(entries, steps []Entry) {
 	for _, e := range entries {
-		a.Entries = appendBounded(a.Entries, e, maxEntries)
+		a.Entries = appendBounded(a.Entries, e, MaxEntries)
 	}
 	for _, s := range steps {
 		a.Steps = appendBounded(a.Steps, s, MaxSteps)
@@ -2055,7 +2062,7 @@ func AddEntry(entries []Entry, e Entry) []Entry {
 	if strings.TrimSpace(e.Text) == "" && len(e.Images) == 0 {
 		return entries
 	}
-	return appendBounded(entries, e, maxEntries)
+	return appendBounded(entries, e, MaxEntries)
 }
 
 func clipEntry(e Entry) Entry {

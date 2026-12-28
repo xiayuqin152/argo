@@ -424,6 +424,9 @@ func (s *Server) agentAnswer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v, err := s.nativeAnswer(r.Context(), native.Session)
+		if omitProcessImages(r) {
+			v.Process = liteProcess(v.Process)
+		}
 		writeNativeAnswer(w, v, err)
 		return
 	}
@@ -442,6 +445,9 @@ func (s *Server) agentAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	pick.Prompt = r.URL.Query().Get("prompt")
 	v, err := s.agents.answer(r.Context(), run, pick)
+	if omitProcessImages(r) {
+		v.Process = liteProcess(v.Process)
+	}
 	switch {
 	case errors.Is(err, errTurnMissing):
 		writeError(w, http.StatusNotFound, err)

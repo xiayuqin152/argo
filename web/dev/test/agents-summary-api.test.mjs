@@ -29,8 +29,13 @@ test('frontend agent lists opt in to member summaries; detail reads keep their U
   assert.deepEqual([...list.searchParams], [['ws', 'ws /?&'], ['members', 'summary']]);
   assert.equal(requests[1].path, '/api/agents?members=summary');
   assert.deepEqual(requests.slice(2).map(r => r.path), [
-    '/api/agents/lead%2Fid', '/api/agents/lead%2Fid?kit=1', '/api/agents/lead%2Fid/members/task%3Amember',
+    '/api/agents/lead%2Fid?images=0', '/api/agents/lead%2Fid?kit=1&images=0', '/api/agents/lead%2Fid/members/task%3Amember?images=0',
   ]);
+  await api.agent('lead/id', { images: true });
+  await api.member('lead/id', 'task:member', { images: true });
+  assert.deepEqual(requests.slice(5).map(r => r.path), [
+    '/api/agents/lead%2Fid', '/api/agents/lead%2Fid/members/task%3Amember',
+  ], 'views that display process images can opt into the full payload');
   assert.equal(requests[0].init.signal.aborted, false);
   assert.equal(requests[0].init.headers['X-Test'], 'list');
   controller.abort();

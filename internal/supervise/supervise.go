@@ -177,7 +177,7 @@ type Options struct {
 	// SkipFile, when non-nil, excludes non-state append-only log/lock files
 	// inside Backup roots (such as sessions/*/events.jsonl, *.log, *.lock).
 	SkipFile func(rel, base string) bool
-	Log  *logrotate.Writer // loomd.log: serve's output and the supervisor's own lines
+	Log      *logrotate.Writer // loomd.log: serve's output and the supervisor's own lines
 	// LogOptions are the rotation bounds of Log (for reading its tail).
 	LogOptions logrotate.Options
 	Health     func(ctx context.Context, pid int) error // pid of the child being checked
@@ -1328,7 +1328,7 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 			} else {
 				if last > 0 {
 					if s.o.PTYDConsumeHandoff != nil && s.o.PTYDConsumeHandoff(last) {
-						s.logf("ptyd（pid %d）已完成无损热交接退出，现有终端保持运行", last)
+						s.logf("ptyd（pid %d）已按无损交接退出，终端保留情况由 Argo 服务比对", last)
 					} else {
 						s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，远程上的终端随之结束", last), PID: last})
 					}
@@ -1345,7 +1345,7 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 			replaced := last > 0 && (pid != last || (lastStart != "" && start != "" && start != lastStart))
 			if replaced {
 				if s.o.PTYDConsumeHandoff != nil && s.o.PTYDConsumeHandoff(last) {
-					s.logf("ptyd（pid %d -> %d）已完成无损热重启，现有终端保持运行", last, pid)
+					s.logf("ptyd（pid %d -> %d）已按无损交接重启，终端保留情况由 Argo 服务比对", last, pid)
 				} else {
 					s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，现在运行的是新的 ptyd %d；之前的终端已结束", last, pid), PID: last})
 				}

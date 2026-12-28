@@ -276,7 +276,7 @@ for (const state of ['done', 'error']) test(`a failed ${state} seen write retrac
 test('concurrent state reads retain a successful receipt across a failed write and isolate hosts', async (t) => {
   const old = deferred(), writes = [deferred(), deferred()], card = finished({ state: 'error', errorAt: stateAt });
   let n = 0;
-  setup(t, (url, init) => init.method === 'POST' ? writes[n++].promise : old.promise.then(() => json(String(url).endsWith('/same-run') ? card : [card])));
+  setup(t, (url, init) => init.method === 'POST' ? writes[n++].promise : old.promise.then(() => json(String(url).endsWith('/same-run?images=0') ? card : [card])));
   const list = apiFor(A).agents(), detail = apiFor(A).agent(card.run), remote = apiFor(B).agents();
   const success = markAgentSeen({ ...card }, A), failure = markAgentSeen({ ...card }, A);
   writes[0].resolve(json({}));

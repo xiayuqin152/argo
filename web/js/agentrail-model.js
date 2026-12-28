@@ -452,6 +452,61 @@ export function normalizeUserTurns(list) {
   return out;
 }
 
+// The lightweight /user-turns identity for a terminal pane, managed or manual.
+// Managed runs carry the run id and current native session/source from the
+// terminal view; a manual CLI carries its engine and proven session/source.
+export function turnReadSource(pane) {
+  if (!pane) return null;
+  const run = pane.agent?.run || '';
+  if (run) {
+    return {
+      kind: 'managed',
+      run,
+      engine: pane.agent?.engine || '',
+      session: pane.agent?.session || '',
+      source: pane.agent?.source || '',
+    };
+  }
+  const u = pane.info?.unmanaged;
+  const engine = u?.engine || '';
+  if (!engine) return null;
+  return {
+    kind: 'unmanaged',
+    run: '',
+    engine,
+    session: u?.session?.id || '',
+    source: u?.session?.source || '',
+  };
+}
+
+export function sameTurnSource(a, b) {
+  if (!a || !b) return !a && !b;
+  return a.kind === b.kind && a.run === b.run && a.engine === b.engine
+    && a.session === b.session && a.source === b.source;
+}
+
+export function turnReadQuery(src) {
+  return src && src.session ? { session: src.session } : {};
+}
+
+// A late reply is valid only for the same host/terminal/run/session/source.
+export function turnResponseMatches(src, data) {
+  const id = data?.identity;
+  if (!src || !id?.engine || !id.session || (id.run || '') !== src.run) return false;
+  return (!src.engine || id.engine === src.engine)
+    && (!src.session || id.session === src.session)
+    && (!src.source || data.source === src.source);
+}
+// Keep the identity the server proved for the next conditional read.
+export function adoptTurnSource(src, data) {
+  if (!src) return src;
+  const id = data?.identity && typeof data.identity === 'object' ? data.identity : null;
+  const session = id && typeof id.session === 'string' && id.session ? id.session : src.session;
+  const source = typeof data?.source === 'string' && data.source ? data.source : src.source;
+  if (session === src.session && source === src.source) return src;
+  return { ...src, session, source };
+}
+
 // FT50-01: a prompt Argo typed itself (by: 'argo', from the run's record of
 // automatic writes) is shown as this grey label, never as the user's words.
 // The status codes are the upstream ones automatic resume acts on

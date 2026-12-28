@@ -1012,9 +1012,10 @@ test('Bug #46: turnFor uses apiFor(p.hostID); quoteSelection and quotePath enfor
   const env = {
     cliLabel: (p) => p || 'Claude',
     apiFor: (hostID) => ({
-      agent: async (run) => {
-        apiCalls.push({ hostID, run });
-        return agentGate ? agentGate.promise : { userTurns: [{ nativeId: 't1', prompt: 'hello', at: '' }] };
+      agent: async () => { throw new Error('turnFor must not read full agent detail'); },
+      terminalUserTurns: async (id, query) => {
+        apiCalls.push({ hostID, id, query });
+        return agentGate ? agentGate.promise : { data: { userTurns: [{ nativeId: 't1', prompt: 'hello', at: '' }] } };
       },
     }),
     app: { ui: { ctx: 'ctx-a' } },
@@ -1033,6 +1034,10 @@ test('Bug #46: turnFor uses apiFor(p.hostID); quoteSelection and quotePath enfor
     logicalLines: (buf) => { buf.logicalLinesCalls = (buf.logicalLinesCalls || 0) + 1; return ['hello', 'world']; },
     locateTurns: () => new Map([['t1', 0]]),
     normalizeUserTurns: (u) => u || [],
+    turnReadSource: railModel.turnReadSource,
+    sameTurnSource: railModel.sameTurnSource,
+    turnReadQuery: railModel.turnReadQuery,
+    turnResponseMatches: railModel.turnResponseMatches,
     terminalQuote: quoteModel.terminalQuote,
     turnOf: quoteModel.turnOf,
     pathQuote: quoteModel.pathQuote,
@@ -1052,9 +1057,9 @@ test('Bug #46: turnFor uses apiFor(p.hostID); quoteSelection and quotePath enfor
     const p = { id: 'p1', hostID: 'host-remote', agent: { run: 'run-r' }, term, released: false };
     agentGate = deferred();
     const resP = turnFor(p, term, buf, 1);
-    assert.deepEqual(apiCalls.at(-1), { hostID: 'host-remote', run: 'run-r' }, 'turnFor calls apiFor(p.hostID)');
+    assert.deepEqual(apiCalls.at(-1), { hostID: 'host-remote', id: 'p1', query: {} }, 'turnFor reads light user turns from apiFor(p.hostID)');
     p.released = true;
-    agentGate.resolve({ userTurns: [{ nativeId: 't1', prompt: 'hello' }] });
+    agentGate.resolve({ data: { userTurns: [{ nativeId: 't1', prompt: 'hello' }] } });
     assert.equal(await resP, null, 'released pane aborts before calling logicalLines(buffer)');
     assert.equal(buf.logicalLinesCalls, 0);
     curHost = 'host-a';
@@ -1083,7 +1088,7 @@ test('Bug #46: turnFor uses apiFor(p.hostID); quoteSelection and quotePath enfor
     const toastsBefore = toasts.length;
     const qp = quoteSelection(p);
     curHost = 'host-b'; // switch host mid-flight!
-    agentGate.resolve({ userTurns: [{ nativeId: 't1', prompt: 'hello' }] });
+    agentGate.resolve({ data: { userTurns: [{ nativeId: 't1', prompt: 'hello' }] } });
     assert.equal(await qp, false, 'host switch during turnFor aborts quoteSelection');
     assert.equal(added.length, 0, 'addQuote is not called after host switch');
     assert.equal(toasts.length, toastsBefore, 'no spurious toast after host switch');

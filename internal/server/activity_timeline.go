@@ -58,12 +58,18 @@ const (
 
 // activityTarget 是一条事件点回 Argo 的位置：一个会话终端，或一个文件。
 type activityTarget struct {
-	Kind     string `json:"kind"` // "session" | "file"
+	Kind     string `json:"kind"` // "session" | "file" | "history"
 	WS       string `json:"ws"`
 	Run      string `json:"run,omitempty"`
 	Terminal string `json:"terminal,omitempty"`
 	Path     string `json:"path,omitempty"`
 	Line     int    `json:"line,omitempty"`
+	// History targets point at a managed native session without exposing
+	// filesystem paths: Source is the opaque session-list token.
+	Engine  string `json:"engine,omitempty"`
+	Session string `json:"session,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Offset  *int64 `json:"offset,omitempty"`
 }
 
 // activityEvent 是时间线上的一条事件。
@@ -84,6 +90,10 @@ type activityEvent struct {
 	Epoch    string         `json:"epoch,omitempty"`
 	Tab      string         `json:"tab,omitempty"`
 	Origin   string         `json:"origin,omitempty"`
+
+	// msgNativeID is the native prompt id for deduplicating live card
+	// messages with history-supplemented messages; never serialized.
+	msgNativeID string
 }
 
 // activityCursor 是分页的不透明游标：本页最早一条事件的时间与稳定 ID，
@@ -123,6 +133,7 @@ type activityFilter struct {
 	Limit     int
 	Cursor    activityCursor
 	HasCursor bool
+	History   bool
 }
 
 // clipActivityText 把长文本压成一行摘要，避免一条事件撑爆页面。
@@ -251,14 +262,18 @@ func collectRunEventsFiltered(v teamView, f activityFilter) []activityEvent {
 	// 退回时间+文本指纹，而不是数组下标。
 	if f.wantsType(activityMessage) {
 		for _, t := range v.UserTurns {
-			if !f.inTimeWindow(t.At) {
+			if (f.History && t.By == "argo") || !f.inTimeWindow(t.At) {
 				continue
 			}
 			id := t.NativeID
 			if id == "" {
 				id = keySeq(seen, stableKey("message", t.At.UTC().Format(time.RFC3339Nano), t.Text))
 			}
-			push(v.Run+"/m/"+id, t.At, activityMessage, t.Text)
+			out = append(out, activityEvent{
+				ID: v.Run + "/m/" + id, At: t.At, Type: activityMessage, WS: v.WS, Run: v.Run,
+				Terminal: v.Terminal, Agent: v.Title, Text: clipActivityText(t.Text), Target: sessionTarget,
+				msgNativeID: t.NativeID,
+			})
 		}
 	}
 	// 工具调用：Process 的 steps 块保留每个原生动作的时间与成败；消息块
@@ -439,37 +454,45 @@ func sortActivityEvents(events []activityEvent) {
 	})
 }
 
+// activityEventMatches shares time, query and cursor semantics with the history reader.
+func activityEventMatches(ev activityEvent, f activityFilter, q string) bool {
+	if !f.From.IsZero() && ev.At.Before(f.From) {
+		return false
+	}
+	if !f.To.IsZero() && ev.At.After(f.To) {
+		return false
+	}
+	if f.WS != "" && ev.WS != f.WS {
+		return false
+	}
+	if f.Run != "" && ev.Run != f.Run {
+		return false
+	}
+	if len(f.Types) > 0 && !f.Types[ev.Type] {
+		return false
+	}
+	if q != "" {
+		hay := strings.ToLower(ev.Text + "\n" + ev.Path + "\n" + ev.Agent)
+		if !strings.Contains(hay, q) {
+			return false
+		}
+	}
+	if f.HasCursor {
+		if c := ev.At.UnixNano(); c > f.Cursor.At || c == f.Cursor.At && ev.ID >= f.Cursor.ID {
+			return false
+		}
+	}
+	return true
+}
+
 // filterActivityEvents 应用工作区/运行/类型/关键字/时间窗与游标条件。
 // 关键字匹配摘要、路径与会话标题（小写包含）。
 func filterActivityEvents(events []activityEvent, f activityFilter) []activityEvent {
 	q := strings.ToLower(strings.TrimSpace(f.Query))
 	out := events[:0:0]
 	for _, ev := range events {
-		if !f.From.IsZero() && ev.At.Before(f.From) {
+		if !activityEventMatches(ev, f, q) {
 			continue
-		}
-		if !f.To.IsZero() && ev.At.After(f.To) {
-			continue
-		}
-		if f.WS != "" && ev.WS != f.WS {
-			continue
-		}
-		if f.Run != "" && ev.Run != f.Run {
-			continue
-		}
-		if len(f.Types) > 0 && !f.Types[ev.Type] {
-			continue
-		}
-		if q != "" {
-			hay := strings.ToLower(ev.Text + "\n" + ev.Path + "\n" + ev.Agent)
-			if !strings.Contains(hay, q) {
-				continue
-			}
-		}
-		if f.HasCursor {
-			if c := ev.At.UnixNano(); c > f.Cursor.At || c == f.Cursor.At && ev.ID >= f.Cursor.ID {
-				continue
-			}
 		}
 		out = append(out, ev)
 	}
@@ -508,7 +531,7 @@ func collectUpstreamEvents(records []usagestats.UpstreamGateEvent) []activityEve
 // 数据口径，缺口不靠猜。
 func activitySources() map[string]any {
 	return map[string]any{
-		"message":  "teamView.UserTurns：provider 解析的真实用户提问",
+		"message":  "teamView.UserTurns：provider 解析的真实用户提问；只覆盖当前活动卡片和每个 Agent 最近 100 条，已关闭终端与更早历史用 history=1 从托管原生记录补齐",
 		"tool":     "teamView.Process 的 steps 块：原生 transcript 的最近工具动作",
 		"change":   "teamView.Changes：每个 Agent 记录的文件改动（每 Agent 最多 400 条）",
 		"git":      "teamView.Checkout：reflog 观察到的提交/切分支/重置等（内存，最近 8 条/1 小时）",
@@ -584,8 +607,9 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	filter := activityFilter{
 		From: from, To: to, WS: q.Get("ws"), Run: q.Get("run"), Types: types,
-		Query: q.Get("q"), Limit: limit, Cursor: cursor, HasCursor: q.Get("cursor") != "",
+		Query: q.Get("q"), Limit: limit, Cursor: cursor, HasCursor: q.Get("cursor") != "", History: q.Get("history") == "1",
 	}
+	activeRuns := map[string]bool{}
 
 	wantRun := filter.wantsType(activityMessage) || filter.wantsType(activityTool) || filter.wantsType(activityChange) ||
 		filter.wantsType(activityGit) || filter.wantsType(activityAsk) || filter.wantsType(activityEffect)
@@ -605,6 +629,9 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			fail(w, err)
 			return
+		}
+		for run := range terms {
+			activeRuns[run] = true
 		}
 		wait := time.Now().Add(firstLoadWait)
 		for run, info := range terms {
@@ -651,17 +678,37 @@ func (s *Server) activityTimeline(w http.ResponseWriter, r *http.Request) {
 	if filter.wantsType(activityNotify) && s.NotifyHistory != nil {
 		events = append(events, collectNotifyEvents(s.NotifyHistory(from, to))...)
 	}
+	var historyView *activityHistoryView
+	if filter.History {
+		if filter.wantsType(activityMessage) {
+			historyEvents, view := collectActivityHistory(r.Context(), filter, activeRuns, limit)
+			if r.Context().Err() != nil {
+				return
+			}
+			events = append(events, historyEvents...)
+			historyView = &view
+		} else {
+			historyView = &activityHistoryView{}
+		}
+	}
 	events = filterActivityEvents(events, filter)
+	if filter.History {
+		events = dedupeActivityHistory(events)
+	}
 	sortActivityEvents(events)
 	page, next := pageActivityEvents(events, limit)
 	if page == nil {
 		page = []activityEvent{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"items":      page,
 		"nextCursor": next,
 		"hasMore":    next != "",
 		"window":     map[string]string{"from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339)},
 		"sources":    activitySources(),
-	})
+	}
+	if historyView != nil {
+		resp["history"] = historyView
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

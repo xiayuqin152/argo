@@ -52,11 +52,21 @@ func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 				Why:                  "和 Argo 服务一起重启，页面和 Mac 会断开几秒后自动重连；终端和 Agent 不受影响"}},
 		{Name: "ptyd", Label: "终端守护进程", PIDs: f.ptydPIDs, TransientAbsent: f.ptydTransientAbsent,
 			Restart: &drift.Restarter{Idle: f.ptydIdle, Run: f.restartPTYD, ModeFunc: f.ptydRestartMode,
-				Why: "热交接升级终端守护进程，现有终端与 Agent 会话保持不断连"}},
+				Requires:    "supervise",
+				RequiresWhy: "旧版看护进程不识别无损交接标记，会误报终端已结束；请先重启看护进程并确认已是当前版本，再重启终端守护进程",
+				Gate:        args.ptydRestartGate,
+				Why:         "热交接升级终端守护进程，现有终端与 Agent 会话保持不断连"}},
 		{Name: "agents", Label: "Agent 包装进程", PIDs: liveWrapperPIDs,
 			Why: "包装进程随 Agent 一起运行，不能单独重启；结束这个 Agent 并续接后，它会用新版本启动"},
 	}
-	return drift.New(id, drift.SelfLabel(server.Version, server.Commit), sources...), nil
+	board := drift.New(id, drift.SelfLabel(server.Version, server.Commit), sources...)
+	board.Guard = func(ctx context.Context, _ string) error {
+		if server.IsCLIAgent(ctx) {
+			return errors.New("Agent 不能重启 Argo 组件")
+		}
+		return nil
+	}
+	return board, nil
 }
 
 // supervisorPIDs is the supervisor serve was started by, checked against
@@ -151,25 +161,22 @@ func (f *features) restartPTYD(ctx context.Context) error {
 	s := f.srv.Load()
 	c := f.ptydNoSpawnClient()
 	if s == nil || s.PTY == nil || c == nil {
-		return errors.New("Argo 尚未就绪")
+		err := errors.New("Argo 尚未就绪")
+		f.failHandoff(err)
+		return err
 	}
 	if f.updating.Load() {
-		return errors.New("正在升级 Argo，请稍后重试")
+		err := errors.New("正在升级 Argo，请稍后重试")
+		f.failHandoff(err)
+		return err
 	}
 	hello, err := c.ProbeHelloWithin(ctx, 2*time.Second, 3*time.Second)
 	if err != nil {
+		f.failHandoff(err)
 		return err
 	}
 	if ptyd.HelloSupportsLosslessDetach(hello) {
-		return s.PTY.RestartDetach(ctx, func(_ int, _ []ptyd.Info) error {
-			if f.updating.Load() {
-				return errors.New("正在升级 Argo，已取消终端守护进程热重启")
-			}
-			if s.HasPendingPromotes() {
-				return errors.New("有终端正在切换 Agent 原位托管，请稍后重试")
-			}
-			return nil
-		})
+		return f.restartPTYDLossless(ctx, s, c)
 	}
 	return s.PTY.RestartIfIdle(func(pid int) error {
 		if !isLoomdSubcommand(pid, "ptyd") {
@@ -177,6 +184,93 @@ func (f *features) restartPTYD(ctx context.Context) error {
 		}
 		return syscall.Kill(pid, syscall.SIGTERM)
 	})
+}
+
+// restartPTYDLossless performs the detach-shutdown handoff and compares the
+// real terminal IDs and Agent runs on this host before and after.
+func (f *features) restartPTYDLossless(ctx context.Context, s *server.Server, c *ptyd.Client) error {
+	var before handoffSnapshot
+	var beforeKnown bool
+	var oldPID int
+	err := s.PTY.RestartDetach(ctx, func(pid int, list []ptyd.Info) error {
+		if f.updating.Load() {
+			return errors.New("正在升级 Argo，已取消终端守护进程热重启")
+		}
+		if s.HasPendingPromotes() {
+			return errors.New("有终端正在切换 Agent 原位托管，请稍后重试")
+		}
+		oldPID = pid
+		before = snapshotHandoff(list)
+		beforeKnown = true
+		f.setHandoff(drift.HandoffReport{Status: drift.HandoffRunning})
+		return nil
+	})
+	if err != nil {
+		if !beforeKnown {
+			f.setHandoff(drift.HandoffReport{Status: drift.HandoffFailed, Reason: "未执行无损交接：" + err.Error()})
+			return err
+		}
+		// The handoff may or may not have happened. If the old daemon still
+		// answers, nothing changed; otherwise compare whatever answers now.
+		if _, hello, _, perr := probeHandoffOnce(ctx, c); perr == nil && hello.PID == oldPID {
+			f.setHandoff(drift.HandoffReport{Status: drift.HandoffFailed, Reason: "未完成无损交接：" + err.Error()})
+			return err
+		}
+		afterList, obsErr := observeHandoffAfter(ctx, c, oldPID)
+		if obsErr != nil {
+			f.setHandoff(drift.HandoffReport{
+				Status:          drift.HandoffUnknown,
+				BeforeTerminals: len(before.Terminals),
+				BeforeAgents:    len(before.Agents),
+				Reason:          "交接后无法确认终端列表：" + obsErr.Error(),
+			})
+			return err
+		}
+		after := snapshotHandoff(afterList)
+		keptT, keptA := compareHandoff(before, after)
+		if keptT != len(before.Terminals) || keptA != len(before.Agents) {
+			f.setHandoff(drift.HandoffReport{
+				Status:          drift.HandoffPartial,
+				BeforeTerminals: len(before.Terminals),
+				KeptTerminals:   keptT,
+				BeforeAgents:    len(before.Agents),
+				KeptAgents:      keptA,
+				Reason:          "无损交接命令返回错误：" + err.Error(),
+			})
+		} else {
+			f.setHandoff(drift.HandoffReport{
+				Status:          drift.HandoffUnknown,
+				BeforeTerminals: len(before.Terminals),
+				BeforeAgents:    len(before.Agents),
+				Reason:          "无损交接命令返回错误：" + err.Error(),
+			})
+		}
+		return err
+	}
+	afterList, obsErr := observeHandoffAfter(ctx, c, oldPID)
+	if obsErr != nil {
+		f.setHandoff(drift.HandoffReport{
+			Status:          drift.HandoffUnknown,
+			BeforeTerminals: len(before.Terminals),
+			BeforeAgents:    len(before.Agents),
+			Reason:          "交接后无法确认终端列表：" + obsErr.Error(),
+		})
+		return nil
+	}
+	after := snapshotHandoff(afterList)
+	keptT, keptA := compareHandoff(before, after)
+	status := drift.HandoffPreserved
+	if keptT != len(before.Terminals) || keptA != len(before.Agents) {
+		status = drift.HandoffPartial
+	}
+	f.setHandoff(drift.HandoffReport{
+		Status:          status,
+		BeforeTerminals: len(before.Terminals),
+		KeptTerminals:   keptT,
+		BeforeAgents:    len(before.Agents),
+		KeptAgents:      keptA,
+	})
+	return nil
 }
 
 // stackIdle: nothing would notice serve going away for a few seconds. Agents

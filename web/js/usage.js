@@ -41,6 +41,19 @@ const trimZero = (s) => s.replace(/\.0$/, '');
 export const CODEX_CONTEXT_BASELINE = 12000;
 const CODEX_PERCENT_NOTE = '与 Codex 底栏一致，先扣掉每次都带的约 1.2 万固定内容（系统提示、工具说明）再按窗口算';
 const CLAUDE_PERCENT_NOTE = '与 Claude Code 一致，只算输入侧（含缓存读写），不含本次输出';
+// Unknown window (a Claude wrapper that did not merge Argo's statusLine, or
+// an unmanaged transcript): the backend reports no share (percent -1) and
+// applies fixed input-size thresholds (internal/server/agent_view.go). Name
+// that source and those thresholds instead of inventing a percentage or
+// calling an absolute token count "about to exhaust" a window we do not know.
+// These thresholds also keep manual compaction available without a window.
+export const UNKNOWN_WINDOW_WARN_TOKENS = 200_000;
+export const UNKNOWN_WINDOW_BAD_TOKENS = 500_000;
+export const UNKNOWN_WINDOW_SOURCE = '窗口未知，按上下文大小估算';
+export const UNKNOWN_WINDOW_THRESHOLDS = '20万起提示、50万起警示';
+export const UNKNOWN_WINDOW_LABEL = `${UNKNOWN_WINDOW_SOURCE}：${UNKNOWN_WINDOW_THRESHOLDS}`;
+export const UNKNOWN_WINDOW_NOTE = `${UNKNOWN_WINDOW_LABEL}；固定阈值，不是实际窗口占比`;
+
 export function usagePercent(u) {
   if (!u) return null;
   if (Number.isFinite(u.percent) && u.percent >= 0) return Math.min(100, u.percent);
@@ -248,12 +261,36 @@ function limitPair(limit, now) {
   return { text: reset && limit.percent >= 100 ? title : percent, title };
 }
 
-function contextLevelOf(u, percent) {
-  // The backend compares exactly (level 1 over 80%, 2 from 95%: compaction is
-  // close); a rounded 80% may still be over 80. An older server without a
-  // level gets the same lines from the rounded percentage.
-  return (u?.level >= 2) || (percent !== null && percent >= 95) ? 'bad'
-    : (u?.level > 0) || (percent !== null && percent > 80) ? 'warn' : '';
+function contextState(u, percent) {
+  const hasWindow = Number.isFinite(u?.window) && u.window > 0;
+  if (percent !== null) {
+    // The backend compares exactly (level 1 over 80%, 2 from 95%: compaction
+    // is close); a rounded 80% may still be over 80 and a rounded 95% may
+    // still be below 95. Prefer the backend's level; an older server without
+    // one gets the same exact thresholds from context/window (Codex after its
+    // 12k baseline), then the rounded share as a last resort.
+    if (Number.isFinite(u?.level)) {
+      return { level: u.level >= 2 ? 'bad' : u.level > 0 ? 'warn' : '', estimate: false };
+    }
+    const context = Number.isFinite(u?.context) && u.context > 0 ? u.context : null;
+    const window = hasWindow ? u.window : null;
+    if (context !== null && window !== null) {
+      if (u?.source === 'codex') {
+        if (window <= CODEX_CONTEXT_BASELINE) return { level: 'bad', estimate: false };
+        const effective = window - CODEX_CONTEXT_BASELINE;
+        const used = Math.max(0, context - CODEX_CONTEXT_BASELINE);
+        return { level: used * 100 >= effective * 95 ? 'bad' : used * 100 > effective * 80 ? 'warn' : '', estimate: false };
+      }
+      return { level: context * 100 >= window * 95 ? 'bad' : context * 100 > window * 80 ? 'warn' : '', estimate: false };
+    }
+    return { level: percent >= 95 ? 'bad' : percent > 80 ? 'warn' : '', estimate: false };
+  }
+  if (hasWindow) return { level: '', estimate: false };
+  // Window unknown: the fixed input-size thresholds, never an unknown percent.
+  const context = Number.isFinite(u?.context) && u.context > 0 ? u.context : null;
+  const level = (u?.level >= 2) || (context !== null && context >= UNKNOWN_WINDOW_BAD_TOKENS) ? 'bad'
+    : (u?.level > 0) || (context !== null && context >= UNKNOWN_WINDOW_WARN_TOKENS) ? 'warn' : '';
+  return { level, estimate: context !== null || level !== '' };
 }
 
 const knownCount = (n) => (Number.isFinite(n) && n >= 0 ? n : null);
@@ -266,8 +303,9 @@ export function usageHead(u) {
   const ctx = formatTokens(u?.context);
   const win = formatTokens(u?.window);
   const compactions = u ? knownCount(u.compactions) : null;
-  const level = contextLevelOf(u, percent);
-  const context = ctx ? `${ctx}${win ? ' / ' + win : ''}` : '';
+  const state = contextState(u, percent);
+  const level = state.level;
+  const context = ctx ? `${ctx}${win ? ' / ' + win : state.estimate ? '（估算）' : ''}` : '';
   const parts = [context ? `上下文 ${context}` : '', compactions === null ? '' : `压缩 ${compactions}`].filter(Boolean);
   return { text: parts.join(' · '), known: parts.length > 0, percent, warn: !!level, level };
 }
@@ -287,7 +325,8 @@ export function usageMetrics(u) {
   const tel = u?.telemetry && typeof u.telemetry === 'object' ? u.telemetry : null;
   // Codex fills both from its token_count totals and reports no cache expiry (FT48-01).
   const codex = u?.source === 'codex';
-  const contextLevel = contextLevelOf(u, percent);
+  const state = contextState(u, percent);
+  const contextLevel = state.level;
   return {
     // The current native model as the CLI names it; null when not reported.
     model: typeof u?.model === 'string' && u.model ? u.model : null,
@@ -297,6 +336,10 @@ export function usageMetrics(u) {
     // Why the share can differ from context / window, for the hover; only
     // where the CLI's own figure is reproduced and a share is known.
     contextNote: percent === null ? '' : codex ? CODEX_PERCENT_NOTE : u?.source === 'statusline' ? CLAUDE_PERCENT_NOTE : '',
+    // Unknown-window warnings come from fixed input thresholds, not a share.
+    contextEstimate: state.estimate,
+    contextEstimateLabel: state.estimate ? UNKNOWN_WINDOW_LABEL : '',
+    contextEstimateNote: state.estimate ? UNKNOWN_WINDOW_NOTE : '',
     contextWarn: !!contextLevel,
     contextLevel,
     // Known 0 stays 0; missing/invalid is unknown, not a fabricated 0.
@@ -341,8 +384,14 @@ export function usageText(u) {
   const cache = u?.cache || null;
   const cacheHit = cache && Number.isFinite(cache.hitRatio) && cache.hitRatio >= 0 ? Math.round(cache.hitRatio * 100) : null;
   const fiveHourText = limitText(limitOf(u, 'five_hour'));
+  const state = contextState(u, percent);
+  const occupancy = percent !== null
+    ? `上下文占用 ${context || '—'}/${window || '—'}（${percent}%）`
+    : context
+      ? `上下文占用 ${context}${state.estimate ? `（${UNKNOWN_WINDOW_NOTE}）` : ''}`
+      : '上下文占用 —';
   const parts = [
-    percent !== null ? `上下文占用 ${context || '—'}/${window || '—'}（${percent}%）` : context ? `上下文占用 ${context}` : '上下文占用 —',
+    occupancy,
     `压缩 ${compactions === null ? '—' : compactions} 次`,
     `缓存命中 ${cacheHit === null ? '—' : cacheHit + '%'}`,
     `5 小时额度 ${fiveHourText}`,
@@ -388,6 +437,7 @@ export function usageTooltip(u, now = Date.now()) {
     m.model === null ? null : `模型：${m.model}`,
     `上下文占用：${occupancy}`,
     m.contextNote ? `占比口径：${m.contextNote}` : null,
+    m.contextEstimateNote ? `估算口径：${m.contextEstimateNote}` : null,
     compaction,
     `累计消耗（整个会话，不是当前上下文占用）：${consumed}`,
     ...cached.map((r) => `${r.label}：${r.value}（${r.note}）`),

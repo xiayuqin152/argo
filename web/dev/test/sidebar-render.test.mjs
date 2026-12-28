@@ -750,3 +750,93 @@ test('a host change during folder selection cannot mix either the write or the e
   assert.deepEqual(calls, [['pick', 'original'], ['add', 'original', 'p', '/repo/new'],
     ['focus', 'original', 'w0', '/repo', '/original', '/repo/new']]);
 });
+
+test('Agent rows show one-line reply preview, latestTitle hint, unread replies and waiting time in both sidebar styles', () => {
+  const now = Date.now();
+  const p = page({ workspaces: 1, sessions: 1 });
+  const card = p.app.agentsByWs.get('w0')[0];
+  const long = '第一行\n  第二行 ' + '已完成修复与验证。'.repeat(40);
+  Object.assign(card, {
+    title: '我的自定义名称', latestTitle: '修复 | 账单链路', profile: 'claude', engine: 'claude',
+    state: 'done', unread: true, unreadReplies: 2, reply: long,
+    stateStartedAt: new Date(now - 5 * 60e3).toISOString(), created: new Date(now - 10 * 60e3).toISOString(),
+  });
+  for (const mode of ['terminal', 'session']) {
+    p.app.settings.workspaceMode = mode;
+    p.render();
+    const row = p.row('term-0-0');
+    assert.ok(row, mode);
+    const preview = row.querySelector('.agent-preview');
+    assert.equal(preview.getAttribute('hidden'), null, mode);
+    const text = preview.querySelector('.agent-preview-text').textContent;
+    assert.match(text, /^第一行 第二行 已完成修复与验证/, mode);
+    assert.ok(Array.from(text).length <= 64 && text.endsWith('…'), `${mode}: clipped preview`);
+    assert.ok(preview.getAttribute('title').length > text.length, `${mode}: hover title is longer`);
+    assert.equal(preview.querySelector('.agent-preview-meta').textContent, '2 条新回复 · 等了 5 分钟');
+    assert.equal(preview.dataset.unread, '1');
+    const hint = row.querySelector('.agent-hint');
+    assert.equal(hint.getAttribute('hidden'), null);
+    assert.equal(hint.textContent, '修复 | 账单链路');
+    assert.equal(hint.getAttribute('title'), '最近任务：修复 | 账单链路');
+    assert.equal(row.querySelector('.agent-title').textContent.includes('我的自定义名称'), true, 'custom title stays');
+    assert.match(row.getAttribute('aria-label'), /我的自定义名称/);
+    assert.match(row.getAttribute('aria-label'), /2 条新回复 · 等了 5 分钟/);
+    assert.equal(card.unread, true, 'preview never marks the card seen');
+    assert.equal(card.waitingIDs, undefined);
+  }
+});
+
+test('old cards without preview fields render no blank line, and seen/focus updates refresh previews without rebuilding cached rows', () => {
+  const p = page({ workspaces: 1, sessions: 1 });
+  const card = p.app.agentsByWs.get('w0')[0];
+  Object.assign(card, { state: 'working', unread: false, createdAt: undefined, created: '2026-11-01T00:00:00Z' });
+  delete card.reply; delete card.said; delete card.activity; delete card.latestTitle; delete card.unreadReplies;
+  p.render();
+  let row = p.row('term-0-0');
+  assert.notEqual(row.querySelector('.agent-preview').getAttribute('hidden'), null);
+  assert.notEqual(row.querySelector('.agent-hint').getAttribute('hidden'), null);
+  assert.ok(!row.getAttribute('title').includes('undefined'));
+
+  p.reset();
+  card.activity = '读取账单文件';
+  p.render();
+  row = p.row('term-0-0');
+  assert.equal(p.created, 0, 'activity preview updates in place');
+  assert.equal(p.counts['patch.sidebarGroupKept'], 1);
+  assert.equal(row.querySelector('.agent-preview').getAttribute('hidden'), null);
+  assert.equal(row.querySelector('.agent-preview-text').textContent, '读取账单文件');
+  assert.equal(row.querySelector('.agent-preview').dataset.kind, 'activity');
+
+  // Focus/seen: the reply + unread reply count arrives, then reading clears the
+  // unread cue; the row never mutates the card itself.
+  const doneAt = new Date(Date.now() - 2 * 60e3).toISOString();
+  Object.assign(card, { state: 'done', unread: true, unreadReplies: 2, reply: '本轮回复摘要', latestTitle: '修复 | 账单链路', stateStartedAt: doneAt });
+  p.render();
+  row = p.row('term-0-0');
+  assert.equal(row.querySelector('.agent-preview-text').textContent, '本轮回复摘要');
+  assert.equal(row.querySelector('.agent-preview-meta').textContent, '2 条新回复 · 等了 2 分钟');
+  Object.assign(card, { unread: false });
+  delete card.unreadReplies;
+  p.render();
+  row = p.row('term-0-0');
+  assert.equal(row.querySelector('.agent-preview-text').textContent, '本轮回复摘要');
+  assert.equal(row.querySelector('.agent-preview-meta').textContent, '');
+  assert.equal(row.querySelector('.agent-preview').dataset.unread, '0');
+  assert.equal(card.unread, false);
+});
+
+test('same-id card from another host never leaks its preview into this host sidebar', () => {
+  const p = page({ workspaces: 1, sessions: 1 });
+  const card = p.app.agentsByWs.get('w0')[0];
+  Object.assign(card, {
+    hostID: 'remote-b', state: 'done', unread: true, unreadReplies: 2,
+    reply: '其他主机的秘密回复', latestTitle: '其他主机任务', created: '2026-11-01T00:00:00Z',
+  });
+  p.render();
+  const row = p.row('term-0-0');
+  assert.notEqual(row.querySelector('.agent-preview').getAttribute('hidden'), null);
+  assert.notEqual(row.querySelector('.agent-hint').getAttribute('hidden'), null);
+  assert.equal(row.querySelector('.agent-preview-text').textContent, '');
+  assert.ok(!row.getAttribute('aria-label').includes('其他主机的秘密回复'));
+  assert.ok(!row.getAttribute('title').includes('其他主机的秘密回复'));
+});

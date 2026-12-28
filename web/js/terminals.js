@@ -520,9 +520,12 @@ function usageRows(u) {
   const m = usageMetrics(u);
   const row = (label, value, note, warn, title) => h('div.up-row', h('span.k', note ? [label, h('small', note)] : label), h('span.v' + (warn ? '.warn' : ''), { title }, value));
   const spend = consumptionRows(m);
+  const context = m.percent === null ? (m.context || '—') : `${m.context || '—'} / ${m.window || '—'} · ${m.percent}%`;
+  const contextNote = m.contextEstimate ? m.contextEstimateLabel : '当前上下文窗口';
+  const contextTitle = m.contextEstimate ? m.contextEstimateNote : (m.contextNote || undefined);
   return [
     m.model === null ? null : row('模型', m.model, '原生会话当前模型'),
-    row('上下文占用', m.percent === null ? (m.context || '—') : `${m.context || '—'} / ${m.window || '—'} · ${m.percent}%`, '当前上下文窗口', m.contextWarn, m.contextNote || undefined),
+    row('上下文占用', context, contextNote, m.contextWarn, contextTitle),
     row('压缩', m.compactions === null ? (m.compactionNote ? '统计中' : '—') : `${m.compactions} 次`, '由 CLI 报告的压缩次数', false,
       m.compactions === null && m.compactionNote ? m.compactionNote : undefined),
     // Cumulative counters are their own rows, so the cache reads (the context

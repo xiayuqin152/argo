@@ -20,13 +20,14 @@ import { renderChatMermaidBlock, openCodeZoomModal } from './chat-mermaid.js';
 import { renderMathBlockNode, renderMathInlineNode, tryRenderFencedMathBlock } from './chat-math.js';
 import { chatSourceFile } from './chat-source-links-model.js';
 import { autoLabel } from './agentrail-model.js';
-import { answerable, pathSegments, extractAnswerPathCandidates, processSummary, answerTables, turnCache, locateHit } from './agent-answer-model.js';
+import { answerable, pathSegments, extractAnswerPathCandidates, processSummary, processNeedsImages, answerTables, turnCache, locateHit } from './agent-answer-model.js';
 import { tableView } from './table-view.js';
 import { copyText, copyLater } from './clipboard.js';
 import { findCommitTokens, probeCommits, openCommitMenu, commitHint } from './commit-links.js';
 import { timeNodes } from './time-hints.js';
 import { answerQuote } from './quote-model.js';
 import { chooseQuoteTarget } from './quote-to.js';
+import { messageImages } from './images.js';
 
 export { answerable };
 
@@ -41,7 +42,7 @@ export function checkAnswerSource(src, { allowFloating = false } = {}) {
     throw new Error('主机或工作区已切换，请重新打开回答');
   }
 }
-export async function readAnswer(src, pick = {}) {
+export async function readAnswer(src, pick = {}, { images = false } = {}) {
   checkAnswerSource(src, { allowFloating: true });
   const client = answerApi(src);
   const v = src.session && !src.run?.startsWith('unmanaged:')
@@ -50,8 +51,9 @@ export async function readAnswer(src, pick = {}) {
         engine: src.session.engine,
         ...(src.session.source ? { source: src.session.source } : {}),
         external: src.external ? '1' : undefined,
+        ...(images ? { images: true } : {}),
       })
-    : await client.agentAnswer(src.run, { ...pick, session: src.session?.id });
+    : await client.agentAnswer(src.run, { ...pick, session: src.session?.id, ...(images ? { images: true } : {}) });
   checkAnswerSource(src, { allowFloating: true });
   return v;
 }
@@ -146,6 +148,48 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
       if (button.isConnected) button.replaceChildren(icon('check'), '已记为结论');
     } catch (e) { toastError('记为结论失败：', e); }
   };
+  // Process images are fetched only when the folded process is opened and the
+  // compact read retained metadata without data. The request stays bound to
+  // the modal's pinned host/workspace/session and this exact turn.
+  const answerPick = (view) => {
+    if (view?.prompt?.nativeId) return { prompt: view.prompt.nativeId };
+    if (view?.turn > 0) return { turn: view.turn };
+    return {};
+  };
+  const loadProcessMedia = async (procEl, entry) => {
+    const { view } = entry;
+    const current = () => ctl && cur === entry && procEl.isConnected && procEl.open;
+    if (!current() || procEl.hasAttribute('aria-busy') || !processNeedsImages(view)
+        || !procEl.querySelector('.answer-image-pending')) return;
+    procEl.setAttribute('aria-busy', 'true');
+    try {
+      const full = await readAnswer(pinned, answerPick(view), { images: true });
+      if (!current()) return;
+      const id = view.prompt?.nativeId;
+      const sameTurn = id ? id === full.prompt?.nativeId
+        : view.turn === full.turn && view.turns === full.turns && view.prompt?.at === full.prompt?.at;
+      if (!sameTurn || view.at !== full.at || view.text !== full.text) throw new Error('回答已更新，请重新打开');
+      // Only fill the thumbnails. Preserve the user's selection, search hit,
+      // and disclosure focus, and keep image data out of the turn cache.
+      const updates = [];
+      for (const [i, item] of view.process.entries()) {
+        if (!item.images?.some(img => !img.data)) continue;
+        const fresh = full.process[i];
+        if (!fresh || item.id !== fresh.id || item.at !== fresh.at || item.role !== fresh.role
+            || item.text !== fresh.text || item.images.length !== fresh.images?.length
+            || item.images.some((img, j) => img.type !== fresh.images[j]?.type || !fresh.images[j]?.data)) {
+          throw new Error('过程记录已更新，请重新打开');
+        }
+        const slot = procEl.querySelector(`[data-item="${i}"] .answer-image-pending`);
+        if (slot) updates.push([slot, processImages(fresh.images, entry.link, pinned)]);
+      }
+      for (const [slot, images] of updates) slot.replaceWith(images);
+    } catch (e) {
+      if (current()) toastError('读取过程图片失败，重新展开可重试。', e);
+    } finally {
+      procEl.removeAttribute('aria-busy');
+    }
+  };
   const show = () => {
     const view = cur.view;
     const keepBtn = h('button.btn.answer-keep', {
@@ -162,9 +206,13 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
       h('button.btn.sm', { type: 'button', 'data-nav': 'next', disabled: view.turn >= view.turns, title: '下一轮 (→)', onclick: () => go(view.turn + 1) }, '下一轮')) : null;
     const note = !view.text || view.final ? null
       : view.turn < view.turns ? '这一轮在这段回答之后还有步骤，这是它最后一段回答' : 'Agent 还在继续，这是目前最后一段回答';
+    const entry = cur;
+    const proc = view.process.length ? h('details.answer-process', {
+      ontoggle: () => { if (proc.open) void loadProcessMedia(proc, entry); },
+    }, h('summary', processSummary(view.process)), ...view.process.map((it, i) => processItem(it, cur.link, i, pinned))) : null;
     body.replaceChildren(...[
       h('div.answer-head', promptLine(view.prompt), nav, keepBtn, copy, forward),
-      view.process.length ? h('details.answer-process', h('summary', processSummary(view.process)), ...view.process.map((it, i) => processItem(it, cur.link, i))) : null,
+      proc,
       note ? h('div.answer-note', note) : null,
       view.text ? h('div.answer-body.md', ...renderMarkdown(view.text, cur.link)) : h('p.answer-empty', '这一轮还没有回答')].filter(Boolean));
     const head = ctl?.box.querySelector('header h2');
@@ -404,11 +452,26 @@ async function probePaths(texts, cwd, src, hostID = src.hostID || activeHostID()
   return routes;
 }
 
-function processItem(it, link, i) {
+function processImages(images, link, pinned) {
+  if (!Array.isArray(images) || !images.length) return null;
+  const file = { hostID: link?.hostID || pinned?.hostID, ws: pinned?.ws, ctx: pinned?.ctx, cwd: link?.cwd || '', home: app.home };
+  if (images.every(img => img.data)) {
+    const box = messageImages('', images, file);
+    if (box.childNodes.length) return box;
+    return h('span.answer-image-count', '图片格式不可用');
+  }
+  return h('div.message-images.answer-image-pending', { role: 'group', 'aria-label': `图片 ${images.length} 张` },
+    h('span.answer-image-count', `图片 ${images.length} 张`));
+}
+
+function processItem(it, link, i, pinned = null) {
   if (it.type === 'steps') {
     return h('ul.answer-steps', ...(it.steps || []).map((s) => h('li', { title: s.Text }, h('span.answer-tool', s.Role), ' ', oneLine(s.Text))));
   }
-  return h('div.answer-msg', { dataset: { item: String(i) } }, h('div.answer-role', it.role === 'user' ? '你' : it.label || 'Agent'), h('div.md', ...renderMarkdown(it.text || '', link)));
+  return h('div.answer-msg', { dataset: { item: String(i) } },
+    h('div.answer-role', it.role === 'user' ? '你' : it.label || 'Agent'),
+    h('div.md', ...renderMarkdown(it.text || '', link)),
+    processImages(it.images, link, pinned));
 }
 
 // Feature modules turn spans of plain answer text into links (FT80-02: a

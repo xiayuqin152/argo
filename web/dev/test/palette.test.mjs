@@ -10,7 +10,7 @@ const HOST_A = '00000000-0000-0000-0000-00000000000a';
 const HOST_B = '00000000-0000-0000-0000-00000000000b';
 const noop = () => {};
 
-function createPaletteFixture({ withFragment = true, withHostDirectory = true, workspaces = [], projects = [] } = {}) {
+function createPaletteFixture({ withFragment = true, withHostDirectory = true, workspaces = [], projects = [], recent = [], recentRows = null } = {}) {
   const listeners = new Map();
   const hosts = new Map([[HOST_A, { id: HOST_A, state: 'online' }]]);
   let hostDirectoryCalls = 0;
@@ -97,7 +97,7 @@ function createPaletteFixture({ withFragment = true, withHostDirectory = true, w
     activeSlot: (prefix) => storageSlot(prefix, HOST_A),
     icon: () => '', highlight: (text) => text,
     currentTree: (ws) => contexts.buildTree(ws, { focus: new Set(ws.focus || []) }),
-    floatingTerminalState: () => null, recentTerminals: () => [], recentTerminalRows: () => [],
+    floatingTerminalState: () => null, recentTerminals: () => recent, recentTerminalRows: () => recentRows || [],
     agentTerminals: () => [], currentTerminalId: () => '',
     matchEntry: () => false, deferRender: () => false,
     createImeGuard: () => ({ ownsKeyDown: () => false }), bindImeGuard: noop,
@@ -512,3 +512,38 @@ test('emptyContextState invalidates on workspace-lists, workspace-updated, hosts
   api.closePalette();
 });
 
+
+
+test('recent Agent rows render the one-line preview/meta with a longer hover title and keep plain rows compact', () => {
+  const ws = { id: 'w1', name: 'Main', projectId: 'p1', hostID: HOST_A, focus: [], roots: [], tasks: [] };
+  const preview = {
+    kind: 'reply', text: '本轮回复摘要…', full: '本轮回复摘要的完整更长内容', hint: '修复 | 账单链路',
+    hintFull: '修复 | 账单链路', unreadReplies: 2, wait: '等了 5 分钟', meta: '2 条新回复 · 等了 5 分钟',
+  };
+  const rows = [
+    { hostID: HOST_A, ws: 'w1', group: 'Main', terminal: 't1', context: null, kind: 'agent', title: '自定义会话',
+      pos: [], run: 'r1', status: 'done', stateText: '已完成', cwd: '/repo', preview },
+    { hostID: HOST_A, ws: 'w1', group: 'Main', terminal: 't2', context: null, kind: 'terminal', title: '普通终端',
+      pos: [], run: '', status: null, stateText: '', cwd: '/repo' },
+  ];
+  const f = createPaletteFixture({
+    workspaces: [ws], projects: [{ id: 'p1', name: 'Proj', hostID: HOST_A }],
+    recent: rows.map((r) => ({ hostID: r.hostID, id: r.terminal, ws: r.ws })), recentRows: rows,
+  });
+  f.api.openPalette('contexts', '');
+  const opts = f.getOptions();
+  const agent = opts.find((li) => (li.getAttribute('aria-label') || '').includes('自定义会话'));
+  assert.ok(agent, 'recent agent row renders');
+  const walk = (n) => [n, ...(n.children || []).flatMap((c) => (c && typeof c === 'object' ? walk(c) : []))];
+  const tags = walk(agent).map((n) => n.tag);
+  assert.ok(tags.includes('span.p-preview'), 'preview line present');
+  assert.match(agent.textContent, /本轮回复摘要…/);
+  assert.match(agent.textContent, /2 条新回复 · 等了 5 分钟/);
+  const aria = agent.getAttribute('aria-label');
+  assert.match(aria, /本轮回复摘要的完整更长内容/);
+  assert.match(aria, /最近任务 修复 \| 账单链路/);
+  const plain = opts.find((li) => (li.getAttribute('aria-label') || '').includes('普通终端'));
+  assert.ok(plain);
+  assert.ok(!walk(plain).some((n) => n.tag === 'span.p-preview'), 'old/plain rows do not reserve a blank preview line');
+  f.api.closePalette();
+});

@@ -70,8 +70,10 @@ type disconnectFile struct {
 
 // controlEnd is how the gateway ended a device's control stream.
 type controlEnd struct {
-	reason string
-	at     time.Time
+	reason  string
+	since   time.Time
+	at      time.Time
+	retired time.Time // when a newer stream replaced it; zero if it was the active one
 }
 
 // DisconnectReport is GET /api/gateway/disconnects.
@@ -185,20 +187,23 @@ func (d *disconnects) add(dev Device, m *macDisconnect, now time.Time, window ti
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if end, ok := d.ended[dev.ID]; ok && !end.at.Before(e.At.Add(-window)) {
-		e.Server = end.reason
-		delete(d.ended, dev.ID)
-	}
 	// The Mac repeats a record until a hello carrying it was answered: the
-	// same drop updates its entry.
+	// same drop updates its entry, keeping the server reason it already got.
 	for i := range d.list {
 		if d.list[i].Device == e.Device && d.list[i].MacAt == e.MacAt {
-			if e.Server == "" {
-				e.Server = d.list[i].Server
-			}
+			e.Server = d.list[i].Server
 			d.list = append(d.list[:i], d.list[i+1:]...)
-			break
+			d.list = append(d.list, e)
+			d.saveLocked()
+			return
 		}
+	}
+	// A close the gateway saw before this report belongs to this drop only
+	// when the drop did not happen after that stream was replaced.
+	if end, ok := d.ended[dev.ID]; ok && !end.at.Before(e.At.Add(-window)) &&
+		(end.retired.IsZero() || !e.At.After(end.retired)) {
+		e.Server = end.reason
+		delete(d.ended, dev.ID)
 	}
 	d.list = append(d.list, e)
 	if n := len(d.list); n > MaxDisconnects {
@@ -208,21 +213,37 @@ func (d *disconnects) add(dev Device, m *macDisconnect, now time.Time, window ti
 }
 
 // closed notes that the gateway ended a control stream of device that was
-// up since. A Mac that noticed first may already have reconnected and
-// reported the drop: that entry gets the reason now; otherwise the next
-// report of the device takes it.
-func (d *disconnects) closed(device, reason string, since, at time.Time) {
+// up since (and retired when a newer stream replaced it, if it was). A Mac
+// that noticed first may already have reconnected and reported the drop:
+// the oldest unclaimed drop during the stream's life gets the reason now;
+// otherwise the next report of the device takes it, if the drop falls in
+// that same life (so a late close of an old stream cannot attach to a later
+// drop).
+func (d *disconnects) closed(device, reason string, since, retired, at time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for i := len(d.list) - 1; i >= 0; i-- {
+	until := at
+	if !retired.IsZero() {
+		until = retired
+	}
+	var match *Disconnect
+	for i := range d.list {
 		e := &d.list[i]
-		if e.Device == device && e.Server == "" && !e.At.Before(since) && !e.At.After(at) {
-			e.Server = reason
-			d.saveLocked()
-			return
+		if e.Device == device && e.Server == "" && !e.At.Before(since) && !e.At.After(until) &&
+			(match == nil || e.At.Before(match.At)) {
+			match = e
 		}
 	}
-	d.ended[device] = controlEnd{reason: reason, at: at}
+	if match != nil {
+		match.Server = reason
+		d.saveLocked()
+		return
+	}
+	// A retired stream can finish after its replacement closed. Preserve
+	// the newer cause until the Mac's next report arrives.
+	if prev, ok := d.ended[device]; !ok || !since.Before(prev.since) {
+		d.ended[device] = controlEnd{reason: reason, since: since, at: at, retired: retired}
+	}
 }
 
 // newestFirst returns a copy of the log, most recent drop first.

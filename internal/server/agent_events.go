@@ -24,17 +24,20 @@ import (
 type agentEvent struct {
 	Wakes bool `json:"wakes,omitempty"` // pending terminal messages changed; no working state
 
-	Run          string    `json:"run"`
-	WS           string    `json:"ws"`
-	Revision     string    `json:"revision,omitempty"`
-	State        string    `json:"state,omitempty"`
-	Unread       bool      `json:"unread,omitempty"`
-	Attention    int       `json:"attention,omitempty"`
-	Stuck        bool      `json:"stuck,omitempty"`
-	Compacting   bool      `json:"compacting,omitempty"`
-	CompactingAt time.Time `json:"compactingAt,omitzero"`
-	Removed      bool      `json:"removed,omitempty"`
-	Snapshot     bool      `json:"snapshot,omitempty"`
+	Run      string `json:"run"`
+	WS       string `json:"ws"`
+	Revision string `json:"revision,omitempty"`
+	State    string `json:"state,omitempty"`
+	Unread   bool   `json:"unread,omitempty"`
+	// UnreadReplies is the done-unread card's confirmed unread final reply
+	// count; omitted when read or unconfirmed.
+	UnreadReplies int       `json:"unreadReplies,omitempty"`
+	Attention     int       `json:"attention,omitempty"`
+	Stuck         bool      `json:"stuck,omitempty"`
+	Compacting    bool      `json:"compacting,omitempty"`
+	CompactingAt  time.Time `json:"compactingAt,omitzero"`
+	Removed       bool      `json:"removed,omitempty"`
+	Snapshot      bool      `json:"snapshot,omitempty"`
 	// Title also carries the managed card's resolved title, so title-only
 	// changes publish even when the transcript revision is unchanged.
 	// Terminal/Title/Pinned carry a user rename of a terminal that is not a
@@ -267,7 +270,7 @@ func (e agentEvent) MarshalJSON() ([]byte, error) {
 }
 
 func newAgentEvent(run, ws string, v teamView) agentEvent {
-	ev := agentEvent{Run: run, WS: ws, Revision: v.Revision, Title: v.Title, State: string(v.State), Unread: v.Unread, Attention: v.Attention, Stuck: v.Stuck != nil && v.Stuck.Suspected, Compacting: v.Compacting, CompactingAt: compactingTime(v.Compacting, v.CompactingAt), at: v.StateStartedAt, overlap: overlapKey(v.Overlaps), notices: noticeKey(v.Checkout)}
+	ev := agentEvent{Run: run, WS: ws, Revision: v.Revision, Title: v.Title, State: string(v.State), Unread: v.Unread, UnreadReplies: v.UnreadReplies, Attention: v.Attention, Stuck: v.Stuck != nil && v.Stuck.Suspected, Compacting: v.Compacting, CompactingAt: compactingTime(v.Compacting, v.CompactingAt), at: v.StateStartedAt, overlap: overlapKey(v.Overlaps), notices: noticeKey(v.Checkout)}
 	ev.waitingIDs = strings.Join(v.WaitingIDs, "\x00")
 	if ev.Stuck {
 		ev.stuckAt = v.Stuck.Since
@@ -1408,7 +1411,7 @@ func (h *agentHub) poll(ctx context.Context) {
 				pendingSurvived = nil
 				pendingSurvivedAlive = nil
 			}
-			stale := false               // the listing's ptyd is gone already
+			stale := false // the listing's ptyd is gone already
 			wait := time.Now().Add(firstLoadWait)
 			commitRun := func(run, launch string, info ptyd.Info, v teamView, ev agentEvent) {
 				if ctx.Err() != nil {

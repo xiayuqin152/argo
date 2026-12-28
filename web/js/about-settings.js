@@ -4,7 +4,7 @@ import { h, put, bus } from './util.js';
 import { apiFor } from './api.js';
 import { CAP, hasCap } from './caps.js';
 import { activeHostID, hostDirectory, pageHostID } from './host-client.js';
-import { aboutRows, aboutSummary } from './about-model.js';
+import { aboutRows, aboutSummary, aboutCoordination, aboutHandoff } from './about-model.js';
 import { argoRuntimeCardView, createArgoUpdater, isTransientDisconnectError } from './argo-update-model.js';
 import { errorView } from './error-detail.js';
 import { inNativeShell, post, shellHas, shellInfo, SHELL_CAP } from './bridge.js';
@@ -218,13 +218,13 @@ export function aboutSettings(box, opts = {}) {
       // POST /api/components/supervise/restart returns 202 before the 10s Board.Tick
       // executes _restart-stack. Keep polling while supervise is still pending!
       if (sup && !sup.current && sup.pending && !sup.gaveUp && !sup.waiting && attempt < RECONNECT_MAX_ATTEMPTS) {
-        render(list, { keepNotice: true });
+        render(list, { keepNotice: true, handoff: v?.handoff });
         timer = scheduleTimer(() => waitSupervisorReconnect(seq, attempt + 1), RECONNECT_POLL_MS);
         return;
       }
       reconnectingSupervise = false;
       clearActNotice();
-      render(list);
+      render(list, { handoff: v?.handoff });
     }).catch((e) => {
       if (!stillMounted() || seq !== reqSeq) return;
       if (attempt < RECONNECT_MAX_ATTEMPTS && isTransientDisconnectError(e)) {
@@ -244,7 +244,7 @@ export function aboutSettings(box, opts = {}) {
       if (!stillMounted() || seq !== reqSeq) return;
       reconnectingSupervise = false;
       clearActNotice();
-      render(v?.components);
+      render(v?.components, { handoff: v?.handoff });
     }).catch((e) => {
       if (!stillMounted() || seq !== reqSeq) return;
       if ((supervisePending || reconnectingSupervise) && isTransientDisconnectError(e)) {
@@ -294,7 +294,7 @@ export function aboutSettings(box, opts = {}) {
       supervisePending = true;
       const list = Array.isArray(res?.components) ? res.components : null;
       const sup = list?.find((c) => c.name === 'supervise');
-      if (list) render(list, { keepNotice: !sup || !sup.waiting });
+      if (list) render(list, { keepNotice: !sup || !sup.waiting, handoff: res?.handoff });
       if (!sup || !sup.waiting) {
         startSupervisorReconnect();
         return;
@@ -302,21 +302,35 @@ export function aboutSettings(box, opts = {}) {
       return;
     }
     if (Array.isArray(res?.components)) {
-      render(res.components);
+      render(res.components, { handoff: res?.handoff });
       return;
     }
     load();
   };
 
-  const render = (list, { keepNotice = false } = {}) => {
+  const render = (list, { keepNotice = false, handoff } = {}) => {
     if (!keepNotice) clearActNotice();
-    const rows = aboutRows(list);
+    const running = handoff?.status === 'running';
+    const rows = aboutRows(list).map((r) => running && r.name === 'ptyd' ? { ...r, action: null } : r);
+    const plan = aboutCoordination(rows);
+    const handoffView = aboutHandoff(handoff);
     supervisePending = rows.some((r) => r.name === 'supervise' && r.action === 'cancel');
-    waitingPollNeeded = rows.some((r) => r.action === 'cancel');
-    const fastPollNeeded = rows.some((r) => r.action === 'cancel' && !r.waiting && !r.hasError);
+    waitingPollNeeded = running || handoff?.status === 'queued' || rows.some((r) => r.action === 'cancel');
+    const fastPollNeeded = running || rows.some((r) => r.action === 'cancel' && !r.waiting && !r.hasError);
     put(
       body,
       h('p.settings-desc', aboutSummary(rows)),
+      handoffView
+        ? h('p.about-handoff', {
+          dataset: { kind: handoffView.tone },
+          role: handoffView.tone === 'bad' ? 'alert' : 'status',
+        }, handoffView.text)
+        : null,
+      plan
+        ? h('section.about-steps', { 'aria-label': plan.title },
+          h('p.settings-desc', plan.title),
+          h('ol', ...plan.steps.map((s) => h('li', { dataset: { state: s.state } }, s.text))))
+        : null,
       h('ul.about-list', ...rows.map((r) => h('li.about-row', { dataset: { component: r.name, stale: r.stale ? '1' : '0' } },
         h('div.about-main', h('b', r.title), h('code.about-build', r.build), h('span.about-state', r.state)),
         r.why ? h('small.about-why', r.why) : null,

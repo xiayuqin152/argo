@@ -1,10 +1,15 @@
 // node --test web/dev/test/ - feat/activity-timeline 纯模型规则。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   EVENT_TYPES, TYPE_KEYS, timeWindow, cmpEvents, sortEvents, mergeEvents,
   filterEvents, pageOf, buildQuery, resolveTarget, agentOptions, workspaceOptions,
+  localDateString, dayWindow, dayStep, historyAllowed, historyStatus, historyNoticeText,
+  historyOpenSpec, isLifecycleNoise, noiseSummary, collapseNoise,
 } from '../../js/activity-timeline-model.js';
+
+const MODEL_URL = new URL('../../js/activity-timeline-model.js', import.meta.url).href;
 
 const at = (min) => new Date(Date.UTC(2026, 10, 10, 1, 0, 0) + min * 60000).toISOString();
 const ev = (id, min, extra = {}) => ({
@@ -167,4 +172,144 @@ test('notify 投递记录与其它事件共用过滤与查询', () => {
   assert.deepEqual(filterEvents(items, { types: ['notify'] }), [notify]);
   assert.deepEqual(filterEvents(items, { q: '研发群' }), [notify]);
   assert.deepEqual(buildQuery({ types: ['notify'], ws: 'ws-1' }), { type: 'notify', ws: 'ws-1' });
+});
+
+test('按天时间窗使用本地自然日，跨月/跨年/非法日期安全', () => {
+  const now = new Date(2026, 11, 28, 15, 30, 0);
+  assert.equal(localDateString(now), '2026-12-28');
+  const w = timeWindow('day', now, { day: '2026-12-20' });
+  const from = new Date(w.from), to = new Date(w.to);
+  assert.equal(from.getFullYear(), 2026);
+  assert.equal(from.getMonth(), 11);
+  assert.equal(from.getDate(), 20);
+  assert.equal(from.getHours(), 0);
+  assert.equal(to.getDate(), 21);
+  assert.equal(to.getHours(), 0);
+  // 未指定日期默认今天整日；非法日期返回空 from 让面板跳过请求。
+  const today = timeWindow('day', now, {});
+  assert.equal(new Date(today.from).getDate(), 28);
+  assert.equal(new Date(today.to).getDate(), 29);
+  assert.equal(dayWindow('2026-02-30', now).from, '');
+  assert.deepEqual(dayStep('2026-12-31', 1, now), '2027-01-01');
+  assert.deepEqual(dayStep('2026-03-01', -1, now), '2026-02-28');
+  assert.deepEqual(dayStep('2026-12-20', 5, now), '2026-12-25');
+});
+
+test('按天时间窗在夏令时切换日保持本地零点（23/25 小时）', () => {
+  const script = `
+    import { dayWindow, dayStep } from ${JSON.stringify(MODEL_URL)};
+    const spring = dayWindow('2026-03-08');
+    const fall = dayWindow('2026-11-01');
+    const step = dayStep('2026-03-07', 1);
+    const out = {
+      springHours: (Date.parse(spring.to) - Date.parse(spring.from)) / 3600000,
+      springStart: new Date(spring.from).getHours(),
+      springEnd: new Date(spring.to).getHours(),
+      fallHours: (Date.parse(fall.to) - Date.parse(fall.from)) / 3600000,
+      fallEnd: new Date(fall.to).getHours(),
+      step,
+    };
+    console.log(JSON.stringify(out));
+  `;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, TZ: 'America/New_York' }, encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const out = JSON.parse(run.stdout.trim());
+  assert.equal(out.springHours, 23);
+  assert.equal(out.springStart, 0);
+  assert.equal(out.springEnd, 0);
+  assert.equal(out.fallHours, 25);
+  assert.equal(out.fallEnd, 0);
+  assert.equal(out.step, '2026-03-08');
+});
+
+test('history 查询仅在未限类型或含 message 时显式开启', () => {
+  assert.equal(historyAllowed([]), true);
+  assert.equal(historyAllowed(['message']), true);
+  assert.equal(historyAllowed(['message', 'tool']), true);
+  assert.equal(historyAllowed(new Set(['tool'])), false);
+  assert.equal(historyAllowed(['browser']), false);
+  assert.deepEqual(buildQuery({ history: true }), { history: '1' });
+  assert.equal(buildQuery({ history: true, types: ['message'] }).history, '1');
+  assert.deepEqual(buildQuery({ history: true, types: ['tool'] }), { type: 'tool' });
+  assert.deepEqual(buildQuery({ history: false }), {});
+});
+
+test('history 状态与范围说明覆盖未请求、完整、部分与旧版服务端', () => {
+  const off = historyStatus(false, { partial: true });
+  assert.deepEqual(off, { requested: false, supported: false, partial: false, reason: '', unsupported: false });
+  assert.match(historyNoticeText({ enabled: false, status: off }), /实时仅显示每个在列会话最近 100 条提问.*未读取历史会话/);
+
+  const ok = historyStatus(true, { partial: false });
+  assert.equal(ok.requested, true);
+  assert.equal(ok.supported, true);
+  assert.equal(ok.partial, false);
+  assert.match(historyNoticeText({ enabled: true, status: ok }), /实时仅显示每个在列会话最近 100 条提问.*已包含历史会话/);
+
+  const partial = historyStatus(true, { partial: true, reason: '部分会话目录不可读' });
+  assert.equal(partial.partial, true);
+  assert.match(historyNoticeText({ enabled: true, status: partial }), /部分可读 · 部分会话目录不可读/);
+
+  const old = historyStatus(true, undefined);
+  assert.equal(old.unsupported, true);
+  assert.match(historyNoticeText({ enabled: true, status: old }), /可能不支持「含历史会话」/);
+  assert.match(historyNoticeText({ enabled: false, allowed: false }), /当前类型不含「用户消息」/);
+  assert.match(historyNoticeText({ loading: true }), /读取中…/);
+});
+
+test('resolveTarget 与 historyOpenSpec 解析只读历史目标并明确缺源提示', () => {
+  const hist = ev('history/claude/s1', 5, {
+    type: 'message', ws: 'ws-a',
+    target: { kind: 'history', ws: 'ws-b', engine: 'claude', session: 'sess-1', source: 'opaque-src', offset: 128 },
+  });
+  assert.deepEqual(resolveTarget(hist), {
+    kind: 'history', ws: 'ws-b', engine: 'claude', session: 'sess-1', source: 'opaque-src', offset: 128,
+  });
+  const spec = historyOpenSpec(hist, resolveTarget(hist));
+  assert.deepEqual(spec, {
+    ok: true, ws: 'ws-b',
+    session: { engine: 'claude', id: 'sess-1', source: 'opaque-src' },
+    match: { offset: 128, at: hist.at },
+  });
+  // 无 offset 时不伪造跳转目标；非法负数忽略。
+  const noOffset = ev('h2', 6, { target: { kind: 'history', ws: 'ws-b', engine: 'codex', session: 's2', source: 'src2' } });
+  assert.equal(historyOpenSpec(noOffset, resolveTarget(noOffset)).match, null);
+  const neg = ev('h3', 7, { target: { kind: 'history', ws: 'ws-b', engine: 'codex', session: 's2', source: 'src2', offset: -1 } });
+  assert.equal(resolveTarget(neg).offset, null);
+  // 缺 source（旧版服务端数据）与缺会话标识都给出明确原因。
+  const noSource = ev('h4', 8, { target: { kind: 'history', ws: 'ws-b', engine: 'claude', session: 's3' } });
+  const missing = historyOpenSpec(noSource, resolveTarget(noSource));
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'missing-source');
+  assert.match(missing.message, /缺少会话来源/);
+  const incomplete = historyOpenSpec(noSource, { ws: 'ws-b', engine: '', session: '', source: 'x' });
+  assert.equal(incomplete.reason, 'incomplete');
+});
+
+test('浏览器连接生命周期噪声折叠只针对 ws=* 且无 run/tab 的 grant/revoke', () => {
+  const noiseA = ev('b1', 1, { type: 'browser', ws: '*', run: '', tab: '', kind: 'grant', text: '授权 连接' });
+  const noiseB = ev('b2', 2, { type: 'browser', ws: '*', run: '', kind: 'revoke', text: '撤销授权 连接' });
+  const realTabGrant = ev('b3', 3, { type: 'browser', ws: '*', tab: 't1', kind: 'grant', text: '授权 t1' });
+  const realWsGrant = ev('b4', 4, { type: 'browser', ws: 'ws-1', tab: '', kind: 'grant', text: '授权 ws' });
+  const realRunRevoke = ev('b5', 5, { type: 'browser', ws: '*', run: 'r1', kind: 'revoke', text: '撤销 r1' });
+  const openTab = ev('b6', 6, { type: 'browser', ws: '*', kind: 'open', tab: 't2', text: '打开 t2' });
+  const normal = ev('n1', 7, { type: 'tool', text: '工具' });
+  assert.equal(isLifecycleNoise(noiseA), true);
+  assert.equal(isLifecycleNoise(noiseB), true);
+  for (const evt of [realTabGrant, realWsGrant, realRunRevoke, openTab, normal]) assert.equal(isLifecycleNoise(evt), false);
+
+  const list = [noiseA, noiseB, realTabGrant, realWsGrant, openTab, normal];
+  assert.deepEqual(noiseSummary([noiseA, noiseB]), { count: 2, grant: 1, revoke: 1 });
+  assert.deepEqual(collapseNoise(list, { searching: true }).map(e => e.event), list);
+  const collapsed = collapseNoise(list);
+  assert.deepEqual(collapsed.map((e) => e.kind), ['noise', 'event', 'event', 'event', 'event']);
+  assert.equal(collapsed[0].key, 'noise:b1');
+  assert.deepEqual(collapsed[0].events.map((e) => e.id), ['b1', 'b2']);
+  assert.equal(collapsed[0].expanded, false);
+  const expanded = collapseNoise(list, { expanded: new Set(['noise:b1']) });
+  assert.equal(expanded[0].expanded, true);
+  // 非相邻噪声分开成组，事件顺序不变。
+  const split = collapseNoise([noiseA, realTabGrant, noiseB]);
+  assert.deepEqual(split.map((e) => e.kind), ['noise', 'event', 'noise']);
 });

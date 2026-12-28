@@ -54,7 +54,7 @@ import { tileSidebarMenu } from './tile.js';
 import * as settings from './settings.js';
 import { openSessions, openSessionsPage, launchNativeSession } from './sessions.js';
 import { initStatusbar, sayStatus } from './statusbar.js';
-import { openPalette, setPicker, touchMru, paletteOpen, closePalette, addContextProvider, recentContexts } from './palette.js';
+import { openPalette, setPicker, touchMru, paletteOpen, closePalette, addContextProvider, recentContexts, switcherPreview } from './palette.js';
 import { draftInsert, composerHasFocus } from './delivery.js';
 import { previousContext } from './palette-model.js';
 import { switcherAgentRows, attentionRank } from './switcher-agents.js';
@@ -115,7 +115,7 @@ import './worktreesetup.js'; // v1.43 工作树初始化设置、Agent 启动等
 import './usagestats.js'; // 今日 Token 状态栏与用量面板
 import { checkDigestHint, recheckDigestHint } from './digest.js'; // v1.46 每日回顾：命令面板弹层 + 通知外发设置
 import './term-time-hints.js'; // zoned ISO times: hover hint in the user's zone (FT91-01)
-import { focusAttention, attentionQueue, nextInQueue, jumpOrigin, handledNotice } from './attention.js';
+import { focusAttention, attentionQueue, nextInQueue, unreadQueue, jumpOrigin, handledNotice } from './attention.js';
 import { openSessionView } from './session-view.js';
 import { confirmTerminals, readBootSnapshot, bootSnapshotStats, flushBootSnapshot } from './boot-snapshot.js';
 import { bootSnapshotTerminals } from './boot-snapshot-model.js';
@@ -1398,6 +1398,8 @@ C('activityTimeline', '活动时间线', () => loadTimeline().then((m) => m.togg
   keywords: '时间线 活动 事件 谁先改了文件 浏览器 通知 复盘 timeline activity' });
 C('retireIdleAgents', '退役空闲超过 24 小时的 Agent…', () => sidebar.retireIdleAgents(), undefined, { icon: 'x', category: 'Agent' });
 C('nextAttention', '下一个等你处理的 Agent', () => nextAttention(), 'Mod+Ctrl+J', { icon: 'agents', category: 'Agent' });
+C('nextUnreadAgent', '下一个做完未看的 Agent', () => nextUnreadAgent(), 'Mod+Ctrl+U', { icon: 'agents', category: 'Agent',
+  keywords: '做完未看 已完成 未读 回复 下一个 unread done unseen reply' });
 C('leaveNow', '我先走了…', () => openLeave(), null, { icon: 'clock', category: 'Agent' });
 C('skillsCenter', '技能中心…', () => openSkills(), undefined, { icon: 'files', category: 'Agent', enabled: needCtx, why: '先在侧栏选一个仓库或任务', keywords: '技能 skills 安装 更新 回滚' });
 C('readonlyConsult', '只读多 Agent 会诊…', () => openConsults(), undefined, { icon: 'agents', category: 'Agent', enabled: needCtx, why: '先在侧栏选一个仓库或任务', keywords: '会诊 只读 多 Agent 比较 共识 分歧 consult' });
@@ -1545,16 +1547,22 @@ addContextProvider(({ q, checkTarget, workspaceLabel }) => {
   const workspaceLabels = new Map(app.workspaces.map(ws => [ws.id, workspaceLabel(ws)]));
   return switcherAgentRows({ q, workspaces: app.workspaces, wsId: app.wsId, agentsByWs: app.agentsByWs, terminals: sidebar.agentTerminals(), hostID,
   rank: attentionRank(attentionQueue(app.agentsByWs, app.workspaces, Date.now(), sidebar.agentTerminals())) })
-  .map((r) => ({
-    id: 'terminal:' + JSON.stringify([hostID, r.ws, r.context || null, r.terminal, r.run || null]),
-    group: `${workspaceLabels.get(r.ws)} · Agent 与终端`,
-    check: checkTarget(r.ws, r.context || null, contextRoots(app.workspaces.find(w => w.id === r.ws), r.context), r.terminal, r.run),
-    aria: `${r.title}，${r.kind === 'agent' ? 'Agent' : '终端'}${r.stateText ? '，' + r.stateText : ''}，${workspaceLabels.get(r.ws)}${r.cwd ? '，' + r.cwd : ''}`,
-    render: () => [icon(r.kind === 'agent' ? 'agents' : 'terminal'), h('span.base', highlight(r.title, r.pos)),
-      h('span.dir', { title: r.cwd || undefined }, [r.stateText, r.context ? contextLabel(app.workspaces.find((w) => w.id === r.ws), r.context)?.name : '', r.cwd ? shortCwd(r.cwd) : ''].filter(Boolean).join(' · ')),
-      r.status ? term.statusEl(r.status, { sm: true }) : null],
-    run: () => focusSwitcherTerminal({ ...r, hostID }),
-  }));
+  .map((r) => {
+    const pv = r.preview || null;
+    const extra = [pv?.hintFull ? `最近任务 ${pv.hintFull}` : '', pv?.full || pv?.text || '', pv?.meta || ''].filter(Boolean);
+    return {
+      id: 'terminal:' + JSON.stringify([hostID, r.ws, r.context || null, r.terminal, r.run || null]),
+      group: `${workspaceLabels.get(r.ws)} · Agent 与终端`,
+      check: checkTarget(r.ws, r.context || null, contextRoots(app.workspaces.find(w => w.id === r.ws), r.context), r.terminal, r.run),
+      aria: [`${r.title}，${r.kind === 'agent' ? 'Agent' : '终端'}${r.stateText ? '，' + r.stateText : ''}，${workspaceLabels.get(r.ws)}${r.cwd ? '，' + r.cwd : ''}`, ...extra].join('，'),
+      render: () => [icon(r.kind === 'agent' ? 'agents' : 'terminal'), h('span.p-main',
+        h('span.p-head', h('span.base', highlight(r.title, r.pos)),
+          h('span.dir', { title: r.cwd || undefined }, [r.stateText, r.context ? contextLabel(app.workspaces.find((w) => w.id === r.ws), r.context)?.name : '', r.cwd ? shortCwd(r.cwd) : ''].filter(Boolean).join(' · ')),
+          r.status ? term.statusEl(r.status, { sm: true }) : null),
+        switcherPreview(pv))],
+      run: () => focusSwitcherTerminal({ ...r, hostID }),
+    };
+  });
 });
 // Workers of the current workspace's already loaded teams. Searching only reads
 // summaries; choosing one opens the matching execution in session info.
@@ -1708,6 +1716,33 @@ async function nextAttention() {
   if (!intent()) return false;
   const a = nextInQueue(attentionQueue(app.agentsByWs, app.workspaces, Date.now(), sidebar.agentTerminals()), { current: currentRun(), last: attentionLast });
   attentionLast = a?.run || null;
+  return jumpTo(a, { local: true, intent });
+}
+// 「下一个做完未看的 Agent」 (Mod+Ctrl+U): the done-and-unseen part of the
+// same current-host queue, across this host's workspaces. Unlike ⌃⌘J in a Mac
+// shell it stays on the current host, and it reuses the same jumpTo /
+// focusAttention focus and identity checks; the existing unread/seen state is
+// the only source of truth. Nothing found says so instead of doing nothing.
+const EMPTY_UNREAD = '没有做完未看的 Agent';
+let unreadLast = null, unreadHost = '';
+async function nextUnreadAgent() {
+  const intent = beginNavigation();
+  const hostID = activeHostID();
+  const localWs = app.workspaces.filter((w) => !w.hostID || sameHostID(w.hostID, hostID));
+  const localIds = new Set(localWs.map((w) => w.id));
+  const missing = localWs.filter((w) => !app.agentsByWs.has(w.id));
+  if (missing.length) await Promise.all(missing.map((w) => agents.refreshWs(w.id)));
+  if (!intent() || !sameHostID(hostID, activeHostID())) return false;
+  const local = (item) => !item.hostID || sameHostID(item.hostID, hostID);
+  const byWs = new Map(localWs.map(({ id }) => [id,
+    (app.agentsByWs.get(id) || []).filter(a => local(a) && (!a.ws || a.ws === id)),
+  ]));
+  const terminals = sidebar.agentTerminals().filter(t => local(t) && localIds.has(t.ws));
+  const queue = unreadQueue(attentionQueue(byWs, localWs, Date.now(), terminals));
+  if (unreadHost !== hostID) { unreadHost = hostID; unreadLast = null; }
+  const a = nextInQueue(queue, { current: currentRun(), last: unreadLast });
+  unreadLast = a?.run || null;
+  if (!a) { toast(EMPTY_UNREAD); return true; }
   return jumpTo(a, { local: true, intent });
 }
 const cardOf = (t) => (app.agentsByWs.get(t.ws) || []).find((a) => a.run === t.run && a.terminal === t.terminal) || null;

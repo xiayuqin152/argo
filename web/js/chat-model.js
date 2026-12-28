@@ -45,14 +45,31 @@ function sameManualOwner(card, identity, source) {
     && ['engine', 'session', 'pid', 'start', 'started'].every(key => owner[key] === identity[key]));
 }
 
+// Fresh managed-run state for the model picker and idle wait. New hosts serve
+// the tiny model-state projection so long sessions never download process and
+// its embedded images; an unknown route (404/405/501 on older hosts) falls
+// back to the full detail. Other failures are real and propagate.
+async function readManagedState(chat, run) {
+  const api = chat.api || {};
+  if (typeof api.agentModelState === 'function') {
+    try {
+      return await api.agentModelState(run);
+    } catch (err) {
+      if (![404, 405, 501].includes(err?.status) || typeof api.agent !== 'function') throw err;
+    }
+  }
+  if (typeof api.agent === 'function') return api.agent(run);
+  return null;
+}
+
 async function waitForIdle(chat, current, managedRun, maxMs = 5000) {
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
     if (!current()) return false;
     let cur = null, gone = false;
     if (managedRun) {
-      if (typeof chat.api.agent === 'function') {
-        try { cur = await chat.api.agent(managedRun); }
+      if (typeof chat.api.agentModelState === 'function' || typeof chat.api.agent === 'function') {
+        try { cur = await readManagedState(chat, managedRun); }
         catch (err) { if (err?.status === 404) gone = true; }
       } else {
         cur = app.agents.bound(chat.p.hostID).get(managedRun);
@@ -80,8 +97,9 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
   if (block) { chat.notice.textContent = block; return; }
   const failed = chat.failedModelSwitch;
   let retrying = false;
-  const detailPromise = managedRun && typeof chat.api.agent === 'function'
-    ? chat.api.agent(managedRun).catch(error => {
+  const hasStateAPI = typeof chat.api.agentModelState === 'function' || typeof chat.api.agent === 'function';
+  const detailPromise = managedRun && hasStateAPI
+    ? readManagedState(chat, managedRun).catch(error => {
       // A failed relaunch can leave this run without a terminal/detail endpoint.
       // Retain only the explicit attempt on this exact identity. The server
       // still requires the persisted same-session user_restart verdict.
