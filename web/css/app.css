@@ -2139,6 +2139,8 @@ input[type="checkbox"]:not(.sr-only):not([role="switch"]) { -webkit-appearance: 
 .net-result.ok { color: var(--foreground); }
 .net-result.bad { color: var(--status-bad); }
 .gw-refusals { list-style: none; margin: 6px 0 0; padding: 0; }
+.gw-drop-summary { margin: 8px 0 2px; }
+.gw-drop-summary .hint { margin: 3px 0 0; }
 /* 设置 › 关于 (UD-03): component builds */
 .about-list { list-style: none; margin: 0; padding: 0; }
 .about-page-identity pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -2150,6 +2152,14 @@ input[type="checkbox"]:not(.sr-only):not([role="switch"]) { -webkit-appearance: 
 .about-row:not([data-stale="1"]) .about-state { color: var(--muted-foreground); }
 .about-why { grid-column: 1; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.5; }
 .about-action { grid-column: 2; grid-row: 1 / span 2; }
+.about-handoff { margin: 6px 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--muted-foreground); }
+.about-handoff[data-kind="ok"] { color: var(--foreground); }
+.about-handoff[data-kind="warn"] { color: var(--status-warn); }
+.about-handoff[data-kind="bad"] { color: var(--status-bad); }
+.about-steps { margin: 8px 0 4px; }
+.about-steps ol { margin: 4px 0 0; padding-left: 20px; color: var(--muted-foreground); font-size: var(--fs-sm); line-height: 1.5; }
+.about-steps li[data-state="current"] { color: var(--foreground); font-weight: 600; }
+.about-steps li[data-state="blocked"] { opacity: .7; }
 .gw-ref { padding: 6px 0; border-top: 1px solid var(--border); }
 .gw-ref:first-child { border-top: 0; }
 .gw-ref-head { display: flex; align-items: center; gap: 8px; min-height: 24px; }
@@ -2200,6 +2210,18 @@ input[type="checkbox"]:not(.sr-only):not([role="switch"]) { -webkit-appearance: 
 .palette li .base b { color: var(--foreground); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
 .palette li .dir { flex: 1; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette li .key { flex: none; }
+.palette li:has(> .p-main) { height: auto; min-height: 32px; padding-block: 4px; }
+.palette li .p-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.palette li .p-head { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 22px; }
+.palette li .p-head .base { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette li .p-head .base b { color: var(--foreground); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+.palette li .p-head .dir { flex: 1; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette li .p-preview { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: var(--fs-sm); line-height: 15px; color: var(--muted-foreground); overflow: hidden; }
+.palette li .p-preview-hint { flex: 0 1 auto; min-width: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette li .p-preview-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette li .p-preview-meta { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.palette li .p-preview-meta[data-unread="1"] { color: var(--nav-unread); font-weight: 600; }
+.palette li .p-preview[data-kind="ask"] .p-preview-text { color: var(--status-warn); }
 .palette li.none { color: var(--muted-foreground); cursor: default; }
 /* A command that cannot run right now: listed dimmed; its one-line reason
    shows under the list while it is selected (no dialog). */

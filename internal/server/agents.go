@@ -83,8 +83,8 @@ type agentRun struct {
 	// workingAt keeps, per ptyd pid, whether a working turn was seen. A
 	// restart notification reads the old pid's entry; a reader that observed
 	// the run through the new pid must not erase what the old daemon showed.
-	workingAt      map[int]bool
-	termsAt        map[int]map[string]bool
+	workingAt map[int]bool
+	termsAt   map[int]map[string]bool
 	// A restore can beat the poll to a daemon restart. Only the restart
 	// check may consult the previous launch, never a live terminal probe.
 	priorWorkingAt map[int]bool
@@ -975,6 +975,7 @@ func (h *agentHub) teamForDigest(m model.Manifest, now time.Time) (teamView, err
 		} else if v.Attention == state.AttentionStuck && (v.Stuck == nil || !v.Stuck.Suspected) {
 			v.Attention = state.Attention(v.State, v.Unread, v.StateStartedAt, now)
 		}
+		v.UnreadReplies = unreadReplyCount(manifest, snap, v, track.SeenAt, track.ResetAt)
 		return v
 	}
 
@@ -1810,6 +1811,7 @@ retry:
 		v = withBrowserAsks(v, run, h.s.BrowserAsks(run))
 	}
 	res := e.waitingView(v)
+	res.UnreadReplies = unreadReplyCount(manifest, snap, res, e.track.SeenAt, e.track.ResetAt)
 	// A PTY confirmation, detail read or publication can finish out of
 	// order. Stamp the event while the run lock still orders these views.
 	order := h.observeSnapshot(nil, run, e, false)

@@ -236,6 +236,9 @@ func TestE2ELosslessUpgradeFromRealV1074(t *testing.T) {
 			if comp.Current || comp.Restart != "hot" {
 				t.Fatalf("unexpected ptyd component state before hot upgrade: %+v", comp)
 			}
+			if comp.BlockedBy != "supervise" || comp.BlockedReason == "" {
+				t.Fatalf("expected ptyd blocked by old v1.0.74 supervisor, got %+v", comp)
+			}
 			foundHotPTYD = true
 		}
 	}
@@ -243,7 +246,46 @@ func TestE2ELosslessUpgradeFromRealV1074(t *testing.T) {
 		t.Fatalf("ptyd missing from /api/components: %+v", dv.Components)
 	}
 
-	// 4. Trigger one-click lossless ptyd upgrade from v1.0.74 -> HEAD!
+	// 4. The old v1.0.74 supervisor cannot recognize the lossless handoff
+	// marker, so ptyd hot restart must be refused until supervise is current.
+	if c := e.api(http.MethodPost, "/api/components/ptyd/restart", nil, nil); c != http.StatusConflict {
+		t.Fatalf("POST /api/components/ptyd/restart while supervise stale: %d, want 409", c)
+	}
+	if gotPID := e.ptydPID(); gotPID != v74PTYDPID {
+		t.Fatalf("blocked ptyd restart changed ptyd pid: %d -> %d", v74PTYDPID, gotPID)
+	}
+	oldSup := e.supervisorPID()
+	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != http.StatusAccepted {
+		t.Fatalf("POST /api/components/supervise/restart: %d", c)
+	}
+	waitUntil(t, 60*time.Second, "a new HEAD supervisor", func() bool {
+		p := e.supervisorPID()
+		return p > 0 && p != oldSup
+	})
+	waitUntil(t, 30*time.Second, "HEAD serve back", func() bool {
+		return e.api(http.MethodGet, "/api/health", nil, nil) == 200
+	})
+	waitUntil(t, 60*time.Second, "the restart helper exits", func() bool { return !e.running("_restart-stack") })
+	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 || got["ptyd"] != 0 {
+		t.Fatalf("after supervisor upgrade: %v", got)
+	}
+	if gotPID := e.ptydPID(); gotPID != v74PTYDPID {
+		t.Fatalf("supervisor upgrade changed v1.0.74 ptyd pid: %d -> %d", v74PTYDPID, gotPID)
+	}
+	waitUntil(t, 10*time.Second, "new HEAD serve observed v1.0.74 ptyd", func() bool {
+		var snap attentionAgentCheck
+		if e.api(http.MethodGet, "/api/attention", nil, &snap) != 200 || snap.Scanning || snap.Loading > 0 {
+			return false
+		}
+		for _, a := range snap.Agents {
+			if a.Run == agentTerm.Agent.Run && a.Terminal == agentTerm.ID && a.EndReason == "" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 5. Trigger one-click lossless ptyd upgrade from v1.0.74 -> HEAD!
 	if c := e.api(http.MethodPost, "/api/components/ptyd/restart", nil, nil); c != 202 {
 		t.Fatalf("POST /api/components/ptyd/restart: %d", c)
 	}
@@ -253,6 +295,15 @@ func TestE2ELosslessUpgradeFromRealV1074(t *testing.T) {
 	headPTYDPID := e.ptydPID()
 	if headPTYDPID <= 0 || headPTYDPID == v74PTYDPID {
 		t.Fatalf("expected new HEAD ptyd PID != %d, got %d", v74PTYDPID, headPTYDPID)
+	}
+	var afterHandoff driftView
+	if c := e.api(http.MethodGet, "/api/components", nil, &afterHandoff); c != 200 {
+		t.Fatalf("GET /api/components after handoff: %d", c)
+	}
+	if afterHandoff.Handoff == nil || afterHandoff.Handoff.Status != "preserved" ||
+		afterHandoff.Handoff.BeforeTerminals < 2 || afterHandoff.Handoff.KeptTerminals != afterHandoff.Handoff.BeforeTerminals ||
+		afterHandoff.Handoff.BeforeAgents < 1 || afterHandoff.Handoff.KeptAgents != afterHandoff.Handoff.BeforeAgents {
+		t.Fatalf("handoff report after v1.0.74 -> HEAD upgrade = %+v", afterHandoff.Handoff)
 	}
 
 	// Verify /api/attention scanned HEAD ptyd with zero false endReason!

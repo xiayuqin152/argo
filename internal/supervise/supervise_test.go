@@ -1890,3 +1890,73 @@ func TestRunWatchPTYDContextCancelsAndDrainsBeforeLogClose(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchPTYDConsumesHandoffMarkerWithoutFalseAlert(t *testing.T) {
+	type ping struct {
+		pid      int
+		err      error
+		start    map[int]string
+		alivePID int
+	}
+	timeout := errors.New("timeout")
+	run := func(steps []ping, handoff func(int) bool) []Event {
+		s := newRecordingSupervisor(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var current ping
+		next := 0
+		s.o.PTYDEvery = time.Millisecond
+		s.o.PTYDConsumeHandoff = handoff
+		s.o.PTYDPing = func() (int, error) {
+			if next == len(steps) {
+				cancel()
+				return 0, timeout
+			}
+			current = steps[next]
+			next++
+			return current.pid, current.err
+		}
+		s.procStart = func(pid int) string { return current.start[pid] }
+		s.procAlive = func(pid int) bool { return pid == current.alivePID }
+		s.watchPTYD(ctx)
+		return s.status.Events
+	}
+	t.Run("replacement with marker logs handoff and emits no alert", func(t *testing.T) {
+		var consumed []int
+		ev := run([]ping{
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{pid: 200, start: map[int]string{200: "s2"}},
+		}, func(pid int) bool { consumed = append(consumed, pid); return pid == 100 })
+		if len(ev) != 0 || len(consumed) != 1 || consumed[0] != 100 {
+			t.Fatalf("events=%+v consumed=%v", ev, consumed)
+		}
+	})
+	t.Run("replacement without marker still emits ptyd_exit", func(t *testing.T) {
+		ev := run([]ping{
+			{pid: 100, start: map[int]string{100: "s1"}},
+			{pid: 200, start: map[int]string{200: "s2"}},
+		}, func(int) bool { return false })
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
+			t.Fatalf("events=%+v", ev)
+		}
+	})
+	t.Run("exit with marker emits no alert", func(t *testing.T) {
+		var consumed []int
+		ev := run([]ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout},
+		}, func(pid int) bool { consumed = append(consumed, pid); return pid == 100 })
+		if len(ev) != 0 || len(consumed) != 1 || consumed[0] != 100 {
+			t.Fatalf("events=%+v consumed=%v", ev, consumed)
+		}
+	})
+	t.Run("exit without marker emits ptyd_exit", func(t *testing.T) {
+		ev := run([]ping{
+			{pid: 100, start: map[int]string{100: "s1"}, alivePID: 100},
+			{err: timeout},
+		}, func(int) bool { return false })
+		if len(ev) != 1 || ev[0].Kind != KindPTYDExit || ev[0].PID != 100 {
+			t.Fatalf("events=%+v", ev)
+		}
+	})
+}

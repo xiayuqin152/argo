@@ -30,6 +30,7 @@ import { directPayload } from './delivery-model.js';
 import {
   MAX_TICKS, MATCH_MAX_LINES, normalizeUserTurns, compactWindow, previewText, logicalLines, locateTurns,
   autoLabel, stepTurn, readHintRow,
+  turnReadSource, sameTurnSource, turnReadQuery, turnResponseMatches, adoptTurnSource,
 } from './agentrail-model.js';
 import { shortcutOf } from './commands.js';
 import { count } from './perf.js';
@@ -71,10 +72,14 @@ export class AgentRail {
     this.unmanagedEngine = this.run ? '' : (pane.info?.unmanaged?.engine || '');
     this.unmanagedSession = this.run ? '' : (pane.info?.unmanaged?.session?.id || '');
     this.unmanagedState = this.run ? '' : (pane.info?.unmanaged?.state || '');
+    this.terminal = pane.id;
+    this.paneSource = this.readPaneSource();
+    this.turnSource = this.paneSource;
     this.turns = [];
     this.turnsLoaded = false;
     this.turnsStale = true;
     this.turnsRev = '';
+    this.pendingEventRev = '';
     this.loading = false;
     this.reloadAfterLoad = false;
     this.loadSeq = 0;
@@ -214,17 +219,53 @@ export class AgentRail {
     this.nav = null;
   }
 
+  readPaneSource() {
+    return turnReadSource(this.pane);
+  }
+
+  forgetTurnSource() {
+    if (!this.turnSource || (!this.turnSource.session && !this.turnSource.source)) return;
+    this.turnSource = { ...this.turnSource, session: '', source: '' };
+  }
+
+  applyTurnReset(forgetSource = false) {
+    this.etag = '';
+    this.turnsRev = '';
+    if (forgetSource) this.forgetTurnSource();
+    if (this.turns.length || this.turnsLoaded) this.clearTurns();
+    this.turnsStale = true;
+    this.renderTicks();
+  }
+
+  commitRevision(d, eventRev) {
+    const rev = typeof d?.revision === 'string' && d.revision ? d.revision : '';
+    if (rev) this.turnsRev = rev;
+    else if (eventRev) this.turnsRev = eventRev;
+    if (this.pendingEventRev === eventRev || (rev && this.pendingEventRev === rev)) this.pendingEventRev = '';
+  }
+
   syncSource() {
     if (this.disposed) return;
     const nextRun = this.pane.agent?.run || '';
     const nextEngine = nextRun ? '' : (this.pane.info?.unmanaged?.engine || '');
     const nextSession = nextRun ? '' : (this.pane.info?.unmanaged?.session?.id || '');
     const nextState = nextRun ? '' : (this.pane.info?.unmanaged?.state || '');
-    if (nextRun !== this.run || nextEngine !== this.unmanagedEngine || nextSession !== this.unmanagedSession) {
+    const nextPane = this.readPaneSource();
+    const nextTerminal = this.pane.id;
+    const paneChanged = !sameTurnSource(nextPane, this.paneSource);
+    const terminalChanged = nextTerminal !== this.terminal;
+    // A response may have already taught us the new session/source (for
+    // example after /clear while the terminal view still lags). Only a pane
+    // identity change that disagrees with what we already follow resets it.
+    const identityChanged = terminalChanged || (paneChanged && !sameTurnSource(nextPane, this.turnSource));
+    if (paneChanged) this.paneSource = nextPane;
+    if (terminalChanged) this.terminal = nextTerminal;
+    if (identityChanged) {
       this.run = nextRun;
       this.unmanagedEngine = nextEngine;
       this.unmanagedSession = nextSession;
       this.unmanagedState = nextState;
+      this.turnSource = nextPane;
       clearTimeout(this.loadTimer);
       this.loadTimer = null;
       if (this.loadCtl) {
@@ -236,6 +277,7 @@ export class AgentRail {
       this.loadSeq++;
       this.etag = '';
       this.turnsRev = '';
+      this.pendingEventRev = '';
       this.turnsStale = true;
       if (this.turns.length || this.turnsLoaded) {
         this.clearTurns();
@@ -244,19 +286,26 @@ export class AgentRail {
       if (this.visible && (this.run || this.unmanagedEngine)) this.scheduleLoad(0, true);
       return;
     }
+    this.run = nextRun;
+    this.unmanagedEngine = nextEngine;
+    this.unmanagedSession = nextSession;
     if (!this.run && nextState !== this.unmanagedState) {
       this.unmanagedState = nextState;
       this.turnsStale = true;
       if (this.loading) { this.reloadAfterLoad = true; return; }
       this.scheduleLoad(FETCH_MS, true);
+    } else {
+      this.unmanagedState = nextState;
     }
   }
 
   onAgentEvent(m) {
     if (this.disposed || !m || !this.run) return;
+    if (m.hostID && this.pane.hostID && m.hostID !== this.pane.hostID) return;
     if (m.ws && m.ws !== this.ws) return;
     if (m.run !== this.run) return;
-    if (this.turnsLoaded && m.revision && m.revision === this.turnsRev) return;
+    if (m.revision && this.turnsLoaded && m.revision === this.turnsRev) return;
+    if (typeof m.revision === 'string' && m.revision) this.pendingEventRev = m.revision;
     this.turnsStale = true;
     if (this.loading) { this.reloadAfterLoad = true; return; }
     this.scheduleLoad(FETCH_MS, true);
@@ -292,7 +341,8 @@ export class AgentRail {
   async loadTurns() {
     const run = this.run;
     const unmanaged = !run && !!this.unmanagedEngine;
-    if (this.disposed || (!run && !unmanaged)) return;
+    const src = this.turnSource;
+    if (this.disposed || (!run && !(unmanaged && src))) return;
     if (this.loading) { this.turnsStale = true; this.reloadAfterLoad = true; return; }
     this.loading = true;
     this.turnsStale = false;
@@ -300,15 +350,18 @@ export class AgentRail {
     const seq = ++this.loadSeq;
     const ctl = new AbortController();
     this.loadCtl = ctl;
-    const hostApi = apiFor(this.pane.hostID || activeHostID());
-    // Opt in on the very first read. The rendered turns are the cache,
-    // so a 304 never needs the full Agent (including all team members).
+    const hostID = this.pane.hostID || activeHostID();
+    const terminal = this.pane.id;
+    const paneStart = this.readPaneSource();
+    const eventRev = this.pendingEventRev;
+    const hostApi = apiFor(hostID);
+    // Both managed and manual CLIs use the light sidecar (user turns and
+    // labels only, no images or team detail). Opt in on the very first read:
+    // the rendered turns are the cache, so a 304 never needs a full body.
     const opts = { signal: ctl.signal, conditional: { etag: this.etag } };
     let reply, changed = false;
     try {
-      reply = run
-        ? await hostApi.agent(run, opts)
-        : await hostApi.terminalUserTurns(this.pane.id, this.unmanagedSession ? { session: this.unmanagedSession } : {}, opts);
+      reply = await hostApi.terminalUserTurns(terminal, turnReadQuery(src), opts);
     } catch (e) {
       changed = e.status === 409 || e.code === 'session_changed';
     }
@@ -317,17 +370,49 @@ export class AgentRail {
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
-    const d = reply?.data ?? reply;
-    if (changed || (unmanaged && d?.waiting)) {
+    // A late reply for a pane whose host, terminal, run, session or source
+    // changed must never reach the new panel.
+    const hostChanged = (this.pane.hostID || activeHostID()) !== hostID;
+    const terminalChanged = this.pane.id !== terminal;
+    if (hostChanged || terminalChanged || !sameTurnSource(this.readPaneSource(), paneStart)) {
       this.etag = '';
       this.turnsRev = '';
-      if (this.turns.length || this.turnsLoaded) this.clearTurns();
+      this.pendingEventRev = '';
+      if (hostChanged || terminalChanged) {
+        this.forgetTurnSource();
+        if (this.turns.length || this.turnsLoaded) this.clearTurns();
+      }
       this.turnsStale = true;
-      this.renderTicks();
-    } else if (reply?.notModified) {
+      this.syncSource();
+      if (this.visible && !this.disposed) this.scheduleLoad(0, true);
+      return;
+    }
+    const d = reply?.data ?? reply;
+    const waiting = !!d?.waiting;
+    const mismatch = !changed && !waiting && !reply?.notModified && Array.isArray(d?.userTurns)
+      && !turnResponseMatches(src, d);
+    if (changed || waiting || mismatch) {
+      const hadExpected = !!(src?.session || src?.source);
+      this.applyTurnReset(changed || mismatch);
+      if (dirty) {
+        this.turnsStale = true;
+        this.scheduleLoad(0, false);
+        return;
+      }
+      if ((changed || mismatch) && hadExpected) {
+        // The sent session/source is stale (for example after /clear). One
+        // bounded read without that expectation learns the current identity.
+        this.turnsStale = true;
+        await this.loadTurns();
+      }
+      return;
+    }
+    if (reply?.notModified) {
+      this.commitRevision(d, eventRev);
       if (this.el.dataset.state === 'hidden') this.renderTicks();
     } else if (Array.isArray(d?.userTurns)) {
       this.etag = reply.etag || '';
+      this.turnSource = adoptTurnSource(src, d);
       const next = normalizeUserTurns(d.userTurns);
       if (!sameTurns(this.turns, next)) {
         // The focused and the previewed tick follow their message, not its index.
@@ -341,7 +426,7 @@ export class AgentRail {
         this.nav = null;
         if (this.windowStart !== null) this.windowStart = null;
       } else this.turnsLoaded = true;
-      this.turnsRev = typeof d.revision === 'string' ? d.revision : '';
+      this.commitRevision(d, eventRev);
       this.renderTicks();
     } else {
       // A failed first read stays dirty for the next explicit event or a

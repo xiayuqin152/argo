@@ -590,6 +590,10 @@ type teamView struct {
 	// BackgroundNames are the first background commands' descriptions while
 	// the card counts some (FT120-02, the close confirmation lists them).
 	BackgroundNames []string `json:"backgroundNames,omitempty"`
+	// UnreadReplies counts the lead's final replies completed after the user
+	// last saw or reset this run, only while the card is done and unread. It
+	// is omitted when read or when the bounded snapshot cannot confirm the count.
+	UnreadReplies int `json:"unreadReplies,omitempty"`
 	// endedAt is when the launch ended (zero while it runs); endUnseen says
 	// the user has not looked at the run since (FT74-01).
 	endedAt   time.Time
@@ -712,6 +716,8 @@ type agentCard struct {
 	EndsAsking      string           `json:"endsAsking,omitempty"`
 	Wakeup          *wakeupView      `json:"wakeup,omitempty"`
 	BackgroundNames []string         `json:"backgroundNames,omitempty"`
+	// UnreadReplies: see teamView; only present on a done, unread card.
+	UnreadReplies int `json:"unreadReplies,omitempty"`
 	// Overlaps and Checkout: see teamView (FT10-03, FT33-03/04).
 	Overlaps []overlapView    `json:"overlaps,omitempty"`
 	Checkout []checkoutNotice `json:"checkout,omitempty"`
@@ -1640,7 +1646,7 @@ func changedSinceSlices(at time.Time, groups [][]fileView, r *symlinkResolver) i
 }
 
 func summarize(v teamView) agentCard {
-	s := agentCard{Run: v.Run, WS: v.WS, Terminal: v.Terminal, Profile: v.Profile, Engine: v.Engine, CLI: v.CLI, Leader: v.Leader, Autonomy: v.Autonomy, Notify: v.Notify, Budget: v.Budget, Status: v.Status, Title: v.Title, LatestTitle: v.LatestTitle, Activity: v.Now, Tone: v.Tone, Reply: v.Reply, CWD: v.CWD, Members: v.Members, Tasks: len(v.Tasks), Done: v.Done, Created: v.Created, Updated: v.Updated, Fork: v.Fork, HandedTo: v.HandedTo, Error: v.Error, Upstream: v.Upstream, ResetsClock: v.ResetsClock, ResumeText: v.ResumeText, Plan: v.Plan, LastCheck: v.LastCheck, Lanes: v.Lanes, EphemeralEnvs: v.EphemeralEnvs, Continue: v.Continue, TrustNotice: v.TrustNotice, Cleared: v.Cleared, ExitCode: v.ExitCode, EndReason: v.EndReason, EndMemory: v.EndMemory, EarlyEnd: v.EarlyEnd, HookFailure: v.HookFailure, Said: v.Said, Workflows: v.Workflows, Overlaps: v.Overlaps, Checkout: v.Checkout, EndsAsking: v.EndsAsking, Wakeup: v.Wakeup, BackgroundNames: v.BackgroundNames, View: v.View}
+	s := agentCard{Run: v.Run, WS: v.WS, Terminal: v.Terminal, Profile: v.Profile, Engine: v.Engine, CLI: v.CLI, Leader: v.Leader, Autonomy: v.Autonomy, Notify: v.Notify, Budget: v.Budget, Status: v.Status, Title: v.Title, LatestTitle: v.LatestTitle, Activity: v.Now, Tone: v.Tone, Reply: v.Reply, CWD: v.CWD, Members: v.Members, Tasks: len(v.Tasks), Done: v.Done, Created: v.Created, Updated: v.Updated, Fork: v.Fork, HandedTo: v.HandedTo, Error: v.Error, Upstream: v.Upstream, ResetsClock: v.ResetsClock, ResumeText: v.ResumeText, Plan: v.Plan, LastCheck: v.LastCheck, Lanes: v.Lanes, EphemeralEnvs: v.EphemeralEnvs, Continue: v.Continue, TrustNotice: v.TrustNotice, Cleared: v.Cleared, ExitCode: v.ExitCode, EndReason: v.EndReason, EndMemory: v.EndMemory, EarlyEnd: v.EarlyEnd, HookFailure: v.HookFailure, Said: v.Said, Workflows: v.Workflows, Overlaps: v.Overlaps, Checkout: v.Checkout, EndsAsking: v.EndsAsking, Wakeup: v.Wakeup, BackgroundNames: v.BackgroundNames, UnreadReplies: v.UnreadReplies, View: v.View}
 	s.Usage = v.Usage
 	s.TreeUsage = v.TreeUsage
 	s.summaryMembers = v.summaryMembers

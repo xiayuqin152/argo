@@ -235,7 +235,7 @@ function managedRow(a, terminalId, now = Date.now()) {
   const status = agentDisplayStatus(a);
   return {
     key: 'run:' + (a.run || terminalId), run: a.run || '',
-    terminalId, managed: true, agent: a, scheduled: a.scheduled || null,
+    terminalId, managed: true, agent: a, hostID: a.hostID || '', scheduled: a.scheduled || null,
     profile: a.profile || '', engine: a.engine || '',
     titleSource: a.title || a.profile || a.engine || 'Agent',
     context: a.context || '', at, createdAt: a.created || '',
@@ -265,7 +265,7 @@ function unmanagedRow(t, now = Date.now()) {
   const stateText = status !== own ? agentDisplayText(uLike, now) : (u.stateText || '未托管，状态未知');
   return {
     key: 'term:' + t.id, run: '',
-    terminalId: t.id, managed: false, agent: null, scheduled: t.scheduled || null,
+    terminalId: t.id, managed: false, agent: null, hostID: t.hostID || '', scheduled: t.scheduled || null,
     terminalContinue: u.continue || null,
     profile: u.name || u.engine || '', engine: u.engine || '',
     // The same title the tab shows: a user-assigned title first, then the
@@ -515,6 +515,104 @@ export function summarizeSidebarCounts(workspaces, agentsByWs, terminals = [], n
     }
   }
   return { unseen, working, attention };
+}
+
+// One readable, single-line preview and its side cues for an Agent row
+// (sidebar and ⌘K). Every input is the summary the page already holds: no
+// request per row, no model call. An explicit question wins, then the finished
+// turn's gist (card.reply), then what it is saying while working (said) and
+// finally the current activity. Volatile activity updates in place in the
+// sidebar, so it never invalidates the W8 row/group caches.
+const PREVIEW_MAX = 64, PREVIEW_FULL_MAX = 240;
+const HINT_MAX = 48, HINT_FULL_MAX = 140;
+export const EMPTY_PREVIEW = Object.freeze({
+  kind: '', text: '', full: '', hint: '', hintFull: '', unreadReplies: 0, wait: '', meta: '',
+});
+const previewLine = (value) => String(value ?? '')
+  .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+const clipRunes = (s, max) => {
+  if (!s || !(max > 0)) return s;
+  const chars = Array.from(s);
+  return chars.length <= max ? s : chars.slice(0, max - 1).join('').trimEnd() + '…';
+};
+const sameLine = (a, b) => {
+  const x = previewLine(a), y = previewLine(b);
+  return !!x && !!y && x.toLocaleLowerCase() === y.toLocaleLowerCase();
+};
+
+// unreadReplies is optional on agent cards. Use it
+// only while the card is unread and the value is a positive finite number.
+// Old cards without the field keep their existing unread mark.
+export function unreadReplyCount(card) {
+  if (!card || card.unread !== true) return 0;
+  const n = card.unreadReplies;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n);
+}
+
+// agentPreview(row, { now, trusted }): preview for one agentRows() row.
+// `trusted: false` (a card mapped to another host with the same id) returns
+// no content, so a foreign host's reply/ask can never leak into this row.
+export function agentPreview(item, { now = Date.now(), trusted = true } = {}) {
+  if (!item || trusted === false) return EMPTY_PREVIEW;
+  const managed = item.managed === true;
+  const card = managed ? item.agent || null : null;
+  if (card?.hostID && item.hostID && card.hostID !== item.hostID) return EMPTY_PREVIEW;
+  const title = previewLine(item.titleSource || '');
+  const stateText = previewLine(item.stateText || '');
+  let candidate = null;
+  const ask = managed ? card?.ask : item.ask;
+  if (ask && typeof ask.text === 'string' && previewLine(ask.text)) {
+    candidate = { kind: 'ask', raw: ask.text };
+  } else if (managed && card && asking(card) && typeof card.endsAsking === 'string' && previewLine(card.endsAsking)) {
+    candidate = { kind: 'ask', raw: card.endsAsking };
+  } else if (managed && card) {
+    const finished = card.state === 'done' || item.status === 'done' || item.status === 'interrupted';
+    const working = card.state === 'working' || item.status === 'working';
+    if (finished && typeof card.reply === 'string' && previewLine(card.reply)) {
+      candidate = { kind: 'reply', raw: card.reply };
+    } else if (working && typeof card.said?.text === 'string' && previewLine(card.said.text)) {
+      candidate = { kind: 'said', raw: card.said.text };
+    } else if (working && typeof card.activity === 'string' && previewLine(card.activity)) {
+      candidate = { kind: 'activity', raw: card.activity };
+    }
+  }
+  let kind = '', text = '', full = '';
+  if (candidate) {
+    const line = previewLine(candidate.raw);
+    if (line && !sameLine(line, title) && !sameLine(line, stateText)) {
+      kind = candidate.kind;
+      full = clipRunes(line, PREVIEW_FULL_MAX);
+      text = clipRunes(line, PREVIEW_MAX);
+    }
+  }
+  // A reused session keeps its user title; the latest instruction is shown
+  // underneath only when it says something different, and never repeats the
+  // preview or the status word.
+  let hint = '', hintFull = '';
+  const latest = managed && card ? previewLine(card.latestTitle || '') : '';
+  if (latest && !sameLine(latest, title) && !sameLine(latest, stateText) && !sameLine(latest, full) && !sameLine(latest, text)) {
+    hintFull = clipRunes(latest, HINT_FULL_MAX);
+    hint = clipRunes(latest, HINT_MAX);
+  }
+  const unreadReplies = managed && card ? unreadReplyCount(card) : 0;
+  // Waiting time for a turn that needs the user, from the existing state
+  // timestamp (falling back to creation), rendered through time-text.js.
+  let wait = '';
+  const needsUser = item.status === 'waiting' || item.status === 'error' || item.unseenDone === true
+    || (managed && card && (asking(card) || card.state === 'waiting'));
+  if (needsUser) {
+    const at = parseValidMs(item.at) || parseValidMs(card?.stateStartedAt) || parseValidMs(card?.created);
+    if (at) wait = `等了 ${spanText(Math.max(0, now - at))}`;
+  }
+  const parts = [];
+  if (unreadReplies > 0) parts.push(`${unreadReplies > 99 ? '99+' : unreadReplies} 条新回复`);
+  if (wait) parts.push(wait);
+  const meta = parts.join(' · ');
+  if (!kind && !text && !hint && !unreadReplies && !meta) return EMPTY_PREVIEW;
+  return { kind, text, full: full || text, hint, hintFull: hintFull || hint, unreadReplies, wait, meta };
 }
 
 // Signal-priority trailing metadata for Persona Agent rows:

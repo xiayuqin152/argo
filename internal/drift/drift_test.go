@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -240,8 +241,8 @@ func TestHotModeTransientAbsentKeepPendingAndWake(t *testing.T) {
 	id := fakeID{t: t, paths: map[int]string{100: "/x/1.0.74-adbd641d/argo"}}
 	absent := false
 	lockHeld := false
-	current := false
-	runs := 0
+	var current atomic.Bool
+	var runs atomic.Int32
 	src := Source{
 		Name:  "ptyd",
 		Label: "终端守护进程",
@@ -249,7 +250,7 @@ func TestHotModeTransientAbsentKeepPendingAndWake(t *testing.T) {
 			if absent {
 				return nil
 			}
-			if current {
+			if current.Load() {
 				return []int{1}
 			}
 			return []int{100}
@@ -260,7 +261,7 @@ func TestHotModeTransientAbsentKeepPendingAndWake(t *testing.T) {
 			ModeFunc:             func() (string, string) { return "hot", "无损热重启" },
 			KeepPendingOnSuccess: true,
 			Run: func(context.Context) error {
-				runs++
+				runs.Add(1)
 				return nil
 			},
 		},
@@ -280,22 +281,35 @@ func TestHotModeTransientAbsentKeepPendingAndWake(t *testing.T) {
 		t.Fatal("transient absence cancelled pending restart")
 	}
 
+	if runs.Load() != 1 {
+		t.Fatalf("initial dispatches = %d, want 1", runs.Load())
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go b.Run(ctx, time.Hour)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.Run(ctx, time.Hour)
+	}()
+	defer func() { cancel(); <-done }()
+	// The first Tick already dispatched the restart. Wait for Run's
+	// initial refresh before testing Wake against the cached state.
+	waitFor := func(wantCurrent bool) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			rows := b.Cached()
+			if len(rows) == 1 && len(rows[0].PIDs) > 0 && rows[0].Current == wantCurrent && rows[0].Pending != wantCurrent {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("expected current=%v pending=%v, got %+v", wantCurrent, !wantCurrent, b.Cached())
+	}
+	waitFor(false)
+	current.Store(true)
 	b.Wake()
-	for deadline := time.Now().Add(2 * time.Second); runs == 0 && time.Now().Before(deadline); {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if runs == 0 {
-		t.Fatal("Wake did not trigger Run")
-	}
-	if !b.List()[0].Pending {
-		t.Fatal("expected KeepPendingOnSuccess to retain Pending=true before component flips current")
-	}
-	current = true
-	if b.List()[0].Pending || !b.List()[0].Current {
-		t.Fatalf("expected Current=true to clear Pending: %+v", b.List()[0])
+	waitFor(true)
+	if runs.Load() != 1 || b.List()[0].Pending || !b.List()[0].Current {
+		t.Fatalf("wake must clear pending without redispatch: runs=%d, list=%+v", runs.Load(), b.List())
 	}
 }
 
@@ -433,5 +447,226 @@ func TestCachedListAsksNothing(t *testing.T) {
 	}
 	if calls != n {
 		t.Fatalf("Cached asked the source %d times", calls-n)
+	}
+}
+
+func TestRestartDependencyBlocksUntilSuperviseCurrentAndCancelWithdraws(t *testing.T) {
+	supStale := true
+	id := fakeID{t: t, paths: map[int]string{
+		100: "/x/1.0.169-aaaaaaaa/argo",
+		101: "/x/1.0.169-bbbbbbbb/argo",
+	}}
+	var ptydRun int
+	supR := &fakeRestart{idle: true}
+	ptydRestart := &Restarter{
+		Why:         "热交接升级终端守护进程",
+		Requires:    "supervise",
+		RequiresWhy: "旧版看护进程不识别无损交接标记，会误报终端已结束；请先重启看护进程并确认已是当前版本，再重启终端守护进程",
+		ModeFunc:    func() (string, string) { return "hot", "热交接升级终端守护进程" },
+		Idle:        func() (bool, string) { return true, "" },
+		Run: func(context.Context) error {
+			ptydRun++
+			return nil
+		},
+	}
+	b := New(id, "1.0.170-abcdef12",
+		Source{Name: "supervise", Label: "看护进程", PIDs: func() []int {
+			if supStale {
+				return []int{100}
+			}
+			return []int{1}
+		}, Restart: supR.restarter()},
+		Source{Name: "ptyd", Label: "终端守护进程", PIDs: func() []int {
+			if ptydRun > 0 {
+				return []int{1}
+			}
+			return []int{101}
+		}, Restart: ptydRestart},
+		Source{Name: "serve", Label: "Argo 服务", PIDs: pids(1)},
+	)
+	find := func(name string) Component {
+		t.Helper()
+		for _, c := range b.List() {
+			if c.Name == name {
+				return c
+			}
+		}
+		t.Fatalf("component %s missing", name)
+		return Component{}
+	}
+
+	ptydRow := find("ptyd")
+	if ptydRow.BlockedBy != "supervise" || !strings.Contains(ptydRow.BlockedReason, "看护进程") || ptydRow.Restart != "hot" {
+		t.Fatalf("blocked ptyd row = %+v", ptydRow)
+	}
+	if err := b.Request("ptyd"); !errors.Is(err, ErrBlocked) || !strings.Contains(err.Error(), "看护进程") {
+		t.Fatalf("Request(ptyd) while supervise stale = %v, want ErrBlocked", err)
+	}
+	if b.Handoff() != nil {
+		t.Fatal("blocked request queued a handoff")
+	}
+	b.Tick(context.Background())
+	if ptydRun != 0 {
+		t.Fatalf("blocked ptyd ran %d times", ptydRun)
+	}
+
+	// The supervisor itself is not blocked and becomes current.
+	supR.after = func() { supStale = false }
+	if err := b.Request("supervise"); err != nil {
+		t.Fatal(err)
+	}
+	b.Tick(context.Background())
+	if supR.runs != 1 {
+		t.Fatalf("supervise runs = %d, want 1", supR.runs)
+	}
+	if row := find("ptyd"); row.BlockedBy != "" || row.BlockedReason != "" {
+		t.Fatalf("ptyd still blocked after supervise current: %+v", row)
+	}
+	if err := b.Request("ptyd"); err != nil {
+		t.Fatal(err)
+	}
+	if h := b.Handoff(); h == nil || h.Status != HandoffQueued {
+		t.Fatalf("new handoff = %+v", h)
+	}
+	// Withdrawing before Tick must cancel the pending restart and not run it.
+	b.Cancel("ptyd")
+	if h := b.Handoff(); h == nil || h.Status != HandoffCanceled {
+		t.Fatalf("canceled handoff = %+v", h)
+	}
+	b.Tick(context.Background())
+	if ptydRun != 0 {
+		t.Fatalf("canceled ptyd ran %d times", ptydRun)
+	}
+	if find("ptyd").Pending {
+		t.Fatal("canceled request still pending")
+	}
+
+	// Once confirmed current, the dependency permits the restart.
+	if err := b.Request("ptyd"); err != nil {
+		t.Fatal(err)
+	}
+	b.Tick(context.Background())
+	if ptydRun != 1 {
+		t.Fatalf("ptyd runs = %d, want 1", ptydRun)
+	}
+}
+
+func TestRestartGateAndHTTPBlockedReportAndGuard(t *testing.T) {
+	gateReason := "看护进程身份或版本无法确认"
+	id := fakeID{t: t, paths: map[int]string{100: "/x/old/argo"}}
+	run := 0
+	b := New(id, "new", Source{Name: "ptyd", Label: "终端守护进程", PIDs: pids(100), Restart: &Restarter{
+		Idle: func() (bool, string) { return true, "" },
+		Gate: func() string { return gateReason },
+		Run: func(context.Context) error {
+			run++
+			return nil
+		},
+	}})
+	mux := http.NewServeMux()
+	b.Register(mux)
+	do := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+	if w := do("GET", "/api/components"); w.Code != 200 || !strings.Contains(w.Body.String(), `"handoff":null`) {
+		t.Fatalf("GET before handoff: %d %s", w.Code, w.Body)
+	}
+	if w := do("POST", "/api/components/ptyd/restart"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), gateReason) {
+		t.Fatalf("POST gated: %d %s", w.Code, w.Body)
+	}
+	b.Tick(context.Background())
+	if run != 0 {
+		t.Fatal("gated restart ran")
+	}
+
+	gateReason = ""
+	b.SetHandoff(&HandoffReport{Status: HandoffQueued})
+	if w := do("GET", "/api/components"); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"queued"`) {
+		t.Fatalf("GET with handoff: %d %s", w.Code, w.Body)
+	}
+	// Returned copies must not let callers mutate the board's report.
+	h := b.Handoff()
+	h.Status = "tampered"
+	if b.Handoff().Status != HandoffQueued {
+		t.Fatal("Handoff returned an aliased report")
+	}
+	if w := do("POST", "/api/components/ptyd/restart"); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"status":"queued"`) {
+		t.Fatalf("POST allowed: %d %s", w.Code, w.Body)
+	}
+	b.Cancel("ptyd")
+
+	b.Guard = func(context.Context, string) error { return errors.New("Agent 不能重启 Argo 组件") }
+	if w := do("POST", "/api/components/ptyd/restart"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "Agent 不能重启") {
+		t.Fatalf("guarded POST: %d %s", w.Code, w.Body)
+	}
+	if w := do("DELETE", "/api/components/ptyd/restart"); w.Code != http.StatusForbidden {
+		t.Fatalf("guarded DELETE: %d", w.Code)
+	}
+}
+
+func TestCancelDuringActiveRestartPreservesHandoff(t *testing.T) {
+	stale := true
+	id := fakeID{t: t, paths: map[int]string{100: "/x/old/argo"}}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	runs := 0
+	b := New(id, "new", Source{Name: "ptyd", Label: "终端守护进程", PIDs: func() []int {
+		if stale {
+			return []int{100}
+		}
+		return []int{1}
+	}, Restart: &Restarter{
+		Idle:     func() (bool, string) { return true, "" },
+		ModeFunc: func() (string, string) { return "hot", "" },
+		Run: func(context.Context) error {
+			runs++
+			close(started)
+			<-release
+			stale = false
+			return nil
+		},
+	}})
+	if err := b.Request("ptyd"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		b.Tick(context.Background())
+		close(done)
+	}()
+	<-started
+	b.Cancel("ptyd")
+	h := b.Handoff()
+	b.SetHandoff(&HandoffReport{Status: HandoffPreserved, BeforeTerminals: 2, KeptTerminals: 2})
+	close(release)
+	<-done
+	b.Cancel("ptyd")
+	if runs != 1 || h == nil || h.Status != HandoffRunning || b.Handoff().Status != HandoffPreserved {
+		t.Fatalf("runs=%d during=%+v after=%+v", runs, h, b.Handoff())
+	}
+}
+
+func TestHandoffUnknownDoesNotRedispatch(t *testing.T) {
+	id := fakeID{t: t, paths: map[int]string{100: "/x/old/argo"}}
+	var b *Board
+	calls := 0
+	b = New(id, "new", Source{Name: "ptyd", PIDs: pids(100), Restart: &Restarter{
+		ModeFunc: func() (string, string) { return "hot", "" },
+		Idle:     func() (bool, string) { return true, "" },
+		Run: func(context.Context) error {
+			calls++
+			b.SetHandoff(&HandoffReport{Status: HandoffUnknown})
+			return errors.New("observation timed out")
+		},
+	}})
+	if err := b.Request("ptyd"); err != nil {
+		t.Fatal(err)
+	}
+	b.Tick(context.Background())
+	b.Tick(context.Background())
+	if calls != 1 || b.List()[0].Pending || b.Handoff().Status != HandoffUnknown {
+		t.Fatalf("calls=%d list=%+v handoff=%+v", calls, b.List(), b.Handoff())
 	}
 }

@@ -139,6 +139,9 @@ func (s *Server) sessionAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := s.nativeAnswer(r.Context(), providers.ManualSession{Engine: sess.Engine, ID: sess.ID, Transcript: sess.Transcript})
+	if omitProcessImages(r) {
+		v.Process = liteProcess(v.Process)
+	}
 	writeNativeAnswer(w, v, err)
 }
 

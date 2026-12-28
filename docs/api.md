@@ -778,6 +778,15 @@ login-shell aliases and commands learned from real use.
   `agent` object expose the same `leader` boolean (default false; old
   manifests without the field read as false). The UI must use it rather than
   infer a lead role.
+- `GET /api/agents/{run}/model-state` 供模型选择器和等待空闲时使用。返回
+  `run`、`terminal`、`engine`、`state`、`usage.model` 和可用的
+  `id`、`profile`、`modelSelection`、`defaultModel`、`effort`。支持 ETag 条件读取。
+- 卡片、摘要和状态事件中的可选字段 `unreadReplies` 表示已完成且未读的主 Agent
+  在已读或重置之后的最终回复轮数。同轮多段合计一次。记录截断或无法确定归属时省略数字，
+  客户端仍根据 `unread` 判断未读状态。
+- 团队详情、成员详情、托管和外部会话回答，以及 `seen` 和 `reset` 的响应支持
+  `images=0`。此时 `process` 中的图片保留类型、数量和位置，省略图片数据。
+  不传该参数时仍返回完整图片。Web 在展开回答过程时按原问题加载图片。
 - `GET  /api/agents/{run}` → snapshot view: lead + members (status, name,
   CLI, activity, steps, usage, changes, ask), tasks.
   - 权限请求（FT4-01）：`ask.text` 写清要做什么（「要执行：<命令>」「要写入：<路径>」，
@@ -5599,9 +5608,17 @@ ptyd 的协议和行为不变（ptyd 常驻、升级 Argo 不重启它，D56）�
 
 # 组件版本漂移（UD-03，2026-11-06）
 
-- 升级只替换 serve；看护进程、ptyd 和 Agent 包装进程留在启动时的二进制上。`GET /api/components` → `{components:[{name,label,pids,build,current,deleted,restart,why,pending,waiting,error,gaveUp?}]}`，旧版本在前；`/api/health` 的 `components` 是最近一次检查（每 10 s）时的这份列表，health 复用组件列表并单独探测 ptyd（BG60-04）。`build` 是安装目录名（`<版本>-<sha8>`），否则是可执行文件路径（从不执行组件的二进制：pid 可能已被别的程序复用，BG60-02）；比较按可执行文件（Linux 按 inode）。看护进程的 pid 每次使用前按记录的启动时间与可执行文件重新核对，对不上就不列出、不重启。
+- 升级只替换 serve；看护进程、ptyd 和 Agent 包装进程留在启动时的二进制上。`GET /api/components` → `{components:[{name,label,pids,build,current,deleted,restart,why,pending,waiting,error,gaveUp?,blockedBy?,blockedReason?}],handoff?}`，旧版本在前；`/api/health` 的 `components` 是最近一次检查（每 10 s）时的这份列表，health 复用组件列表并单独探测 ptyd（BG60-04）。`build` 是安装目录名（`<版本>-<sha8>`），否则是可执行文件路径（从不执行组件的二进制：pid 可能已被别的程序复用，BG60-02）；比较按可执行文件（Linux 按 inode）。看护进程的 pid 每次使用前按记录的启动时间与可执行文件重新核对，对不上就不列出、不重启。
 - `restart:"idle"` 的组件可以 `POST /api/components/{name}/restart`（202，等空闲后执行）、`DELETE` 同路径撤销（204）；已是当前版本 409，不能重启的 404。空闲条件：看护进程（与 serve 一起经 `argo _restart-stack` 重启）——没有在工作的 Agent、在跑的后台任务、定时任务和升级；ptyd——没有终端，替换期间新建终端会等待。每 10 s 检查一次，执行前再查一遍；任何一份列表（Agent 状态、后台任务）读不到都算忙，并写明读不到哪份（BG60-01）。失败保留并重试，达到 3 次（`MaxAttempts`）后停止自动重试并置 `gaveUp:true`（`drift.Component` 可选布尔字段，未放弃时省略），再次 `POST /api/components/{name}/restart` 重置计数从头开始，`DELETE` 可撤销并清除状态。看护进程那一项由 `argo _restart-stack` 停掉整套再启动，启动失败时没有进程能重试：失败（含停栈失败、旧 serve 仍在运行的情况）记在 `<state>/restart-stack-failed.json`：仍在运行的 serve 每次 health 都在 `warnings` 里显示它；下一次启动的 serve 读入后删除文件，在自己的运行期内显示；之后成功的重启会清掉记录（BG60-05）。serve 只是 20 s 内没应答、而它起的看护进程在运行且身份核对通过时，按「还在重启」处理，不记失败；记录读不出或损坏时直接说明读不出哪个文件、为什么（BG91-01）。Agent 包装进程不能单独重启，结束并续接这个 Agent 后用新版本。
-- 设置 › 关于 列出这些组件，旧版本的标「仍在旧版本」，可以重启的给「空闲时重启」。
+- 设置 › 关于 会先检查启动当前服务的看护进程。看护进程仍是旧版或身份无法确认时，
+  `ptyd` 行带 `blockedBy`、`blockedReason`，重启请求返回 409。确认看护进程已是当前版本后，
+  用户可单独请求终端守护进程重启。支持交接的组件使用 `restart="hot"`。
+- `GET /api/components` 和重启请求的 202 响应带本次服务运行期间最近一次 `handoff`，尚无记录时为 null。
+  `status` 取 `queued`、`running`、`preserved`、`partial`、`unknown`、`canceled` 或 `failed`。
+  可撤销排队中的请求。交接开始后按同一主机的终端 ID 和该终端上的 run 核对，
+  用 `keptTerminals/beforeTerminals` 与 `keptAgents/beforeAgents` 表示保留数量。
+  未能观察到新实例时显示 `unknown`，不能由计数推断丢失。部分保留和未知结果不会自动重放交接。
+
 ## 终端里的文件路径：菜单、速览、轻量预览（FT3-02、FT31-02、FT3-04、FT17-03，2026-11-06）
 
 - 路径链接：⌘/Ctrl+点击仍是默认动作。普通单击弹出「文件操作」菜单，样式与 URL 链接菜单一致：
@@ -6395,13 +6412,14 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 # 跨 Agent 全局活动时间线（feat/activity-timeline，2026-11-11；已合入正式版）
 
-按需把 Agent 的现有记录、审批与浏览器审计拼成一条按时间排列的事件流，用来回答「谁先改了文件、谁随后打开平台、哪条通知对应哪一步」。会话事件来自 team 视图的缓存快照（与侧栏列表、`/api/agents` 同源），审批和浏览器事件来自有界落盘审计；打开接口时才读取，不触发额外的 transcript 解析或 git 调用。页面面板关闭即清空数据并中止在途请求，不做轮询。
+按需把 Agent 的现有记录、审批与浏览器审计拼成一条按时间排列的事件流，用来回答「谁先改了文件、谁随后打开平台、哪条通知对应哪一步」。会话事件来自 team 视图的缓存快照（与侧栏列表、`/api/agents` 同源），审批和浏览器事件来自有界落盘审计；默认按需读取缓存，不额外解析 transcript 或调用 git。勾选「含历史会话」后，服务会读取托管会话的原生记录来补齐用户提问。页面面板关闭即清空数据并中止在途请求，不做轮询。
 
 ## `GET /api/activity`（read 级，已加入 argo-cli `JSONRoutes`）
 
 查询参数（全部可选）：
 
-- `from` / `to`：RFC3339 时间窗。默认 `to=现在`、`from=现在-2 小时`；`to` 早于 `from` 或窗口超过 31 天返回 400。
+- `history=1` 从当前主机上已绑定的 Claude 和 Codex 原生会话补充 `message`，包括已关终端和早于卡片最近 100 条的提问。保留原生消息 ID，各轮同文提问可区分，已标记的自动输入不计入。只查询其他事件类型时跳过历史读取。
+- `from` / `to`：RFC3339 时间窗，包含两个端点。默认 `to=现在`、`from=现在-2 小时`；`to` 早于 `from` 或窗口超过 31 天返回 400。
 - `ws` / `run`：只看某个工作区 / 某个 Agent run。
 - `type`：逗号分隔的事件类型，取值 `message`（用户消息）、`tool`（工具调用）、`change`（文件改动）、`git`（提交/切分支/重置等 checkout 通知）、`ask`（提问或权限请求）、`effect`（外部/不可逆命令）、`approval`（Agent 审批卡片：提交/批准/拒绝/执行结果）、`browser`（浏览器审计）、`notify`（通知外发的持久投递记录）；未知类型 400。
 - `q`：关键字，大小写不敏感地匹配事件摘要、文件路径与 Agent 名。
@@ -6414,7 +6432,9 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 {
   "items": [ { "id", "at", "type", "ws", "run", "terminal?", "agent",
                "text", "path?", "kind?", "failed?", "hostID?", "epoch?", "tab?", "origin?",
-               "target": { "kind": "session"|"file", "ws", "run?", "terminal?", "path?", "line?" } } ],
+               "target": { "kind": "session"|"file"|"history", "ws", "run?", "terminal?", "path?", "line?",
+                           "engine?", "session?", "source?", "offset?" } } ],
+  "history?": { "partial": false, "reason?" },
   "nextCursor": "",          // 非空表示还有更早的事件
   "hasMore": false,
   "window": { "from", "to" },
@@ -6423,6 +6443,8 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 ```
 
 - 事件按 `at` 升序，同一毫秒用稳定 `id` 定序，保证分页与多次读取顺序确定。`id` 形如 `<run>/<type>/<内容指纹>`，**由事件自身的稳定字段（时间 + 文本/路径/类型，用户消息与审批优先用原生记录 id）哈希决定，不使用记录在有界窗口里的数组下标**。来源记录（工具步骤、文件改动、副作用）本身是有界滑动窗口，窗口前移或新事件追加都不会改写留存事件的 id；同一毫秒同一内容的重复事件按内容指纹的出现序号（`-1`、`-2`…）区分。因此前端翻页合并按 id 去重时不重不漏，游标也绑定这份稳定 id。
+- `history=1` 时返回 `history.partial`。来源丢失、读取失败或超出读取上限时，已读结果照常返回，`partial=true` 并附 `reason`。单次最多处理 64 个符合条件的来源，最近记录的读取窗口合计上限为 1 GiB。旧页另按每个来源 4 MiB、单次合计 16 MiB 控制扫描。
+- `target.kind="history"` 通过 `engine/session/source/offset` 在原生会话中只读定位，不自动续接。活动卡片中已有的消息保留终端入口。
 - `target.kind="session"` 的事件点回原会话终端（带 `ws/run/terminal`）；`target.kind="file"` 的文件改动点回该工作区里的只读文件标签（带 `ws/path/line`）。
 - 分页取「时间窗内、过滤后」的最新 `limit` 条（仍按升序返回），`nextCursor` 指向本页最早一条，下一页只含严格更早的事件。
 - `sources.missing` 明确写出本版未覆盖项，不靠猜：
@@ -6437,7 +6459,7 @@ Codex 只读 AGENTS.md（每层 `AGENTS.override.md` 优先），从最近的 `.
 
 ## 页面与 CLI
 
-- 命令面板「活动时间线」与侧栏全局导航「时间线」打开一个覆盖层面板（不是常驻面板）。时间窗预设为最近 2 小时 / 今天 / 自定义；过滤支持 Agent、工作区、事件类型 chip 与关键字；大列表按 200 条一个渲染窗口分页，避免一次性铺太多 DOM。样式只用 `web/css/app.css` 的 Orca 风格 token，亮暗主题与对比度规则随同一套变量生效。
+- 命令面板「活动时间线」与侧栏全局导航「时间线」打开一个覆盖层面板（不是常驻面板）。支持最近 2 小时、今天、按本地日期逐天翻阅和自定义时间窗。翻页沿用首屏时间边界。无 run 和 tab 的全局浏览器授权与撤销在面板折叠展示，展开可查看原记录。过滤支持 Agent、工作区、事件类型 chip 与关键字；大列表按 200 条一个渲染窗口分页，避免一次性铺太多 DOM。样式只用 `web/css/app.css` 的 Orca 风格 token，亮暗主题与对比度规则随同一套变量生效。
 - `argo-cli timeline [--today|--from T --to T] [--limit N] [--workspace ID] [--run ID] [--type message,tool,change,git,ask,effect,approval,browser] [--q 关键字] [--cursor CURSOR] [--json]`：默认精简文本，最近 50 条，每行 `时间  类型  Agent  摘要`；`--json` 打印接口原始响应，`--cursor` 配合本次过滤参数向更早翻页。该命令是 read 级，只读不写，命令 schema 经 `argo-cli agent-context` 暴露。read 级在传输层不按调用方工作区收窄（与 `GET /api/agents` 一致），Agent 需要时用 `--workspace`/`--run` 自行限定读取范围。
 # 每个 Agent 的时间 / Token / 费用预算护栏（feat/budget-guard，2026-11-10；已合入正式版）
 

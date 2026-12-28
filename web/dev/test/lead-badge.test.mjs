@@ -232,6 +232,7 @@ function sidebarPage(agent, terminal = null, selected = false, nameTag = '') {
   const item = sidebar.agentRows(ws.id, agent ? [agent] : [], terminal ? [terminal] : [])[0];
   item.nameTag = nameTag;
   const sandbox = { ...dom, ...sidebar, leadBadge, workerCounts, cliIcon, CLI_BRAND_PATHS, statusShape,
+    sameHostID: (a, b) => a === b,
     agentTitle: (r) => r.titleSource, fullText: () => '',
     earlyEnd: noop, endReason: noop, navExtras: [], saidParts: noop, runningWorkflows: () => [],
     rowCacheText: () => '', planOf: noop, scheduledText: noop, rowWord: noop, rowModel: noop, rowAge: noop,
@@ -258,6 +259,7 @@ function sidebarPage(agent, terminal = null, selected = false, nameTag = '') {
     section(terminalSource, 'const STATUS_CLASS = {', 'export { statusText }'),
     section(sidebarSource, 'const groupSig = ', '// The rows each cached group'),
     section(sidebarSource, 'const navExtraSig = ', '// A badge source changed'),
+    section(sidebarSource, 'function previewFor(', 'const rowCacheText ='),
     section(sidebarSource, 'const SIDEBAR_MODELS = {', 'const RETRY_FORK'),
     section(sidebarSource, 'function row({', 'function keyContextMenu('),
     section(sidebarSource, 'function onTreeKey(', 'function ctxMenu('),

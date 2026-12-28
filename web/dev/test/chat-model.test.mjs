@@ -17,8 +17,12 @@ test('choices use only this profile and engine, without attribution patterns or 
 
 const source = fs.readFileSync(new URL('../../js/chat-model.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace('export async function', 'async function');
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+const modelStateOf = agent => ({ run: agent.run, terminal: agent.terminal, id: agent.id, engine: agent.engine,
+  profile: agent.profile, state: agent.state, usage: agent.usage || {},
+  modelSelection: agent.modelSelection, defaultModel: agent.defaultModel, effort: agent.effort });
 function fixture(engine = 'codex') {
   const writes = [], swaps = [], dialogs = [], events = [], save = [];
+  let stateCalls = 0, detailCalls = 0;
   let host = 'host', session = 'native', dialogResult = 'explicit-model';
   const p = { hostID: host, ws: 'workspace', id: 'old-terminal', agent: { run: 'run', engine }, info: {} };
   const context = { hostID: host, ws: p.ws, run: 'run', identity: { run: 'run', engine, session } };
@@ -32,9 +36,13 @@ function fixture(engine = 'codex') {
     saveDraft: () => save.push(chat.input.value),
     modelDraftOwner: owner => owner,
     handoffModelDraft: owner => ({ session: owner.identity?.session || 'unbound', text: chat.input.value, refs: [...chat.attachments], caret: chat.input.selectionStart }),
-    api: { agent: async () => agent, modelTiers: async () => ({ tiers: [{ cli: 'Fixture', profile: 'Fixture', engine, model: 'configured', available: true }] }),
+    api: { agent: async () => { detailCalls++; return agent; },
+      agentModelState: async () => { stateCalls++; return modelStateOf(agent); },
+      modelTiers: async () => ({ tiers: [{ cli: 'Fixture', profile: 'Fixture', engine, model: 'configured', available: true }] }),
       switchModel: async (...args) => { writes.push({ kind: 'switchModel', args }); return { switched: true, model: args[1], message: `Set model to ${args[1]}` }; },
       terminalModel: async (...args) => { writes.push({ kind: 'terminalModel', args }); return { switched: true, model: args[1].model, message: `Set model to ${args[1].model}` }; },
+      interruptAgent: async (...args) => { writes.push({ kind: 'interruptAgent', args }); return { ok: true }; },
+      interruptTerminal: async (...args) => { writes.push({ kind: 'interruptTerminal', args }); return { ok: true }; },
       enqueue: async (...args) => { writes.push({ kind: 'enqueue', args }); return { ok: true, queued: true }; },
       restartAgent: async (...args) => { writes.push(args); return result; } },
   };
@@ -44,12 +52,14 @@ function fixture(engine = 'codex') {
   };
   const app = { wsId: p.ws, agents: { bound: () => new Map([['run', agent]]) } };
   const scope = { h, app, chatModelOptions, chatModelBlock, chatModelNameOK, mergeChatModelCandidates, modelSourceLabel, activeHostID: () => host,
+    setTimeout: fn => globalThis.setTimeout(fn, 1),
     modal: async options => { dialogs.push(options); return typeof dialogResult === 'function' ? dialogResult(options) : dialogResult; },
     allPanes: () => [{ hostID: 'host', id: p.id }, { hostID: 'host', id: result.terminal.id, chat: replacement }],
     adoptTerminal: () => { throw Error('a visible old pane must keep the swap guard'); },
     swapTerminal: (...args) => { swaps.push(args); return true; }, defaultSize: () => ({ cols: 80, rows: 24 }), bus: { emit: event => events.push(event) } };
   vm.runInNewContext(`${source}\nglobalThis.switchModel = switchChatModel;`, scope);
   return { chat, context, agent, app, replacement, writes, swaps, dialogs, save, events, result,
+    stateCalls: () => stateCalls, detailCalls: () => detailCalls,
     run: () => scope.switchModel(chat, context), host: value => { host = value; }, session: value => { session = value; }, dialog: value => { dialogResult = value; } };
 }
 
@@ -209,4 +219,102 @@ test('a picker module loaded after session navigation leaves the current notice 
   await f.run();
   assert.equal(f.chat.notice.textContent, 'current notice'); assert.equal(f.dialogs.length, 0); assert.equal(f.writes.length, 0);
   assert.equal(f.chat.input.value, 'unsent draft');
+});
+
+test('managed picker reads the lightweight model-state projection and never the full detail', async () => {
+  const f = fixture('codex');
+  f.dialog(null);
+  await f.run();
+  assert.equal(f.stateCalls(), 1);
+  assert.equal(f.detailCalls(), 0, 'process/images detail is never requested for the picker');
+});
+
+test('older hosts without the projection and unknown-route 404 fall back to the full detail', async () => {
+  const old = fixture('codex');
+  delete old.chat.api.agentModelState;
+  old.dialog(null);
+  await old.run();
+  assert.equal(old.detailCalls(), 1);
+
+  const missing = fixture('codex');
+  missing.chat.api.agentModelState = async () => { throw Object.assign(Error('no route'), { status: 404 }); };
+  missing.dialog(null);
+  await missing.run();
+  assert.equal(missing.detailCalls(), 1);
+});
+
+test('a real projection failure propagates without falling back to full detail', async () => {
+  const f = fixture('codex');
+  f.chat.api.agentModelState = async () => { throw Object.assign(Error('projection failed'), { status: 500 }); };
+  await assert.rejects(f.run(), /projection failed/);
+  assert.equal(f.detailCalls(), 0);
+  assert.equal(f.dialogs.length, 0);
+});
+
+test('picker state comes from the fresh projection, not a stale idle card', async () => {
+  const f = fixture('codex');
+  f.agent.state = 'done';
+  f.chat.api.agentModelState = async () => ({ ...modelStateOf(f.agent), state: 'working' });
+  f.dialog(options => {
+    assert.deepEqual(Array.from(options.buttons, b => b.label), ['取消', '在终端打开 /model', '打断并重启切换']);
+    return null;
+  });
+  await f.run();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.detailCalls(), 0);
+});
+
+test('Claude interrupt waits on fresh projection states, not the stale card, and never full detail', async () => {
+  const f = fixture('claude');
+  const states = ['working', 'working', 'done'];
+  f.agent.state = 'done';
+  let reads = 0;
+  f.chat.api.agentModelState = async () => ({ ...modelStateOf(f.agent), state: states[Math.min(reads++, states.length - 1)] });
+  f.dialog(options => {
+    const input = dialogField(options, 'input.text'); input.value = 'claude-next';
+    return options.buttons.find(b => b.label === '打断并切换').onClick();
+  });
+  await f.run();
+  assert.equal(reads, 3, 'open read plus two idle polls');
+  assert.equal(f.detailCalls(), 0);
+  assert.deepEqual(f.writes.map(w => w.kind), ['interruptAgent', 'switchModel']);
+  assert.equal(f.writes[1].args[1], 'claude-next');
+  assert.equal(f.writes[1].args[2].resume, false);
+  assert.match(f.chat.notice.textContent, /已将模型切换为 claude-next/);
+});
+
+test('Codex interrupt-restart idle wait treats a missing run as gone with only the legacy 404 fallback', async () => {
+  const f = fixture('codex');
+  let reads = 0, legacyReads = 0;
+  const gone = () => Object.assign(Error('gone'), { status: 404 });
+  f.chat.api.agentModelState = async () => {
+    if (reads++ === 0) return { ...modelStateOf(f.agent), state: 'working' };
+    throw gone();
+  };
+  f.chat.api.agent = async () => { legacyReads++; throw gone(); };
+  f.agent.state = 'done';
+  f.dialog(options => {
+    const input = dialogField(options, 'input.text'); input.value = 'codex-next';
+    return options.buttons.find(b => b.label === '打断并重启切换').onClick();
+  });
+  await f.run();
+  assert.equal(reads, 2);
+  assert.equal(legacyReads, 1, 'only the 404 path falls back to legacy detail');
+  assert.equal(f.writes[0].kind, 'interruptAgent');
+  assert.equal(f.writes[1][1].model, 'codex-next');
+  assert.equal(f.writes[1][1].target.session, 'native');
+});
+
+test('older hosts still poll the full detail during the idle wait', async () => {
+  const f = fixture('claude');
+  delete f.chat.api.agentModelState;
+  let reads = 0;
+  f.chat.api.agent = async () => ({ ...modelStateOf(f.agent), state: ++reads === 1 ? 'working' : 'done' });
+  f.dialog(options => {
+    const input = dialogField(options, 'input.text'); input.value = 'claude-old';
+    return options.buttons.find(b => b.label === '打断并切换').onClick();
+  });
+  await f.run();
+  assert.equal(reads, 2, 'open read plus one idle poll');
+  assert.deepEqual(f.writes.map(w => w.kind), ['interruptAgent', 'switchModel']);
 });

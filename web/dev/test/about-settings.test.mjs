@@ -229,3 +229,163 @@ test('aboutSettings renders 无损重启 button for hot ptyd and fast-polls at 6
   dispose();
 });
 
+
+test('aboutSettings coordinates supervise before ptyd, shows handoff counts, and never auto-replays ptyd', async () => {
+  const timers = new Map();
+  let nextTimerID = 1;
+  let phase = 'blocked';
+  const calls = [];
+  const supStale = { name: 'supervise', label: '看护进程', pids: [7], build: '1.0.169-aaaaaaaa', current: false, restart: 'idle', why: '和服务一起重启' };
+  const supPending = { ...supStale, pending: true };
+  const supCurrent = { name: 'supervise', label: '看护进程', pids: [10], build: '1.0.170-cccccccc', current: true };
+  const ptydBlocked = { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.169-bbbbbbbb', current: false, restart: 'hot', why: '热交接升级终端守护进程', blockedBy: 'supervise', blockedReason: '旧版看护进程不识别无损交接标记，会误报终端已结束；请先重启看护进程并确认已是当前版本，再重启终端守护进程' };
+  const ptydHot = { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.169-bbbbbbbb', current: false, restart: 'hot', why: '热交接升级终端守护进程' };
+  const ptydPending = { ...ptydHot, pending: true };
+  const ptydCurrent = { name: 'ptyd', label: '终端守护进程', pids: [20], build: '1.0.170-cccccccc', current: true };
+  const serveCurrent = { name: 'serve', label: 'Argo 服务', pids: [1], build: '1.0.170-cccccccc', current: true };
+
+  const fakeApi = {
+    argoRuntime: async () => ({ supported: false }),
+    components: async () => {
+      if (phase === 'blocked') return { components: [supStale, ptydBlocked, serveCurrent], handoff: null };
+      if (phase === 'supervising') return { components: [supPending, ptydBlocked, serveCurrent], handoff: null };
+      if (phase === 'ready') return { components: [supCurrent, ptydHot, serveCurrent], handoff: null };
+      if (phase === 'handoff-running') return { components: [supCurrent, ptydCurrent, serveCurrent], handoff: { status: 'running' } };
+      return {
+        components: [supCurrent, ptydCurrent, serveCurrent],
+        handoff: { status: 'preserved', beforeTerminals: 19, keptTerminals: 19, beforeAgents: 3, keptAgents: 3 },
+      };
+    },
+    restartComponent: async (name) => {
+      calls.push(['restart', name]);
+      if (name === 'supervise') {
+        phase = 'supervising';
+        return { components: [supPending, ptydBlocked, serveCurrent], handoff: null };
+      }
+      if (phase !== 'ready') {
+        throw new ApiError(409, '需要先完成依赖组件的重启', { error: '需要先完成依赖组件的重启' });
+      }
+      phase = 'handoff-running';
+      return { components: [supCurrent, ptydPending, serveCurrent], handoff: { status: 'running' } };
+    },
+    cancelComponentRestart: async () => ({}),
+  };
+
+  const runNextTimer = () => {
+    const first = timers.entries().next().value;
+    assert.ok(first, 'expected scheduled timer');
+    timers.delete(first[0]);
+    first[1]();
+  };
+
+  const box = new El('div');
+  const dispose = aboutSettings(box, {
+    api: fakeApi,
+    argoUpdate: false,
+    setTimer: (fn) => { const id = nextTimerID++; timers.set(id, fn); return id; },
+    clearTimer: (id) => { timers.delete(id); },
+  });
+  await settle();
+
+  // Step plan shown; ptyd hot restart is blocked with no button.
+  assert.match(box.textContent, /协调升级顺序：先看护进程，再终端守护进程/);
+  assert.match(box.textContent, /不会强制关闭工作中的 Agent/);
+  assert.match(box.textContent, /等待先重启看护进程/);
+  assert.equal(all(box).some((n) => n.tagName === 'BUTTON' && n.textContent === '无损重启'), false);
+
+  const supBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '空闲时重启');
+  assert.ok(supBtn);
+  supBtn.click();
+  await settle();
+  assert.deepEqual(calls, [['restart', 'supervise']]);
+  assert.ok(timers.size > 0, 'supervise reconnect timer should be scheduled');
+
+  // Pre-tick poll keeps reconnecting; once supervise is current, ptyd is
+  // offered but NEVER restarted automatically.
+  runNextTimer();
+  await settle();
+  assert.match(box.textContent, /看护进程与服务正在重启，重连后自动刷新/);
+  phase = 'ready';
+  runNextTimer();
+  await settle();
+  assert.deepEqual(calls, [['restart', 'supervise']]);
+  const ptydBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '无损重启');
+  assert.ok(ptydBtn, 'expected 无损重启 after supervise confirmed current');
+  assert.doesNotMatch(box.textContent, /等待先重启看护进程/);
+
+  ptydBtn.click();
+  await settle();
+  assert.deepEqual(calls, [['restart', 'supervise'], ['restart', 'ptyd']]);
+  assert.match(box.textContent, /正在无损重启/);
+  assert.match(box.textContent, /交接后核对同主机终端与 Agent 保留情况/);
+  const cancelBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '取消');
+  assert.equal(cancelBtn, undefined, 'a running handoff can no longer be canceled');
+  runNextTimer();
+  await settle();
+  assert.ok(timers.size, 'a current ptyd may still be checking which terminals were preserved');
+
+  phase = 'done';
+  runNextTimer();
+  await settle();
+  assert.match(box.textContent, /无损交接完成：保留 19\/19 个终端、3\/3 个 Agent。/);
+  assert.doesNotMatch(box.textContent, /全部终端已结束|全部结束/);
+  assert.deepEqual(calls, [['restart', 'supervise'], ['restart', 'ptyd']]);
+  assert.equal(timers.size, 0, 'no replay after completed handoff');
+  dispose();
+});
+
+test('aboutSettings cancels a queued ptyd handoff accurately and disposes on host switch without replay', async () => {
+  const timers = new Map();
+  let nextTimerID = 1;
+  let phase = 'ready';
+  const calls = [];
+  const supCurrent = { name: 'supervise', label: '看护进程', pids: [10], build: '1.0.170-cccccccc', current: true };
+  const serveCurrent = { name: 'serve', label: 'Argo 服务', pids: [1], build: '1.0.170-cccccccc', current: true };
+  const ptydHot = { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.169-bbbbbbbb', current: false, restart: 'hot', why: '热交接升级终端守护进程' };
+  const ptydPending = { ...ptydHot, pending: true };
+  const fakeApi = {
+    argoRuntime: async () => ({ supported: false }),
+    components: async () => {
+      if (phase === 'pending') return { components: [supCurrent, ptydPending, serveCurrent], handoff: { status: 'queued' } };
+      if (phase === 'canceled') return { components: [supCurrent, ptydHot, serveCurrent], handoff: { status: 'canceled' } };
+      return { components: [supCurrent, ptydHot, serveCurrent], handoff: null };
+    },
+    restartComponent: async (name) => {
+      calls.push(['restart', name]);
+      phase = 'pending';
+      return { components: [supCurrent, ptydPending, serveCurrent], handoff: { status: 'queued' } };
+    },
+    cancelComponentRestart: async (name) => {
+      calls.push(['cancel', name]);
+      phase = 'canceled';
+      return {};
+    },
+  };
+  const box = new El('div');
+  const dispose = aboutSettings(box, {
+    api: fakeApi,
+    argoUpdate: false,
+    setTimer: (fn) => { const id = nextTimerID++; timers.set(id, fn); return id; },
+    clearTimer: (id) => { timers.delete(id); },
+  });
+  await settle();
+
+  const ptydBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '无损重启');
+  assert.ok(ptydBtn);
+  ptydBtn.click();
+  await settle();
+  assert.match(box.textContent, /已请求无损重启终端守护进程，等待执行/);
+  const cancelBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '取消');
+  assert.ok(cancelBtn);
+  cancelBtn.click();
+  await settle();
+  assert.match(box.textContent, /已取消无损重启，终端守护进程未重启/);
+  assert.deepEqual(calls, [['restart', 'ptyd'], ['cancel', 'ptyd']]);
+  assert.equal(timers.size, 0, 'canceled handoff must not poll or replay');
+
+  // Switching host disposes the page and never replays the old host's action.
+  bus.emit('host');
+  dispose();
+  assert.equal(timers.size, 0);
+  assert.deepEqual(calls, [['restart', 'ptyd'], ['cancel', 'ptyd']]);
+});

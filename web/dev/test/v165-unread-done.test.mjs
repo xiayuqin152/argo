@@ -518,7 +518,7 @@ test('api.js seen POST bodies include stateStartedAt alongside waitingIDs', asyn
   const at = '2026-12-25T00:05:00.000Z';
   await apiFor(SELF_HOST).agentSeen('run-1', ['q1'], { stateStartedAt: at });
   await apiFor(SELF_HOST).terminalSeen('term-1', ['q2'], { stateStartedAt: at });
-  assert.deepEqual(requests[0], { url: '/api/agents/run-1/seen', body: { waitingIDs: ['q1'], stateStartedAt: at } });
+  assert.deepEqual(requests[0], { url: '/api/agents/run-1/seen?images=0', body: { waitingIDs: ['q1'], stateStartedAt: at } });
   assert.deepEqual(requests[1], { url: '/api/terminals/term-1/seen', body: { waitingIDs: ['q2'], stateStartedAt: at } });
 });
 

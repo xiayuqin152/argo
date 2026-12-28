@@ -6,7 +6,9 @@ package server
 // not waiting instead of in the middle of the next turn. Argo neither turns
 // the CLI's own automatic compaction off nor learns its threshold: the
 // transcript does not carry it, so "high" is the product's existing context
-// warning (usageView.Level), the same one the managed card uses.
+// warning (usageView.Level), the same one the managed card uses. When the
+// window is unknown that warning uses the fixed 20万/50万 input thresholds;
+// the refusal names that estimate rather than an unknown percentage.
 //
 // The command name is the CLI's own: Claude Code 2.1.289 registers the slash
 // command "compact" ("Free up context by summarizing the conversation so
@@ -147,6 +149,9 @@ func compactHold(u *terminalUnmanaged) string {
 	case u.Usage == nil || u.Usage.Context == 0:
 		return "还没有读到这个会话的上下文占用，没有发送压缩命令"
 	case u.Usage.Level == 0:
+		if u.Usage.Window <= 0 {
+			return "上下文占用还没到提醒线（窗口未知，按上下文大小估算：20万起提示、50万起警示），暂时不需要压缩"
+		}
 		return "上下文占用还没到提醒线，暂时不需要压缩"
 	}
 	return ""

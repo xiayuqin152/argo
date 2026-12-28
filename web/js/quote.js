@@ -14,7 +14,7 @@ import { toast, toastError } from './ui.js';
 import { register, shortcutOf } from './commands.js';
 import { focusedPane, paneOf, terminalMenuExtras } from './terminals.js';
 import { addQuote, codeReferenceTarget } from './code-context.js';
-import { logicalLines, locateTurns, normalizeUserTurns } from './agentrail-model.js';
+import { logicalLines, locateTurns, normalizeUserTurns, turnReadSource, sameTurnSource, turnReadQuery, turnResponseMatches } from './agentrail-model.js';
 import { terminalQuote, turnOf, pathQuote } from './quote-model.js';
 import { pathMenuExtras } from './path-menu.js';
 import { readRange, lines } from './file-read.js';
@@ -29,15 +29,27 @@ const sourceName = (p) => {
 };
 
 // The user turn the selected output belongs to: the rail's native prompts
-// located in this buffer, the last one at or above the selection.
+// located in this buffer, the last one at or above the selection. When the
+// rail has not loaded yet, read the same light /user-turns sidecar instead of
+// the full Agent detail (which carries team members and history images).
 async function turnFor(p, term, buffer, row) {
   if (buffer.type !== 'normal') return null; // a full-screen program: no prompt rows to anchor to
   let turns = p.rail?.turnsLoaded ? p.rail.turns : null;
   if (!turns) {
-    const run = p.agent?.run;
-    if (!run) return null;
-    try { turns = normalizeUserTurns((await apiFor(p.hostID || activeHostID()).agent(run))?.userTurns); } catch { return null; }
-    if (p.released || p.term !== term || term.buffer?.active !== buffer || p.agent?.run !== run) return null;
+    const src = turnReadSource(p);
+    if (!src) return null;
+    const hostID = p.hostID || activeHostID();
+    const terminal = p.id;
+    let reply;
+    try {
+      reply = await apiFor(hostID).terminalUserTurns(terminal, turnReadQuery(src));
+    } catch { return null; }
+    if (p.released || p.term !== term || term.buffer?.active !== buffer
+      || p.id !== terminal || (p.hostID || activeHostID()) !== hostID
+      || !sameTurnSource(turnReadSource(p), src)) return null;
+    const d = reply?.data ?? reply;
+    if (!d || d.waiting || !Array.isArray(d.userTurns) || !turnResponseMatches(src, d)) return null;
+    turns = normalizeUserTurns(d.userTurns);
   }
   if (!turns.length) return null;
   const rows = locateTurns(turns, logicalLines(buffer), { cursorRow: buffer.baseY + buffer.cursorY });
@@ -65,7 +77,7 @@ export async function quoteSelection(p) {
     return false;
   }
   const agent = sourceName(p);
-  const turn = p.agent ? await turnFor(p, term, buffer, Math.min(range.start.y, range.end.y)) : null;
+  const turn = (p.agent || p.info?.unmanaged?.engine) ? await turnFor(p, term, buffer, Math.min(range.start.y, range.end.y)) : null;
   if (!intent() || !stillFocused(focus) || app.ui.ctx !== ctx || p.released || p.term !== term || target.released || target.info?.alive === false || !target.agent || paneOf(target.id, focus.hostID) !== target) {
     return false;
   }

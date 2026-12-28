@@ -428,7 +428,7 @@ test('a second notification wins over the first even with identical scope values
   const newer = card({ run: 'new-run', terminal: 'new-terminal' });
   p.installPane(newer);
   globalThis.fetch = async url => {
-    if (String(url).endsWith('/' + target.run)) { started.resolve(); await reading.promise; return json(card()); }
+    if (String(url).endsWith('/' + target.run + '?images=0')) { started.resolve(); await reading.promise; return json(card()); }
     return json(String(url).includes('?ws=') ? [card(), newer] : newer);
   };
   const old = p.attention(target);

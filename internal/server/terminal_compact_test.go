@@ -925,3 +925,20 @@ func TestTerminalCompactAttemptPrePasteRetryable(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactHoldUnknownWindowNamesItsEstimate(t *testing.T) {
+	t.Parallel()
+	v := usage(model.Usage{Context: 90000, Window: 0})
+	u := &terminalUnmanaged{Engine: "claude", State: string(state.Done), Usage: &v}
+	why := compactHold(u)
+	for _, want := range []string{"没到提醒线", "窗口未知，按上下文大小估算", "20万", "50万"} {
+		if !strings.Contains(why, want) {
+			t.Fatalf("unknown-window hold = %q, want %q", why, want)
+		}
+	}
+	known := usage(model.Usage{Context: 20000, Window: 200000})
+	u.Usage = &known
+	if why := compactHold(u); why != "上下文占用还没到提醒线，暂时不需要压缩" {
+		t.Fatalf("known-window hold = %q", why)
+	}
+}

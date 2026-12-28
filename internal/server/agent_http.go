@@ -248,6 +248,9 @@ func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	v.Commits = s.teamCommits(r.Context(), run, v.CWD)
+	if omitProcessImages(r) {
+		v.Process = liteProcess(v.Process)
+	}
 	writeAgentDetailJSON(w, r, struct {
 		teamView
 		CodexContext *model.CodexContext `json:"codexContext"`
@@ -278,6 +281,9 @@ func (s *Server) agentMember(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	if omitProcessImages(r) {
+		v.Process = liteProcess(v.Process)
 	}
 	writeAgentDetailJSON(w, r, v)
 }

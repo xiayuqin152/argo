@@ -32,6 +32,14 @@ export function processSummary(items) {
   return ['过程', messages && `${messages} 条消息`, steps && `${steps} 个工具调用`].filter(Boolean).join(' · ');
 }
 
+// processNeedsImages reports whether a compact process response kept image
+// entries without their embedded data. Expanding the process triggers one full
+// query for exactly this turn; a full response (or an older server that ignored
+// the compact parameter) already has the payloads and needs no second read.
+export function processNeedsImages(view) {
+  return (view?.process || []).some((it) => Array.isArray(it?.images) && it.images.some((img) => img && !img.data));
+}
+
 // extractAnswerPathCandidates collects unique resolved path candidates from
 // Markdown prose, inline code, and relative links while skipping fenced code
 // and math blocks so large code blocks never exhaust the probe budget.

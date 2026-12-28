@@ -16,14 +16,23 @@ import (
 
 type driftView struct {
 	Components []struct {
-		Name    string `json:"name"`
-		PIDs    []int  `json:"pids"`
-		Current bool   `json:"current"`
-		Deleted bool   `json:"deleted"`
-		Restart string `json:"restart"`
-		Pending bool   `json:"pending"`
-		Waiting string `json:"waiting"`
+		Name          string `json:"name"`
+		PIDs          []int  `json:"pids"`
+		Current       bool   `json:"current"`
+		Deleted       bool   `json:"deleted"`
+		Restart       string `json:"restart"`
+		Pending       bool   `json:"pending"`
+		Waiting       string `json:"waiting"`
+		BlockedBy     string `json:"blockedBy"`
+		BlockedReason string `json:"blockedReason"`
 	} `json:"components"`
+	Handoff *struct {
+		Status          string `json:"status"`
+		BeforeTerminals int    `json:"beforeTerminals"`
+		KeptTerminals   int    `json:"keptTerminals"`
+		BeforeAgents    int    `json:"beforeAgents"`
+		KeptAgents      int    `json:"keptAgents"`
+	} `json:"handoff"`
 }
 
 func (e *e2e) components() map[string]int {
@@ -47,9 +56,11 @@ func (e *e2e) components() map[string]int {
 }
 
 // UD-03 on real processes: after serve moves to a new binary the
-// supervisor and ptyd still run the old one and say so; ptyd restarts only
-// once its last terminal is gone (a terminal opened meanwhile holds it), the
-// supervisor restarts with serve, and both then run the new binary.
+// supervisor and ptyd still run the old one. While the supervisor is stale,
+// ptyd hot restart is blocked so the old supervisor cannot misreport the
+// lossless handoff as terminals ending; the supervisor restarts with serve
+// first, and after it is confirmed current ptyd hot restarts without closing
+// the live terminal and reports the real preserved counts.
 func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	e := newE2E(t)
 	e.startDaemon()
@@ -105,22 +116,60 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	if c := e.api(http.MethodGet, "/api/components", nil, &dv); c != 200 {
 		t.Fatalf("get components %d", c)
 	}
-	sawHot := false
+	sawHot, sawBlocked := false, false
 	for _, comp := range dv.Components {
-		if comp.Name == "ptyd" && comp.Restart == "hot" {
+		if comp.Name != "ptyd" {
+			continue
+		}
+		if comp.Restart == "hot" {
 			sawHot = true
 		}
+		if comp.BlockedBy == "supervise" && comp.BlockedReason != "" {
+			sawBlocked = true
+		}
 	}
-	if !sawHot {
-		t.Fatalf("expected ptyd restart=\"hot\" in /api/components, got %+v", dv.Components)
+	if !sawHot || !sawBlocked {
+		t.Fatalf("expected ptyd restart=\"hot\" blocked by supervise, got %+v", dv.Components)
 	}
 	var h struct{ Components []map[string]any }
 	if e.api(http.MethodGet, "/api/health", nil, &h); len(h.Components) < 3 {
 		t.Fatalf("health components %v", h.Components)
 	}
 
-	// One-click lossless hot-restart upgrades ptyd WITHOUT closing the live terminal!
+	// ptyd hot restart is refused while the old supervisor is still running.
 	ptyd := e.ptydPID()
+	if c := e.api(http.MethodPost, "/api/components/ptyd/restart", nil, nil); c != http.StatusConflict {
+		t.Fatalf("restart ptyd while supervise stale: %d, want 409", c)
+	}
+	if got := e.ptydPID(); got != ptyd {
+		t.Fatalf("blocked ptyd restart changed pid: %d -> %d", ptyd, got)
+	}
+
+	// The supervisor restarts with serve; ptyd and its terminal are untouched.
+	sup := e.supervisorPID()
+	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != 202 {
+		t.Fatalf("restart supervise %d", c)
+	}
+	waitUntil(t, 60*time.Second, "a new supervisor", func() bool { p := e.supervisorPID(); return p > 0 && p != sup })
+	waitUntil(t, 30*time.Second, "serve back", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	waitUntil(t, 60*time.Second, "the restart helper exits", func() bool { return !e.running("_restart-stack") })
+	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 || got["ptyd"] != 0 {
+		t.Fatalf("after supervise restart: %v", got)
+	}
+	if got := e.ptydPID(); got != ptyd {
+		t.Fatalf("supervisor restart changed ptyd pid: %d -> %d", ptyd, got)
+	}
+	var survived struct {
+		ID    string `json:"id"`
+		Alive bool   `json:"alive"`
+	}
+	if c := e.api(http.MethodGet, "/api/terminals/"+tm.ID, nil, &survived); c != 200 || !survived.Alive {
+		t.Fatalf("terminal did not survive supervisor restart: code=%d got=%+v", c, survived)
+	}
+
+	// Once the supervisor is confirmed current, one-click lossless hot-restart
+	// upgrades ptyd WITHOUT closing the live terminal and reports N/M counts.
+	ptyd = e.ptydPID()
 	if c := e.api(http.MethodPost, "/api/components/ptyd/restart", nil, nil); c != 202 {
 		t.Fatalf("restart ptyd %d", c)
 	}
@@ -128,11 +177,16 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	if e.ptydPID() == ptyd {
 		t.Fatal("ptyd pid unchanged")
 	}
-	// Verify the live terminal survived with Alive=true and the EXACT same shell OS PID and env state!
-	var survived struct {
-		ID    string `json:"id"`
-		Alive bool   `json:"alive"`
+	var after driftView
+	if c := e.api(http.MethodGet, "/api/components", nil, &after); c != 200 {
+		t.Fatalf("get components after handoff %d", c)
 	}
+	if after.Handoff == nil || after.Handoff.Status != "preserved" || after.Handoff.BeforeTerminals < 1 ||
+		after.Handoff.KeptTerminals != after.Handoff.BeforeTerminals ||
+		after.Handoff.KeptAgents != after.Handoff.BeforeAgents {
+		t.Fatalf("handoff report = %+v", after.Handoff)
+	}
+	// Verify the live terminal survived with Alive=true and the EXACT same shell OS PID and env state!
 	if c := e.api(http.MethodGet, "/api/terminals/"+tm.ID, nil, &survived); c != 200 || !survived.Alive {
 		t.Fatalf("terminal did not survive lossless ptyd restart: code=%d got=%+v", c, survived)
 	}
@@ -141,14 +195,6 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	screenUntil(t, afterConn, "survived-LOSSLESS_OK_77-"+strconv.Itoa(shellPID))
 	afterConn.CloseNow()
 
-	// The supervisor restarts with serve.
-	sup := e.supervisorPID()
-	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != 202 {
-		t.Fatalf("restart supervise %d", c)
-	}
-	waitUntil(t, 60*time.Second, "a new supervisor", func() bool { p := e.supervisorPID(); return p > 0 && p != sup })
-	waitUntil(t, 30*time.Second, "serve back", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
-	waitUntil(t, 60*time.Second, "the restart helper exits", func() bool { return !e.running("_restart-stack") })
 	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 || got["ptyd"] != 1 {
 		t.Fatalf("after the restarts: %v", got)
 	}

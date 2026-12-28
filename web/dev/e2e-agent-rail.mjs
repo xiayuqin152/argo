@@ -409,7 +409,7 @@ try {
     window.__railRealFetch = window.fetch;
     window.fetch = async (u, o) => {
       const p = String(u);
-      if (p === '/api/agents/' + ${JSON.stringify(runA)} && (!o || !o.method || o.method === 'GET') && !window.__railOld.released) {
+      if (new URL(p, location.origin).pathname === '/api/terminals/' + ${JSON.stringify(termA)} + '/user-turns' && (!o || !o.method || o.method === 'GET') && !window.__railOld.released) {
         const r = await window.__railRealFetch(u, o);
         const j = await r.json();
         window.__railOld.held = true;
@@ -452,7 +452,7 @@ try {
     window.__railRealFetch = window.fetch;
     window.fetch = async (u, o) => {
       const r = await window.__railRealFetch(u, o);
-      if (new URL(String(u), location.origin).pathname !== '/api/agents/' + ${JSON.stringify(runA)} || (o?.method && o.method !== 'GET')) return r;
+      if (new URL(String(u), location.origin).pathname !== '/api/terminals/' + ${JSON.stringify(termA)} + '/user-turns' || (o?.method && o.method !== 'GET')) return r;
       const j = await r.json();
       j.userTurns = (j.userTurns || []).map((t) => (t.nativeId === 't1' ? { ...t, nativeId: 't1-reloaded' } : t));
       return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -477,12 +477,20 @@ try {
     window.__railRealFetch = window.fetch;
     window.fetch = async (u, o) => {
       const r = await window.__railRealFetch(u, o);
-      if (new URL(String(u), location.origin).pathname !== '/api/agents/' + ${JSON.stringify(runA)} || (o?.method && o.method !== 'GET')) return r;
-      const j = await r.json();
-      j.userTurns = (j.userTurns || []).map((t) => (t.nativeId === 't2' ? { ...t, by: 'argo', reason: 'error_resume', error: 'API Error: 503 Service Unavailable' } : t));
-      j.autoInputs = [{ at: new Date().toISOString(), text: '继续', reason: 'error_resume', error: 'API Error: 503 Service Unavailable' }];
-      j.autoInputCount = 51; // BG87-01: the view carries the newest records and the count of all
-      return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      const path = new URL(String(u), location.origin).pathname;
+      if (o?.method && o.method !== 'GET') return r;
+      if (path === '/api/terminals/' + ${JSON.stringify(termA)} + '/user-turns') {
+        const j = await r.json();
+        j.userTurns = (j.userTurns || []).map((t) => (t.nativeId === 't2' ? { ...t, by: 'argo', reason: 'error_resume', error: 'API Error: 503 Service Unavailable' } : t));
+        return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/agents/' + ${JSON.stringify(runA)}) {
+        const j = await r.json();
+        j.autoInputs = [{ at: new Date().toISOString(), text: '继续', reason: 'error_resume', error: 'API Error: 503 Service Unavailable' }];
+        j.autoInputCount = 51; // BG87-01: the view carries the newest records and the count of all
+        return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return r;
     };
     const r = ${rail(termA)};
     r.turnsStale = true;
@@ -690,7 +698,7 @@ try {
     window.__railRealFetch = window.fetch;
     window.__failReads = 0;
     window.fetch = async (u, o) => {
-      if (String(u) === '/api/agents/' + r.run) { window.__failReads++; throw new TypeError('offline'); }
+      if (new URL(String(u), location.origin).pathname === '/api/terminals/' + r.pane.id + '/user-turns') { window.__failReads++; throw new TypeError('offline'); }
       return window.__railRealFetch(u, o);
     };
     window.__failLoad = r.loadTurns();
@@ -705,7 +713,7 @@ try {
     window.__failReads = 0;
     window.__failReject = null;
     window.fetch = (u, o) => {
-      if (String(u) === '/api/agents/' + r.run) return new Promise((_, reject) => { window.__failReads++; window.__failReject = reject; });
+      if (new URL(String(u), location.origin).pathname === '/api/terminals/' + r.pane.id + '/user-turns') return new Promise((_, reject) => { window.__failReads++; window.__failReject = reject; });
       return window.__railRealFetch(u, o);
     };
     r.turnsStale = true;

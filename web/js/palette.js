@@ -25,6 +25,15 @@ import { shortcutList } from './shortcuts-model.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
 import { registerDialog } from './ui.js';
 
+export function switcherPreview(pv) {
+  if (!pv || (!pv.hint && !pv.text && !pv.meta)) return null;
+  const title = pv.full || pv.text || pv.hintFull || pv.hint || pv.meta || '';
+  return h('span.p-preview', { title: title || undefined, dataset: { kind: pv.kind || '' } },
+    pv.hint ? h('span.p-preview-hint', { title: pv.hintFull || pv.hint }, pv.hint) : null,
+    pv.text ? h('span.p-preview-text', { title: pv.full || pv.text }, pv.text) : null,
+    pv.meta ? h('span.p-preview-meta', { dataset: { unread: pv.unreadReplies > 0 ? '1' : '0' } }, pv.meta) : null);
+}
+
 let open = null;
 let pick = () => {};
 export const setPicker = (fn) => { pick = fn; };
@@ -271,16 +280,25 @@ export function openPalette(mode = 'contexts', initial = '') {
       const ctx = r.context || null;
       const ws = onHostWsById.get(r.ws) || null;
       const roots = contextRoots(ws, ctx);
-      const check = checkTarget(r.ws, ctx, roots, r.terminal);
+      const check = checkTarget(r.ws, ctx, roots, r.terminal, r.run);
       const ctxName = r.context && ws ? contextLabel(ws, r.context)?.name : '';
+      const pv = r.preview || null;
+      const extra = [pv?.hintFull ? `最近任务 ${pv.hintFull}` : '', pv?.full || pv?.text || '', pv?.meta || ''].filter(Boolean);
       return {
         id: `recent:${r.terminal}`, group: '最近终端与 Agent',
         why: ws ? initialWorkspaceWhy(ws, ctx, roots) : (getHostWhy() || '工作区已删除或不再可用，请重新搜索'),
         check,
-        aria: `${r.title}，${r.kind === 'agent' ? 'Agent' : '终端'}，${r.group}${r.stateText ? '，' + r.stateText : ''}`,
-        render: () => [icon(r.kind === 'agent' ? 'agents' : 'terminal'), h('span.base', r.title),
-          h('span.dir', [r.group, ctxName, r.stateText].filter(Boolean).join(' · ')),
-          r.status ? statusEl(r.status, { sm: true }) : null],
+        aria: [`${r.title}，${r.kind === 'agent' ? 'Agent' : '终端'}，${r.group}${r.stateText ? '，' + r.stateText : ''}`, ...extra].filter(Boolean).join('，'),
+        render: () => {
+          const sub = switcherPreview(pv);
+          return [icon(r.kind === 'agent' ? 'agents' : 'terminal'),
+            h('span.p-main',
+              h('span.p-head',
+                h('span.base', r.title),
+                h('span.dir', { title: r.cwd || undefined }, [r.group, ctxName, r.stateText].filter(Boolean).join(' · ')),
+                r.status ? statusEl(r.status, { sm: true }) : null),
+              sub)];
+        },
         run: () => pick(r.ws, ctx, { hostID: r.hostID, terminal: r.terminal, requireAlive: true }),
       };
     });

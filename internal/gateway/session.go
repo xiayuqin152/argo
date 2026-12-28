@@ -50,6 +50,7 @@ type session struct {
 	done      chan struct{}
 	ctx       context.Context // cancelled when this control stream ends
 	info      ClientInfo      // guarded by g.mu
+	retired   time.Time       // when a newer control stream replaced this one; zero if not yet (g.mu)
 	closeOnce sync.Once
 }
 
@@ -60,7 +61,7 @@ func (ss *session) closeControl(reason string, err error) {
 		g := ss.g
 		g.mu.Lock()
 		serverClosed := ss.s.serverClosed
-		since := ss.info.Since
+		since, retired := ss.info.Since, ss.retired
 		// Stop routing new opens before logging or transport cleanup can block.
 		if i := slices.Index(g.controls, ss); i >= 0 {
 			g.controls = slices.Delete(g.controls, i, i+1)
@@ -75,7 +76,7 @@ func (ss *session) closeControl(reason string, err error) {
 		}
 		g.o.Logf("gateway: device %s control closed reason=%s%s", ss.dev.ID, reason, detail)
 		ss.s.Conn.Close()
-		g.drops.closed(ss.dev.ID, reason, since, g.o.Now())
+		g.drops.closed(ss.dev.ID, reason, since, retired, g.o.Now())
 	})
 }
 
@@ -160,6 +161,7 @@ func (g *Gateway) handleControl(s *stream, dev Device) {
 		g.mu.Lock()
 		for i := slices.Index(g.controls, ss) - 1; i >= 0; i-- {
 			if g.controls[i].dev.ID == dev.ID {
+				g.controls[i].retired = g.o.Now()
 				g.controls = slices.Delete(g.controls, i, i+1)
 			}
 		}

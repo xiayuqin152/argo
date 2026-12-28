@@ -57,7 +57,7 @@ async function fixture(mode, entry = 'session-export.js') {
       requests.push(req);
       const leaf = url.replace(/^\/api\/hosts\/[^/]+/, '/api');
       if (leaf.split('?')[0].endsWith('/export') && init.method === 'GET') return response(view);
-      if (leaf === '/api/agents/synthetic-run') {
+      if (leaf.split('?')[0] === '/api/agents/synthetic-run') {
         agentRead.resolve();
         if (mode === 'summary-host-switch' || mode === 'summary-workspace-switch') await agentAnswer.promise;
         return response(detail);

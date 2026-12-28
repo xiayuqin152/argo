@@ -1581,7 +1581,19 @@ async function api(req, res, url) {
     const t = terminals.get(mm[1]);
     if (!t) fail(404, '终端不存在');
     const waiting = '正在等待会话记录';
-    if (mm[2] === 'user-turns') return sendJSON(res, 200, { waiting, userTurns: [] });
+    if (mm[2] === 'user-turns') {
+      const a = t.agent?.run && agents.get(t.agent.run);
+      if (a) {
+        const session = a.members?.[0]?.id || `sess-${a.run}`;
+        return sendJSON(res, 200, {
+          identity: { run: a.run, engine: a.engine, session },
+          source: `mock-source-${a.run}`,
+          size: 0,
+          userTurns: nativeUserTurns(a),
+        });
+      }
+      return sendJSON(res, 200, { waiting, userTurns: [] });
+    }
     return sendJSON(res, 200, { waiting, items: [], alive: t.alive, run: t.agent?.run });
   }
   if ((mm = p.match(/^\/api\/terminals\/([\w-]+)$/))) {

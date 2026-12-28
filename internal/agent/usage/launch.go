@@ -126,6 +126,68 @@ func hasSettingsFlag(args []string) bool {
 	return false
 }
 
+// StatusLineSupport is the read-only result of inspecting a Claude-family
+// CLI's handling of --settings. It is read from the CLI file only: the CLI
+// is never run, and no settings file is read, printed or modified.
+type StatusLineSupport struct {
+	// Path is the resolved executable when Readable.
+	Path string
+	// Readable is false when the CLI could not be resolved or read; the
+	// wrapper fields below are then unknown except ProfileSettings.
+	Readable bool
+	// Wrapper is true for a shell script (not node/bun) whose content passes
+	// its own --settings, so Claude Code would not receive Argo's --settings.
+	Wrapper bool
+	// ProfileSettings reports that the profile arguments already pass
+	// --settings (before "--").
+	ProfileSettings bool
+	// MergesStatusLine reports that the script mentions
+	// LOOM_STATUSLINE_SETTINGS, the documented merge point for Argo's session
+	// settings. A false value is a static observation, not proof about what
+	// the wrapper does at runtime.
+	MergesStatusLine bool
+}
+
+// OwnsSettings reports that Argo must not pass its own --settings: the
+// profile passes one, the CLI is a wrapper that does, or the CLI cannot be
+// resolved or read. Claude Code itself (a native binary or its node entry
+// script) does not.
+func (s StatusLineSupport) OwnsSettings() bool {
+	return s.ProfileSettings || s.Wrapper || !s.Readable
+}
+
+// InspectStatusLine reads cli (resolved against environ when given, else the
+// current process PATH) and reports whether it owns --settings and whether a
+// wrapper script references LOOM_STATUSLINE_SETTINGS. It uses the same rules
+// as ownsSettings and never executes the CLI.
+func InspectStatusLine(cli string, args []string, environ ...[]string) StatusLineSupport {
+	s := StatusLineSupport{ProfileSettings: hasSettingsFlag(args)}
+	path, err := lookPathInEnv(cli, environ...)
+	if err != nil {
+		return s
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return s
+	}
+	defer f.Close()
+	head, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return s
+	}
+	s.Path, s.Readable = path, true
+	if !bytes.HasPrefix(head, []byte("#!")) {
+		return s // a native binary
+	}
+	shebang, _, _ := bytes.Cut(head, []byte("\n"))
+	if bytes.Contains(shebang, []byte("node")) || bytes.Contains(shebang, []byte("bun")) {
+		return s // Claude Code's own entry script mentions --settings in its help
+	}
+	s.Wrapper = bytes.Contains(head, []byte("--settings"))
+	s.MergesStatusLine = bytes.Contains(head, []byte(SettingsEnv))
+	return s
+}
+
 // ownsSettings reports that a launch must not get Loom's --settings: the
 // profile passes one, or the CLI is a wrapper script that passes one, or the
 // CLI cannot be read to tell. Claude Code itself (a native binary, or its
@@ -134,27 +196,7 @@ func ownsSettings(cli string, args []string, environ ...[]string) bool {
 	if hasSettingsFlag(args) {
 		return true
 	}
-	path, err := lookPathInEnv(cli, environ...)
-	if err != nil {
-		return true
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return true
-	}
-	defer f.Close()
-	head, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil {
-		return true
-	}
-	if !bytes.HasPrefix(head, []byte("#!")) {
-		return false // a native binary
-	}
-	shebang, _, _ := bytes.Cut(head, []byte("\n"))
-	if bytes.Contains(shebang, []byte("node")) || bytes.Contains(shebang, []byte("bun")) {
-		return false // Claude Code's own entry script mentions --settings in its help
-	}
-	return bytes.Contains(head, []byte("--settings"))
+	return InspectStatusLine(cli, nil, environ...).OwnsSettings()
 }
 
 // lookPathInEnv resolves cli against the launch environment's PATH (including

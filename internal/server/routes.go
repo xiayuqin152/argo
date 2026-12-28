@@ -227,6 +227,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/agents/{run}/handed", s.markHandOff)
 	mux.HandleFunc("DELETE /api/agents/{run}/handed", s.clearHandOff)
 	mux.HandleFunc("POST /api/agents/{run}/model", s.idempotent(s.agentModel))
+	mux.HandleFunc("GET /api/agents/{run}/model-state", s.agentModelState)
 	mux.HandleFunc("POST /api/agents/ping", s.pingCLI)
 	mux.HandleFunc("GET /api/agents/{run}/export", s.agentExport)
 	mux.HandleFunc("PUT /api/agents/{run}/follow", s.agentFollow)

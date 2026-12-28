@@ -178,10 +178,10 @@ func TestGatewayCloseAfterTheReportFillsTheEntry(t *testing.T) {
 	dev := Device{ID: "d1"}
 	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	d.add(dev, &macDisconnect{At: 1, OfflineMs: 4000, Reason: "network", Cause: "probe_timeout"}, t0.Add(64*time.Second), 45*time.Second)
-	d.closed("d1", "heartbeat_timeout", t0, t0.Add(105*time.Second)) // up since t0, dropped at t0+60s
+	d.closed("d1", "heartbeat_timeout", t0, time.Time{}, t0.Add(105*time.Second)) // up since t0, dropped at t0+60s
 	d.add(dev, &macDisconnect{At: 2, OfflineMs: 2000, Reason: "server_closed"}, t0.Add(time.Hour), 45*time.Second)
 	// A close long before the next drop is not its cause.
-	d.closed("d1", "client_close", t0.Add(2*time.Hour), t0.Add(2*time.Hour+time.Second))
+	d.closed("d1", "client_close", t0.Add(2*time.Hour), time.Time{}, t0.Add(2*time.Hour+time.Second))
 	d.add(dev, &macDisconnect{At: 3, OfflineMs: 2000, Reason: "network"}, t0.Add(5*time.Hour), 45*time.Second)
 	list := d.newestFirst()
 	if list[2].Server != "heartbeat_timeout" || list[1].Server != "" || list[0].Server != "" {
@@ -305,5 +305,78 @@ func TestUnreadableDisconnectLogIsShownAndKept(t *testing.T) {
 				t.Fatalf("%s overwritten: %q", kept, b)
 			}
 		})
+	}
+}
+
+// Same device reconnecting twice quickly leaves two control streams closing
+// late: each close belongs to the drop during its own stream's life, not to
+// the newer drop just because that one is also unclaimed.
+func TestClosedPairsEachStreamWithItsOwnDrop(t *testing.T) {
+	d := loadDisconnects(t.TempDir(), t.Logf)
+	dev := Device{ID: "d1"}
+	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
+	d.add(dev, &macDisconnect{At: 1, OfflineMs: 2000, Reason: "network"}, t0.Add(12*time.Second), 45*time.Second) // At t0+10s
+	d.add(dev, &macDisconnect{At: 2, OfflineMs: 2000, Reason: "sleep"}, t0.Add(22*time.Second), 45*time.Second)   // At t0+20s
+	// Stream A was up since t0 and replaced at t0+12s; stream B since t0+12s, replaced at t0+22s.
+	d.closed("d1", "heartbeat_timeout", t0, t0.Add(12*time.Second), t0.Add(55*time.Second))
+	d.closed("d1", "read_error", t0.Add(12*time.Second), t0.Add(22*time.Second), t0.Add(65*time.Second))
+	list := d.newestFirst()
+	if list[0].MacAt != 2 || list[0].Server != "read_error" || list[1].MacAt != 1 || list[1].Server != "heartbeat_timeout" {
+		t.Fatalf("paired by stream life: %+v", list)
+	}
+}
+
+// A late close of an old stream retired before a drop is nobody's cause: it
+// must not overwrite the reason of a repeated record nor attach to the next
+// drop.
+func TestStaleCloseDoesNotPairWithALaterDropOrOverwriteARepeat(t *testing.T) {
+	d := loadDisconnects(t.TempDir(), t.Logf)
+	dev := Device{ID: "d1"}
+	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
+	d.add(dev, &macDisconnect{At: 1, OfflineMs: 2000, Reason: "network"}, t0.Add(12*time.Second), 45*time.Second)
+	d.closed("d1", "heartbeat_timeout", t0, t0.Add(12*time.Second), t0.Add(55*time.Second))
+	// Another old stream, retired before the drop, closes later.
+	d.closed("d1", "read_error", t0.Add(-time.Minute), t0.Add(5*time.Second), t0.Add(56*time.Second))
+	// The Mac repeats the same drop with a longer offline time.
+	d.add(dev, &macDisconnect{At: 1, OfflineMs: 3000, Reason: "network"}, t0.Add(70*time.Second), 45*time.Second)
+	// A new drop soon after must not inherit the stale close.
+	d.add(dev, &macDisconnect{At: 2, OfflineMs: 2000, Reason: "sleep"}, t0.Add(80*time.Second), 45*time.Second)
+	list := d.newestFirst()
+	if len(list) != 2 || list[0].MacAt != 2 || list[0].Server != "" ||
+		list[1].MacAt != 1 || list[1].Server != "heartbeat_timeout" || list[1].OfflineMs != 3000 {
+		t.Fatalf("stale close paired: %+v", list)
+	}
+}
+
+// A close the gateway saw before the report only claims a drop that did
+// not happen after that stream was replaced.
+func TestEndedCloseOnlyPairsBeforeRetirement(t *testing.T) {
+	d := loadDisconnects(t.TempDir(), t.Logf)
+	dev := Device{ID: "d1"}
+	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
+	d.closed("d1", "heartbeat_timeout", t0, t0.Add(5*time.Second), t0.Add(time.Minute))
+	// Drop at t0+30s, after the stream was retired at t0+5s.
+	d.add(dev, &macDisconnect{At: 1, OfflineMs: 2000, Reason: "network"}, t0.Add(32*time.Second), 45*time.Second)
+	if got := d.newestFirst()[0].Server; got != "" {
+		t.Fatalf("close paired after retirement: %q", got)
+	}
+	// A drop during the stream's life before it was retired pairs.
+	d2 := loadDisconnects(t.TempDir(), t.Logf)
+	d2.closed("d1", "heartbeat_timeout", t0, t0.Add(5*time.Second), t0.Add(time.Minute))
+	d2.add(dev, &macDisconnect{At: 1, OfflineMs: 2000, Reason: "network"}, t0.Add(4*time.Second), 45*time.Second)
+	if got := d2.newestFirst()[0].Server; got != "heartbeat_timeout" {
+		t.Fatalf("close not paired before retirement: %q", got)
+	}
+}
+
+func TestLateControlClosePreservesNewerPendingCause(t *testing.T) {
+	d := loadDisconnects(t.TempDir(), t.Logf)
+	dev := Device{ID: "d"}
+	t0 := time.Unix(500, 0)
+	d.closed(dev.ID, "read_error", t0.Add(10*time.Second), time.Time{}, t0.Add(20*time.Second))
+	d.closed(dev.ID, "heartbeat_timeout", t0, t0.Add(10*time.Second), t0.Add(21*time.Second))
+	d.add(dev, &macDisconnect{At: 1, OfflineMs: 2000}, t0.Add(22*time.Second), 45*time.Second)
+	if got := d.newestFirst()[0].Server; got != "read_error" {
+		t.Fatalf("latest cause = %q", got)
 	}
 }

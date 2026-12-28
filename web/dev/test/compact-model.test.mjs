@@ -12,6 +12,11 @@ test('compactCommand: idle Claude 系 / Codex in the warn zone only', () => {
     ['claude done', card(), send],
     ['claude idle (no state time)', card({ stateStartedAt: '' }), send],
     ['level from Argo, percent unknown', card({ usage: { level: 1 } }), send],
+    // Unknown window stays a manual action on the fixed input-size estimate.
+    ['claude window unknown over 20万', card({ usage: { context: 250000, window: 0, percent: -1, level: 1 } }), send],
+    ['claude window unknown over 50万', card({ usage: { context: 600000, window: 0, percent: -1, level: 2 } }), send],
+    ['claude window unknown fallback without level', card({ usage: { context: 200000, window: 0, percent: -1 } }), send],
+    ['claude window unknown under 20万', card({ usage: { context: 199999, window: 0, percent: -1, level: 0 } }), ''],
     // BG282-01: since FT118-02 loomd pastes it into Codex's TUI.
     ['codex done', card({ engine: 'codex' }), send],
     ['codex working', card({ engine: 'codex', state: 'working' }), ''],

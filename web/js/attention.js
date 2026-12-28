@@ -1,4 +1,4 @@
-import { attention } from './agentstate.js';
+import { attention, attentionKind } from './agentstate.js';
 import { unmanagedAgents } from './manual-agents.js';
 import { compareCacheExpiry } from './usage.js';
 
@@ -148,6 +148,14 @@ export function attentionQueue(byWs, workspaces = [], now = Date.now(), terminal
   }
   rows.sort((x, y) => (y.rank - x.rank) || compareCacheExpiry(x.a.cacheExpiresAt || x.a.usage?.cache?.expiresAt, y.a.cacheExpiresAt || y.a.usage?.cache?.expiresAt, now) || (x.at - y.at) || (x.wsAt - y.wsAt) || (x.i - y.i));
   return rows.map((r) => r.a);
+}
+
+// 「下一个做完未看的 Agent」: the done-and-unseen part of the same queue
+// (attention rank 2, overview's `u` and ⌃⌘J share the rule), longest waiting
+// first. A finished turn stays in the queue only while its existing unread
+// state holds; reading it never needs a second notion of "seen".
+export function unreadQueue(queue, now = Date.now()) {
+  return (queue || []).filter((a) => attentionKind(a, now) === 'unread');
 }
 
 // The entry after the one the user is on: the terminal they are looking at if

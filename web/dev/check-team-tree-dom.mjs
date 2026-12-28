@@ -239,7 +239,7 @@ function renderSidebar(history, tasksByWs = {}, { active = 'ws' } = {}) {
   sidebarApp.agentsByWs.set('ws', [agent, { ...agent, run: 'ordinary', terminal: 'plain', title: '预览', leader: false, members: [], created: new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString() }]);
   const out = [], drawnItems = [];
   sidebar.namespace.renderProjects({ view: { id: 'self', kind: 'local', name: '本地' }, focused: true, projects, workspaces },
-    { multi: false, needle: '', activeFilter: 'all', out, currentAgent: 'term', nextGroups: new Map(), drawnItems, cards: new Map() });
+    { multi: false, needle: '', activeFilter: 'all', out, currentAgent: 'term', nextGroups: new Map(), drawnItems, cards: new Map(), previewSyncs: [] });
   for (const node of out) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
   tree.replaceChildren(...out);
   const rows = tree.querySelectorAll('.t-row');

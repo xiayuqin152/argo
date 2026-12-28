@@ -30,7 +30,7 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
+import { agentRows, agentPreview, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
 import { unseenIn, markSeen } from './seen-all.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge } from './lead-badge-model.js';
@@ -53,8 +53,8 @@ import { count } from './perf.js';
 import { errorLine } from './error-model.js';
 import { endReason, earlyEnd } from './end-reason-model.js';
 import { pendingText } from './restore-model.js';
-import { HOOK_FAILURE_TEXT, RESTART_LABEL, hookFailureTitle, saidParts, runningWorkflows, workflowLine } from './agent-insight-model.js';
-import { askText, unmanagedAgents } from './manual-agents.js';
+import { HOOK_FAILURE_TEXT, RESTART_LABEL, hookFailureTitle, runningWorkflows, workflowLine } from './agent-insight-model.js';
+import { unmanagedAgents } from './manual-agents.js';
 import { acknowledgeWaiting } from './agentstate.js';
 import { requirementLine } from './taskflow-model.js';
 import { answerable, answerMenuItems } from './agent-answer.js';
@@ -1107,6 +1107,17 @@ function restoreTreeScroll(saved) {
   }
 }
 
+// patchChildren may keep an existing row element instead of the freshly built
+// one; keep the card's terminal → row map pointing at the mounted element.
+function updateAgentRows(card, placed) {
+  const rows = card._agentRows ??= new Map();
+  rows.clear();
+  for (const r of placed) {
+    const id = r?.dataset?.id;
+    if (typeof id === 'string' && id.startsWith('agent:')) rows.set(id.slice('agent:'.length), r);
+  }
+}
+
 export function render() {
   if (!treeEl) return;
   // Never replace the row under a pressed pointer: the browser would then
@@ -1244,6 +1255,7 @@ export function render() {
         if (children) {
           const placed = patchChildren(node, children);
           for (let i = 0; i < placed.length; i++) if (children[i] === keep) keep = tabStopRow = placed[i];
+          updateAgentRows(node, placed);
         }
         return node;
       }
@@ -1262,6 +1274,7 @@ export function render() {
         placed[i]._sidebarKey = next[i]._sidebarKey;
         if (next[i] === keep) keep = tabStopRow = placed[i];
       }
+      updateAgentRows(card, placed);
       return card;
     });
     const placedTop = patchChildren(treeEl, stable);
@@ -1356,6 +1369,17 @@ function renderPinned({ view, focused, workspaces, layout }, { projectMap, multi
 // switches; opening one on another host moves the page to that host first.
 function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
   const hostID = view.id;
+  const now = Date.now();
+  // A cached project or workspace skips agentRowEl. Refresh only the mounted
+  // rows' tooltips, without invalidating the layout for each new reply.
+  const keepAgentRows = (ws, visible) => {
+    const card = cards.get(`${hostID}|${ws.id}`);
+    drawnItems.push(...visible);
+    for (const item of visible) {
+      const row = card?._agentRows.get(item.terminalId);
+      if (row) row._previewSync(previewFor(ws, item, hostID, now));
+    }
+  };
   const hostLayout = layout || (focused ? app.projectLayout : null) || { groups: [], pinnedProjects: [], pinnedWorkspaces: [] };
   const pickedOnHost = !!(pickedAgent && sameHostID(pickedAgent.host, hostID));
   const hostCurrentAgent = pickedAgent ? (pickedOnHost ? pickedAgent.id : null) : (focused ? currentAgent : null);
@@ -1599,7 +1623,8 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       if (open) {
         for (const { ws, items, wsHit, hits } of shown) {
           if (items.length > 0 && (!collapsed.has(ws.id) || filtering)) {
-            drawnItems.push(...(statusFiltering || (needle && !projectHit && !wsHit) ? hits : items));
+            const visible = statusFiltering || (needle && !projectHit && !wsHit) ? hits : items;
+            keepAgentRows(ws, visible);
           }
         }
       }
@@ -1629,7 +1654,7 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       // carried by the mounted card, so removed/hidden cards retain no history.
       if (key !== null && previous?._sidebarKey === key) {
         previous._sidebarGroup = groupId;
-        if (agentOpen) drawnItems.push(...visible);
+        if (agentOpen) keepAgentRows(ws, visible);
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!hostCurrentAgent && visible.some((it) => it.terminalId === hostCurrentAgent);
@@ -1696,14 +1721,14 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
         h('span', { title: ws.path }, detail)), ws.path, detail));
       if (!sessionMode && disclosure) cardRows.push(disclosure);
       if (focused && ws.id === app.wsId && !filtering) cardRows.push(...sshDropRows(ws));
-      const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
       const previousSublists = showDelegates ? new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n])) : null;
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = (pickedOnHost ? pickedAgent.ws === ws.id : (focused && ws.id === app.wsId)) && item.terminalId === hostCurrentAgent;
         const preview = showDelegates && delegatePreview(item, item.run && tasks.get(item.run), filtering);
         const badge = item.agent?.leader ? preview?.total || 0 : 0;
-        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge, multi ? hostID : null));
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previous?._agentRows.get(item.terminalId),
+          rowMeta?.get(item), badge, multi ? hostID : null, previewFor(ws, item, hostID, now)));
         if (!preview) continue;
         const { view, visible, total } = preview;
         const count = badge ? 0 : total;
@@ -1817,6 +1842,15 @@ function agentItems(ws, terminals = agentTerminals(), hostID = ws.hostID || acti
   return rows;
 }
 const agentTitle = (item) => rowTitle(item, cliLabel);
+// Preview content is read from this row's own host-bound summary/terminal;
+// a same-id card or terminal stamped with another host yields nothing.
+function previewFor(ws, item, hostID, now = Date.now()) {
+  const card = item?.managed ? item.agent : null;
+  const host = ws?.hostID || hostID || '';
+  const trusted = (!card?.hostID || !host || sameHostID(card.hostID, host))
+    && (!item?.hostID || !host || sameHostID(item.hostID, host));
+  return agentPreview(item, { trusted, now });
+}
 // FT129-03: a waiting row says when its prompt cache goes cold (≤ 5 min).
 const rowCacheText = (item) => item.managed ? cacheSoonText(item.status, item.agent?.usage?.cache?.expiresAt) : '';
 // Only explicit aliases shorten a reported model; unrecognised IDs stay exact.
@@ -1827,7 +1861,7 @@ const SIDEBAR_MODELS = {
   'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
   'claude-haiku-4-5': 'haiku 4.5',
 };
-function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0, host = null) {
+function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0, host = null, pv = previewFor(ws, item, host)) {
   const sessionMode = app.settings?.workspaceMode === 'session';
   const showDelegates = !sessionMode;
   const gi = pre ? pre.gi : sidebarGroupItem(item, { showDelegates });
@@ -1838,7 +1872,11 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const trailing = pre ? pre.tr : rowTrailingSignal({ word, cache, indicator, age });
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
   const key = groupSig([ws.id, ws.hostID || '', host || '', showDelegates, gi, lvl, selected, total, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
-  if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
+  if (key !== null && previous?._sidebarKey === key) {
+    previous._previewSync(pv);
+    count('patch.sidebarAgentKept');
+    return previous;
+  }
   const title = agentTitle(item);
   const parts = titleParts(title);
   const topic = topicParts(parts.topic);
@@ -1852,8 +1890,6 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const extra = (item.run || item.terminalId) ? navExtras.map((fn) => fn(navExtraArg(item, ws.id))).filter(Boolean) : [];
   // FT68-01: the run's own status hook fails, so the state shown may be stale.
   const hook = managed ? item.agent?.hookFailure : null;
-  // FT97-01: what it said last this turn, in the tooltip only.
-  const said = managed ? saidParts(item.agent?.said, item.status === 'working') : null;
   // Keep workflow progress in the complete row description.
   const run = showDelegates && runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0];
   const bgCount = managed ? (item.agent?.backgroundCommands || 0) : (item.backgroundCommands || 0);
@@ -1873,13 +1909,13 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     item.handed ? handedText(item.agent.handedTo) : '', riskyTip(item.agent?.risky),
     run && workflowLine(run).title, scheduledText(item.scheduled),
     terminalContinueText(item.terminalContinue),
-    managed && asking(item.agent) ? item.agent.endsAsking : '',
     managed && wakeupOf(item.agent) ? stateLabel(item.agent) : '',
     plan && chipLabel(plan), continueChip(item.agent?.continue || liveCard(item.run, hostByWs)?.continue),
     ...extra.map((x) => x.label),
   ].map((x) => typeof x === 'string' ? x : x?.title || x?.textContent).filter(Boolean);
   const status = [item.stateText || '状态未知', word?.text, age && `状态已持续 ${age}`].filter(Boolean).join('，');
-  const aria = [title, tag, engine, model || '模型未知', leadTitle, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
+  const ariaBase = [title, tag, engine, model || '模型未知', leadTitle, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean);
+  const titleBase = [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean);
   const titleNode = h('span.nm.agent-title' + (tag ? '.tagged' : ''),
     parts.type ? h('span.agent-title-field', parts.type) : null,
     parts.type ? h('span.agent-title-sep', ' | ') : null,
@@ -1892,8 +1928,8 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const node = row({
     sig: host ? [host, agentRowSig(ws.id, item)] : agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, host, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' || indicator === 'background' ? ' is-working' : ''),
     selected,
-    label: aria,
-    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    label: ariaBase.join('，'),
+    title: titleBase.join('\n'),
     kids: [statusEl(indicator, { sm: true, label: status }),
       cliLogo(item.profile, item.engine),
       titleNode,
@@ -1917,6 +1953,15 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     menu: (x, y) => agentMenu(x, y, ws, item, title),
     noMore: true,
   });
+  // Preview content lives only in the row's native tooltip and aria-label.
+  node._previewSync = ({ hintFull, full, meta }) => {
+    const cue = [hintFull && `最近任务：${hintFull}`, full, meta].filter(Boolean);
+    const label = [...ariaBase, ...cue].join('，');
+    if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label', label);
+    const tip = [...titleBase, ...cue].join('\n');
+    if (node.getAttribute('title') !== tip) node.setAttribute('title', tip);
+  };
+  node._previewSync(pv);
   node._sidebarKey = key;
   return node;
 }

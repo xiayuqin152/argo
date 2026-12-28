@@ -710,9 +710,14 @@ export function createApi(hostClient) {
   retryLaunch: (id) => req('POST', `/api/launches/${enc(id)}/retry`),
   attachBackground: (body) => req('POST', '/api/agents/background/attach', body),
   backgroundAction: (action, body) => req('POST', `/api/agents/background/${action}`, body),
+  // Lightweight model/state projection for the Chat model picker and idle wait.
+  agentModelState: (run, signal = null) => req('GET', `/api/agents/${enc(run)}/model-state`, undefined, { quiet: true, signal }),
   // kit: also what the Agent carries (tools, permission, rule files; FT68-02/FT77-01).
-  agent: (run, { kit = false, signal = null, conditional = null } = {}) => waitingSeenRead(hostClient.hostID, async () => {
-    const reply = cloneEnvelope(await req('GET', `/api/agents/${enc(run)}${kit ? '?kit=1' : ''}`, undefined, { signal, conditional }));
+  // images: pass true only when a view actually displays process images; the
+  // default compact read omits embedded base64 data while keeping image entries.
+  agent: (run, { kit = false, signal = null, conditional = null, images = false } = {}) => waitingSeenRead(hostClient.hostID, async () => {
+    const query = [kit ? 'kit=1' : '', images ? '' : 'images=0'].filter(Boolean).join('&');
+    const reply = cloneEnvelope(await req('GET', `/api/agents/${enc(run)}${query ? '?' + query : ''}`, undefined, { signal, conditional }));
     if (conditional && reply.notModified) reply.data = conditional.data;
     return reply;
   }, (reply) => {
@@ -737,13 +742,14 @@ export function createApi(hostClient) {
   sessionHandoff: (id, { ws, engine, source }, q = '', signal = null) => req('GET', `/api/sessions/${enc(id)}/handoff?${qs({ ws, engine, source })}${q ? '&' + q : ''}`, undefined, { signal }),
   markHanded: (run, to) => req('PUT', `/api/agents/${enc(run)}/handed`, { run: to }),
   clearHanded: (run) => req('DELETE', `/api/agents/${enc(run)}/handed`),
-  member: (run, id, { signal = null, conditional = null } = {}) => req('GET', `/api/agents/${enc(run)}/members/${enc(id)}`, undefined, { signal, conditional }),
+  member: (run, id, { signal = null, conditional = null, images = false } = {}) => req('GET', `/api/agents/${enc(run)}/members/${enc(id)}${images ? '' : '?images=0'}`, undefined, { signal, conditional }),
   taskReportComparison: (run, execution, { ws, signal = null } = {}) => req('GET', `/api/agents/${enc(run)}/task-reports/${enc(execution)}/previous?${qs({ ws })}`, undefined, { signal, retryRead: false }),
   teamReportSearch: (run, ws, q, { history = false, offset = 0, signal } = {}) => req('GET',
     `/api/agents/${enc(run)}/report-search?${qs({ ws, q, history: history ? '1' : undefined, offset: offset || undefined })}`, undefined, { signal }),
   // pick: {turn} (1-based position among the user turns) or {prompt} (its native id); none is the latest.
-  agentAnswer: (run, { turn, prompt, session } = {}) => {
-    const q = qs({ turn: turn || undefined, prompt: prompt || undefined, session: session || undefined });
+  // images: pass true when the process is expanded and its images are shown.
+  agentAnswer: (run, { turn, prompt, session, images = false } = {}) => {
+    const q = qs({ turn: turn || undefined, prompt: prompt || undefined, session: session || undefined, images: images ? undefined : 0 });
     return req('GET', `/api/agents/${enc(run)}/answer${q ? '?' + q : ''}`);
   },
   agentPlan: (run, id, opts) => req('GET', `/api/agents/${enc(run)}/plan?id=${enc(id)}`, undefined, opts),
@@ -788,13 +794,13 @@ export function createApi(hostClient) {
   sessionRef: (ws, engine, id, source) => req('GET', `/api/complete/session-ref?${qs({ ws, engine, id, source })}`, undefined, { quiet: true }),
   slashCommands: () => req('GET', '/api/slash-commands', undefined, { quiet: true }),
   // v1.10
-  agentReset: (run) => req('POST', `/api/agents/${enc(run)}/reset`),
+  agentReset: (run) => req('POST', `/api/agents/${enc(run)}/reset?images=0`),
   interruptAgent: (run) => req('POST', `/api/agents/${enc(run)}/interrupt`), // FT13-01
   interruptTerminal: (id, target) => req('POST', `/api/terminals/${enc(id)}/interrupt`, { target }),
   restartAgent: (run, body) => pageLaunch(`/api/agents/${enc(run)}/restart`, body), // FT13-02
   toolDrift: () => req('GET', '/api/agents/tool-drift'), // FT52-02
   profileSwitch: (to) => req('GET', `/api/agents/profile-switch?to=${enc(to)}`), // which Agents a restart on `to` can continue
-  agentSeen: (run, waitingIDs = [], opts = {}) => req('POST', `/api/agents/${enc(run)}/seen`, {
+  agentSeen: (run, waitingIDs = [], opts = {}) => req('POST', `/api/agents/${enc(run)}/seen?images=0`, {
     waitingIDs, ...(opts?.stateStartedAt ? { stateStartedAt: opts.stateStartedAt } : {}),
   }, { quiet: true }),
   terminalSeen: (id, waitingIDs = [], opts = {}) => req('POST', `/api/terminals/${enc(id)}/seen`, {
@@ -965,7 +971,7 @@ export function createApi(hostClient) {
   sendSession: (id, q, body) => req('POST', `/api/sessions/${enc(id)}/send?${qs(q)}`, body),
   sessionWakes: (id, q) => req('GET', `/api/sessions/${enc(id)}/wakes?${qs(q)}`),
   cancelSessionWake: (id, wake, q) => req('DELETE', `/api/sessions/${enc(id)}/wakes/${enc(wake)}?${qs(q)}`),
-  sessionAnswer: (id, q) => req('GET', `/api/sessions/${enc(id)}/answer?${qs(q)}`),
+  sessionAnswer: (id, q = {}) => req('GET', `/api/sessions/${enc(id)}/answer?${qs({ ...q, images: q?.images ? undefined : 0 })}`),
   sessionTranscript: (id, q) => req('GET', `/api/sessions/${enc(id)}/transcript?${qs(q)}`, undefined, { quiet: true, ...SLOW_READ }),
   // FT17-02 导出会话: the session's turns, masked by loomd; the file 「下载到 Mac」 fetches.
   sessionExport: (id, q) => req('GET', `/api/sessions/${enc(id)}/export?${qs(q)}`, undefined, { ...SLOW_READ }),

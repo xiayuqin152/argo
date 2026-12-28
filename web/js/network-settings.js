@@ -10,7 +10,7 @@ import { inNativeShell } from './bridge.js';
 import { showError, errorView } from './error-detail.js';
 import { GATEWAY_NOTE, gatewaySummary, refusalRows } from './gateway-refusals.js';
 import { effectiveSourceText, terminalsHint, terminalDirectText } from './network-model.js';
-import { disconnectNotes, disconnectRows } from './gateway-disconnects.js';
+import { disconnectNotes, disconnectRows, disconnectSummary } from './gateway-disconnects.js';
 
 const splitEntries = (text) => String(text || '').split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
 const joinEntries = (list) => (list || []).join('\n');
@@ -226,6 +226,8 @@ function gatewaySection(el, hostApi, alive) {
     // Local mode has no gateway: nothing to show.
     if (!report.enabled) { el.hidden = true; return; }
     const rows = refusalRows(report);
+    const summary = disconnectSummary(drops);
+    const dropRows = disconnectRows(drops);
     el.hidden = false;
     put(el,
       h('h3', '网关：谁能连进来'),
@@ -235,8 +237,9 @@ function gatewaySection(el, hostApi, alive) {
         : h('p.hint', '最近 24 小时没有被拒绝的连接。'),
       h('h3', 'Mac 断线记录'),
       notes.notice ? h('p.error-text.gw-drops-unreadable', notes.notice) : null,
-      drops.length
-        ? h('ul.gw-refusals.gw-drops', { 'aria-label': '最近的 Mac 断线' }, disconnectRows(drops).map(dropRow))
+      summary ? put(h('div.gw-drop-summary'), ...summary.lines.map((t) => h('p.hint', t))) : null,
+      dropRows.length
+        ? h('ul.gw-refusals.gw-drops', { 'aria-label': '最近的 Mac 断线' }, dropRows.map(dropRow))
         : h('p.hint', notes.empty),
       h('div.net-actions', h('button.btn.sm', { type: 'button', onclick: load }, '刷新')),
       status);

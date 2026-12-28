@@ -31,6 +31,7 @@ const saved = new Map([
 const storageWrites = [], calls = [], menus = [], dialogs = [], picks = [];
 const store = { get: (key, fallback) => saved.has(key) ? clone(saved.get(key)) : fallback,
   set: (key, value) => { saved.set(key, clone(value)); storageWrites.push(key); } };
+store.peek = store.get;
 Object.assign(real['./util.js'], { store, debounce: () => () => {}, soon: fn => fn });
 Object.assign(common, { store });
 const view = { id: 'self', kind: 'local', name: '本地', online: true, state: 'online' };
@@ -76,6 +77,7 @@ const api = new Proxy({
 const state = (await load('../js/state.js', {
   './api.js': { api, apiFor: () => api }, './caps.js': { boot: {} },
   './terminal-themes.js': { TERM_THEME_DEFAULTS: {} },
+  './appearance-model.js': await import(new URL('web/js/appearance-model.js', root)),
   './settings-sync.js': await import(new URL('web/js/settings-sync.js', root)),
   './native-layout.js': { hydrateNativeLayout: () => ({ blocked: false }) },
 })).namespace;
@@ -118,6 +120,8 @@ const pinModule = (await load('../js/project-layout.js', {
   './project-layout-model.js': await import(new URL('web/js/project-layout-model.js', root)),
 })).namespace;
 const sidebarOverrides = {
+  './bgtasks-model.js': await import(new URL('web/js/bgtasks-model.js', root)),
+  './bgtasks.js': { bgTasks: () => [] },
   './state.js': state, './api.js': { api, apiFor: () => api }, './ui.js': ui,
   './hosts.js': { hostViews: () => [view], hostView: () => view },
   './project-layout-model.js': await import(new URL('web/js/project-layout-model.js', root)),
@@ -214,7 +218,8 @@ const remoteModule = await load('../js/sidebar.js', sidebarOverrides, '\nexport 
 const remoteTree = new Element('div'), remoteRows = [];
 remoteModule.namespace.renderProjects({ view: { ...view, id: 'remote', kind: 'remote' }, focused: false,
   projects: clone(server.projects), workspaces: clone(server.workspaces) },
-{ multi: true, needle: '', tagged: new Set(), out: remoteRows, currentAgent: null, nextGroups: new Map(), drawnItems: [] });
+{ multi: true, needle: '', activeFilter: 'all', out: remoteRows, currentAgent: null, nextGroups: new Map(), drawnItems: [], cards: new Map(), previewSyncs: [] });
+for (const node of remoteRows) if (node._sidebarChildren) node.replaceChildren(...node._sidebarChildren);
 remoteTree.append(...remoteRows);
 assert.deepEqual(ids(remoteTree, 'project-row'), ['p3', 'p1', 'p2', 'p4'].map(id => 'project:remote:' + id));
 assert.equal(remoteTree.querySelectorAll('.project-group-row').length, 0);

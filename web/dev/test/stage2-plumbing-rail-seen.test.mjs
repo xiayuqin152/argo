@@ -394,7 +394,10 @@ test('Issue 1: AgentRail supports unmanaged terminalUserTurns, terminal-state, w
     terminalUserTurns: async (id, q, opts) => {
       userTurnCalls.push({ id, q, etag: opts.conditional?.etag });
       if (typeof nextResponse === 'function') return nextResponse(id, q, opts);
-      return nextResponse;
+      if (!nextResponse.data || nextResponse.data.waiting) return nextResponse;
+      return { ...nextResponse, data: {
+        identity: { engine: 'claude', session: q.session ?? pane.info.unmanaged.session.id }, ...nextResponse.data,
+      } };
     },
     terminalQuick: async (id, data, submit, opts) => {
       quickCalls.push({ id, data, submit, target: opts?.target });
@@ -663,14 +666,19 @@ test('AgentRail armHint during syncing/null term shows hint on TermFlow.ready(),
     requestAnimationFrame: (cb) => { const id = ++rafSeq; rafs.set(id, cb); return id; },
     cancelAnimationFrame: (id) => { cancelledRafs.push(id); rafs.delete(id); },
   });
+  const userTurnCalls = [];
   const fakeApi = {
-    agent: async () => ({
-      notModified: false, etag: '"e1"',
-      data: { userTurns: [
-        { id: 'u1:1', nativeId: 'u1', offset: 0, text: 'first prompt' },
-        { id: 'u2:1', nativeId: 'u2', offset: 120, text: 'second prompt' },
-      ] },
-    }),
+    agent: async () => { throw new Error('managed rail must not read full agent detail'); },
+    terminalUserTurns: async (id, q, opts) => {
+      userTurnCalls.push({ id, q, etag: opts.conditional?.etag });
+      return {
+        notModified: false, etag: '"e1"',
+        data: { identity: { run: 'run-1', engine: 'claude', session: 's1' }, userTurns: [
+          { id: 'u1:1', nativeId: 'u1', offset: 0, text: 'first prompt' },
+          { id: 'u2:1', nativeId: 'u2', offset: 120, text: 'second prompt' },
+        ] },
+      };
+    },
   };
   const modules = new Map();
   async function load(specifier) {
@@ -724,6 +732,8 @@ test('AgentRail armHint during syncing/null term shows hint on TermFlow.ready(),
   pane.rail = rail;
   await flush();
   assert.equal(rail.turns.length, 2);
+  assert.equal(userTurnCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(userTurnCalls[0])), { id: 'term-a1', q: {}, etag: '' });
 
   // 1. armHint while syncing=true and term=null must not attach hooks or arm timer yet.
   rail.armHint();
