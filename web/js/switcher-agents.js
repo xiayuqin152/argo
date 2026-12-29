@@ -7,7 +7,7 @@
 // waiting, then error, then newest), Agents before plain terminals. `rank`
 // re-orders one workspace's rows: main.js passes attentionRank (below) over
 // OR-026's attentionQueue, so ⌘K and ⌃⌘J agree.
-import { agentRows, agentPreview, EMPTY_PREVIEW } from './sidebar-model.js';
+import { agentRows, agentPreview, latestTaskHint, EMPTY_PREVIEW } from './sidebar-model.js';
 import { fuzzy } from './fuzzy.js';
 
 const base = (p) => String(p || '').split('/').filter(Boolean).pop() || '';
@@ -53,9 +53,10 @@ export function switcherAgentRows({ q, workspaces = [], wsId = null, agentsByWs 
       // A same-id card or terminal belonging to another host is not this row's
       // evidence: its reply/ask/hint must not become a preview here.
       const rowTrusted = trusted(r.agent, ws) && (!term || trusted(term, ws));
+      const pos = match(r.titleSource, [r.profile, r.engine, r.stateText, r.status, r.run, r.terminalId, cwd, latestTaskHint(r, rowTrusted)]);
+      if (!pos) continue;
       const preview = agentPreview(r, { trusted: rowTrusted, now });
-      const pos = match(r.titleSource, [r.profile, r.engine, r.stateText, r.status, r.run, r.terminalId, cwd]);
-      if (pos) group.push({ group: ws.name, ws: ws.id, kind: 'agent', terminal: r.terminalId, run: r.run, title: r.titleSource, pos, status: r.status, stateText: r.stateText, context: r.context, cwd, preview });
+      group.push({ group: ws.name, ws: ws.id, kind: 'agent', terminal: r.terminalId, run: r.run, title: r.titleSource, pos, status: r.status, stateText: r.stateText, context: r.context, cwd, preview });
     }
     for (const t of terminals) {
       if (!t || t.ws !== ws.id || !t.alive || t.agent?.run || t.unmanaged?.engine) continue;

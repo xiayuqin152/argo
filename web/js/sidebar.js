@@ -1511,9 +1511,10 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       const statusMatched = statusFiltering ? items.filter((it) => matchesStatusFilter(it, activeFilter)) : items;
       const query = !projectHit && !wsHit ? needle : '';
       const tasks = focused && showDelegates ? sidebarTasks(bgTasks(ws.id), items, { filter: activeFilter, needle: query }) : new Map();
+      const matchesQuery = (it) => matchesAgent(it, query, { trusted: previewTrusted(ws, it, hostID) });
       const hits = tasks.size
-        ? items.filter((it) => tasks.has(it.run) || (matchesStatusFilter(it, activeFilter) && (!query || matchesAgent(it, query))))
-        : query ? statusMatched.filter((it) => matchesAgent(it, query)) : statusMatched;
+        ? items.filter((it) => tasks.has(it.run) || (matchesStatusFilter(it, activeFilter) && (!query || matchesQuery(it))))
+        : query ? statusMatched.filter(matchesQuery) : statusMatched;
       // A nested workspace can belong to a different project than its parent.
       const origin = ws.projectId !== project.id ? projectMap.get(ws.projectId)?.name : '';
       return { entry, ws, items, wsHit, hits, tasks, origin, rowMeta: null };
@@ -1606,8 +1607,11 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
       }
       d.rowMeta = rowMeta;
       const taskSig = [...d.tasks].map(([run, list]) => [run, list.length, list.slice(0, VISIBLE_TASKS).map(taskSigOf)]);
+      // Latest task text is intentionally outside groupItems. A query can
+      // still change which sessions match without changing their count.
+      const hitKey = needle && !wsHit && !projectHit ? hits.map((it) => it.terminalId) : hits.length;
       d.key = groupSig([focused, showDelegates, needle, activeFilter, projectHit, navigationSig, hostSig, project.path, project.name, d.origin,
-        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, taskSig, wsHit, hits.length, collapsed.has(ws.id), activityOf(ws),
+        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, taskSig, wsHit, hitKey, collapsed.has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !filtering ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
@@ -1842,14 +1846,16 @@ function agentItems(ws, terminals = agentTerminals(), hostID = ws.hostID || acti
   return rows;
 }
 const agentTitle = (item) => rowTitle(item, cliLabel);
-// Preview content is read from this row's own host-bound summary/terminal;
-// a same-id card or terminal stamped with another host yields nothing.
+// Preview and search hints read only this row's own host-bound summary and
+// terminal; a same-id card or terminal stamped with another host yields nothing.
 function previewFor(ws, item, hostID, now = Date.now()) {
+  return agentPreview(item, { trusted: previewTrusted(ws, item, hostID), now });
+}
+function previewTrusted(ws, item, hostID) {
   const card = item?.managed ? item.agent : null;
   const host = ws?.hostID || hostID || '';
-  const trusted = (!card?.hostID || !host || sameHostID(card.hostID, host))
+  return (!card?.hostID || !host || sameHostID(card.hostID, host))
     && (!item?.hostID || !host || sameHostID(item.hostID, host));
-  return agentPreview(item, { trusted, now });
 }
 // FT129-03: a waiting row says when its prompt cache goes cold (≤ 5 min).
 const rowCacheText = (item) => item.managed ? cacheSoonText(item.status, item.agent?.usage?.cache?.expiresAt) : '';

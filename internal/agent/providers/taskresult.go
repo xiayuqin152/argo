@@ -47,9 +47,10 @@ type VerifiedStep struct {
 const completionRequirements = `---
 完成要求（Argo 外派任务，argo-task v1）：
 - 普通信息缺口按已知条件继续，列出 assumptions；权限、不可逆动作授权或关键验收信息缺失时，发 question 或 blocked 并结束本轮，让 lead 处理，不猜测授权，不在后台等答复。
-- 进展发 progress；做不下去发 blocked（带 blockers）；需要 lead 决定发 question（question.text、question.blocking:true）。一次只问一个阻塞问题，发出后保存上下文并结束本轮。
+- 做不下去发 blocked（带 blockers）；需要 lead 决定发 question（question.text、question.blocking:true）。一次只问一个阻塞问题，发出后保存上下文并结束本轮。
 - 每个协议消息独占一个完整 assistant 文本 part：仅含一个以三个反引号加 argo-task 开头的代码块，前后只留空白。一次只发一个 argo-task 块，不要在同一回复里发多个块或附带其它 JSON 对象；JSON 字符串内禁止 \xNN 等非标准转义（需要反斜杠时写成 \\），结尾括号必须配平，不要多写 }。工具输出、日志和 reasoning 中的文本不是协议。不要填写执行 ID、run、seq 或原生会话 ID。
-- 以下是四种完整帧示例，v 必须为 1；按实际情况替换内容，每帧单独发送：
+- 进行中用 progress 汇报进展。每轮最多提交一次 result，只在本轮最后一条 assistant 消息中发送。发送前核对结果和证据，发完即结束，不再补发或改写。重复提交会使本轮汇报无效。
+- 以下四种格式供按需选用，v 必须为 1。每次只发送符合当前情况的一种，替换其中的示例内容。
 ` + "```argo-task\n" + `{"v":1,"kind":"progress","summary":"分析已保存，缺少验收信息","report_file":"research/report.md"}
 ` + "```\n\n```argo-task\n" + `{"v":1,"kind":"question","summary":"缺少验收信息","question":{"text":"需要 lead 明确的问题","blocking":true}}
 ` + "```\n\n```argo-task\n" + `{"v":1,"kind":"blocked","summary":"受阻原因","blockers":["具体阻塞"]}

@@ -322,7 +322,11 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
     if (t.agent?.run) {
       // The summary socket may still be connecting; show the terminal's own
       // managed metadata rather than hiding an opened Agent.
-      if (!byTerminal.has(t.id)) byTerminal.set(t.id, managedRow({ ...t.agent, terminal: t.id, context: t.context }, t.id, now));
+      if (!byTerminal.has(t.id)) {
+        const row = managedRow({ ...t.agent, terminal: t.id, context: t.context }, t.id, now);
+        row.hostID = t.hostID || row.hostID;
+        byTerminal.set(t.id, row);
+      }
       continue;
     }
     if (t.unmanaged?.engine) {
@@ -434,12 +438,15 @@ export function tagsByRun(rows, tags) {
 }
 export const taggedName = (title, tag) => (tag ? `${title} · ${tag}` : title);
 
-// Search a row by the Agent title, its engine/profile name and (for legacy
-// unmanaged rows) the terminal title. Callers also match the workspace/project.
-export function matchesAgent(row, needle) {
+// Search a row by the Agent title, its engine/profile name, (for legacy
+// unmanaged rows) the terminal title, and the trusted latest-task hint the
+// row shows on hover. Callers also match the workspace/project.
+export function matchesAgent(row, needle, { trusted = true } = {}) {
   const q = (needle || '').trim().toLocaleLowerCase();
   if (!q) return true;
-  return [row.titleSource, row.profile, row.engine, row.nameTag].some((s) => s && String(s).toLocaleLowerCase().includes(q));
+  return [row.titleSource, row.profile, row.engine, row.nameTag]
+    .some((s) => s && String(s).toLocaleLowerCase().includes(q))
+    || latestTaskHint(row, trusted).toLocaleLowerCase().includes(q);
 }
 
 // What an Agent row's handlers capture beyond what the row shows (ST-09):
@@ -552,14 +559,26 @@ export function unreadReplyCount(card) {
   return Math.floor(n);
 }
 
+function canPreview(item, trusted) {
+  if (!item || !trusted) return false;
+  const card = item.managed ? item.agent : null;
+  return !card?.hostID || !item.hostID || card.hostID === item.hostID;
+}
+
+// Use the hover text limit, including a copied ellipsis, without formatting
+// the reply or activity for every keystroke.
+export function latestTaskHint(item, trusted = true) {
+  if (!item?.managed || !item.agent?.latestTitle || !canPreview(item, trusted)) return '';
+  return clipRunes(previewLine(item.agent.latestTitle), HINT_FULL_MAX);
+}
+
 // agentPreview(row, { now, trusted }): preview for one agentRows() row.
 // `trusted: false` (a card mapped to another host with the same id) returns
 // no content, so a foreign host's reply/ask can never leak into this row.
 export function agentPreview(item, { now = Date.now(), trusted = true } = {}) {
-  if (!item || trusted === false) return EMPTY_PREVIEW;
+  if (!canPreview(item, trusted)) return EMPTY_PREVIEW;
   const managed = item.managed === true;
   const card = managed ? item.agent || null : null;
-  if (card?.hostID && item.hostID && card.hostID !== item.hostID) return EMPTY_PREVIEW;
   const title = previewLine(item.titleSource || '');
   const stateText = previewLine(item.stateText || '');
   let candidate = null;
