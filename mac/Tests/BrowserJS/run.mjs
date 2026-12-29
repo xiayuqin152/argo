@@ -168,6 +168,71 @@ try {
     const native = await pw.evaluate(() => String(navigator.permissions.query).includes('[native code]'));
     assert.equal(native, true);
   });
+  await test('synthetic hover emits pointer/mouse enter+moves once, leaves old target, and hovers disabled controls', async () => {
+    await pw.evaluate(() => {
+      window.hoverLog = [];
+      const types = ['click', 'pointerover', 'pointerenter', 'pointermove', 'pointerout', 'pointerleave',
+        'mouseover', 'mouseenter', 'mousemove', 'mouseout', 'mouseleave'];
+      const track = (el, name) => { for (const t of types) el.addEventListener(t, e => window.hoverLog.push(`${name}:${t}:${e.isTrusted}`)); };
+      const b1 = document.getElementById('b1');
+      track(b1, 'b1');
+      const add = (id, text, disabled) => {
+        const b = document.createElement('button');
+        b.id = id; b.disabled = disabled;
+        const label = document.createElement('span');
+        label.textContent = text;
+        b.appendChild(label);
+        b.style.cssText = 'display:block;width:120px;height:30px';
+        b1.after(b); track(b, id);
+      };
+      add('hover-b2', '第二个按钮', false);
+      add('hover-b3', '禁用按钮', true);
+      document.getElementById('hover-b3').addEventListener('mouseover', e => { window.hoverChild = e.target.localName; });
+    });
+    const b1 = ref(/button "提交" \[ref=(e\d+)\]/);
+    const at1 = await page.actionable(b1, 'hover');
+    await page.frames.commitWrite({ ref: b1 });
+    assert.equal(at1.hidden, false, 'visible pages keep the native hover path');
+    await page.call(b1, 'syntheticHover', at1.x, at1.y);
+    assert.deepEqual(await pw.evaluate(() => window.hoverLog.splice(0)), [
+      'b1:pointerover:false', 'b1:pointerenter:false', 'b1:mouseover:false', 'b1:mouseenter:false',
+      'b1:pointermove:false', 'b1:mousemove:false',
+    ]);
+    await page.call(b1, 'syntheticHover', at1.x, at1.y);
+    assert.deepEqual(await pw.evaluate(() => window.hoverLog.splice(0)),
+      ['b1:pointermove:false', 'b1:mousemove:false'], 'same element does not repeat enter/over');
+
+    const b2 = (await page.find({ role: 'button', name: '第二个按钮', exact: true })).matches[0].ref;
+    const at2 = await page.actionable(b2, 'hover');
+    await page.frames.commitWrite({ ref: b2 });
+    await page.call(b2, 'syntheticHover', at2.x, at2.y);
+    assert.deepEqual(await pw.evaluate(() => window.hoverLog.splice(0)), [
+      'b1:pointerout:false', 'b1:pointerleave:false', 'b1:mouseout:false', 'b1:mouseleave:false',
+      'hover-b2:pointerover:false', 'hover-b2:pointerenter:false', 'hover-b2:mouseover:false', 'hover-b2:mouseenter:false',
+      'hover-b2:pointermove:false', 'hover-b2:mousemove:false',
+    ]);
+
+    const b3 = (await page.find({ role: 'button', name: '禁用按钮', exact: true })).matches[0].ref;
+    const at3 = await page.actionable(b3, 'hover');
+    assert.equal(at3.ok, true, 'disabled controls stay hoverable');
+    await page.frames.commitWrite({ ref: b3 });
+    await page.call(b3, 'syntheticHover', at3.x, at3.y);
+    assert.equal(await pw.evaluate(() => window.hoverChild), 'span', 'mouseover bubbles from the rendered label');
+    const log3 = await pw.evaluate(() => window.hoverLog.splice(0));
+    assert.deepEqual(log3.filter(x => x.startsWith('hover-b3:')), [
+      'hover-b3:pointerover:false', 'hover-b3:pointerenter:false', 'hover-b3:mouseover:false', 'hover-b3:mouseenter:false',
+      'hover-b3:pointermove:false', 'hover-b3:mousemove:false',
+    ]);
+    // A moving target after actionability must not dispatch to its replacement.
+    await pw.evaluate(() => { document.getElementById('hover-b3').style.transform = 'translateX(200px)'; });
+    await assert.rejects(page.call(b3, 'syntheticHover', at3.x, at3.y), /悬停位置已变化或被遮挡/);
+    assert.deepEqual(await pw.evaluate(() => window.hoverLog), []);
+    await pw.evaluate(() => {
+      document.getElementById('hover-b2')?.remove();
+      document.getElementById('hover-b3')?.remove();
+      window.hoverLog = [];
+    });
+  });
 
   await test('text, hasText, pageSize, boxes', async () => {
     assert.match(await page.frames.text(), /你好，世界/);

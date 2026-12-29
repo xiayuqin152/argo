@@ -288,6 +288,9 @@ func actionLine(op string, out map[string]any) string {
 	case "click":
 		return "已点击"
 	case "hover":
+		if out["method"] == "dom-synthetic" {
+			return "已发送后台悬停事件（脚本合成，不触发纯 CSS :hover）"
+		}
 		return "已悬停"
 	case "fill":
 		v, _ := out["value"].(string)
