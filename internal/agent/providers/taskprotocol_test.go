@@ -86,6 +86,19 @@ func TestTaskGuidanceExamples(t *testing.T) {
 	}
 }
 
+func TestTaskDuplicateResultInvalidatesRound(t *testing.T) {
+	t.Parallel()
+	task := TaskMeta{ProtocolVersion: 1, Status: TaskDone, Coordination: &TaskCoordination{NativeComplete: true}}
+	first := TaskFrame{Version: 1, Kind: "result", Report: successfulReport()}
+	appendTaskMessage(&task, first, TaskSource{Offset: 1})
+	revised := TaskFrame{Version: 1, Kind: "result", Report: successfulReport()}
+	revised.Report.Summary = "修订说明"
+	appendTaskMessage(&task, revised, TaskSource{Offset: 2})
+	if got := taskOutcome(task); got != OutcomeProtocolError || task.Report != first.Report {
+		t.Fatalf("conflicting result: got %s, report %+v", got, task.Report)
+	}
+}
+
 func TestTaskGuidanceRejectsInvalidFrames(t *testing.T) {
 	t.Parallel()
 	examples := taskGuidanceExamples(t, TaskInput(Role{}, TaskMeta{}, "fixture only"))

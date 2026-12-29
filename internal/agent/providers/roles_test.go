@@ -235,6 +235,11 @@ func TestTaskInputCarriesRoleAndCompletionRequirements(t *testing.T) {
 	if strings.Contains(more, "你的角色") || !strings.Contains(more, "追加指令") || !strings.Contains(more, "完成要求") {
 		t.Fatalf("continuation input:\n%s", more)
 	}
+	for _, text := range []string{in, more} {
+		if !strings.Contains(text, "每轮最多提交一次 result") || !strings.Contains(text, "最后一条 assistant 消息") {
+			t.Fatal("missing end-of-round result instructions")
+		}
+	}
 }
 
 type tasker struct{ t *testing.T }
