@@ -570,3 +570,45 @@ test('unmanagedDisplayStatus preserves done without stateAt and unknown, and pro
     members: [{ id: 's1', status: 'waiting', ended: zero }],
   }), 'done');
 });
+
+test('matchesAgent finds a row by its trusted latest task title while keeping existing fields', () => {
+  const card = (extra = {}) => ({
+    run: 'r', terminal: 't', title: '自定义会话', profile: 'claude', engine: 'claude', state: 'done',
+    created: iso(60e3), ...extra,
+  });
+  const row = (extra = {}) => agentRows('w', [card(extra)], [], now)[0];
+  // Existing title/engine/tag matching stays.
+  assert.equal(matchesAgent({ ...row(), nameTag: 'feat-b · Gemini CLI' }, 'gemini cli'), true);
+  assert.equal(matchesAgent(row(), '自定义'), true);
+  assert.equal(matchesAgent(row(), 'claude'), true);
+  // Latest task: Chinese, English, case-insensitive, query trimmed, with or without a copied ellipsis.
+  assert.equal(matchesAgent(row({ latestTitle: '修复 | 账单链路灰度核对' }), ' 账单链路 '), true);
+  assert.equal(matchesAgent(row({ latestTitle: 'Feature | Export Billing' }), 'EXPORT billing'), true);
+  assert.equal(matchesAgent(row({ latestTitle: '修复 | 账单链路…' }), '账单链路'), true);
+  assert.equal(matchesAgent(row({ latestTitle: '修复 | 账单链路…' }), '链路…'), true);
+  assert.equal(matchesAgent(row({ latestTitle: '修复 | 账单链路' }), '不存在'), false);
+  // The visible hover range is 140 runes; clipped text beyond it is not searched.
+  const long = '任务' + '甲'.repeat(200) + '乙';
+  assert.equal(matchesAgent(row({ latestTitle: long }), '甲'.repeat(100)), true);
+  assert.equal(matchesAgent(row({ latestTitle: long }), '乙'), false);
+  // Reply/ask/said/activity text never participates.
+  const reply = row({ reply: '秘密回复词', latestTitle: '修复 | 账单链路' });
+  assert.equal(matchesAgent(reply, '秘密回复'), false);
+  const said = row({ state: 'working', said: { text: '正在读秘密文件' }, latestTitle: '修复 | 账单链路' });
+  assert.equal(matchesAgent(said, '秘密文件'), false);
+  // Old cards without latestTitle and hand-started rows keep their behavior.
+  assert.equal(matchesAgent(row(), '账单'), false);
+  const manual = agentRows('w', [], [{ id: 'tu', ws: 'w', alive: true, title: '手动终端', created: iso(60e3), unmanaged: { engine: 'codex', latestTitle: '忽略' } }], now)[0];
+  assert.equal(matchesAgent(manual, '手动'), true);
+  assert.equal(matchesAgent(manual, '忽略'), false);
+});
+
+test('matchesAgent refuses a same-id latest task from another host', () => {
+  const card = { run: 'r', terminal: 't', title: '同名任务', profile: 'claude', engine: 'claude', state: 'done', latestTitle: '其他主机的最近任务', hostID: 'host-b' };
+  const row = agentRows('w', [card], [], now)[0];
+  assert.equal(matchesAgent(row, '其他主机', { trusted: false }), false);
+  assert.equal(matchesAgent(row, '其他主机'), true, 'trusted default follows the row card');
+  const mismatched = { ...row, hostID: 'host-a', agent: { ...card } };
+  assert.equal(matchesAgent(mismatched, '其他主机'), false, 'card host mismatch yields no hint');
+  assert.equal(matchesAgent(mismatched, '同名'), true, 'title matching still works');
+});

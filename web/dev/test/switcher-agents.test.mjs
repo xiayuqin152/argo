@@ -115,3 +115,30 @@ test('recent rows are capped at six after filtering and read updated titles/stat
   assert.equal(updated[1].title, 'renamed agent');
   assert.equal(updated[1].status, 'working');
 });
+
+test('switcher finds Agents by trusted latest task without highlighting the title', () => {
+  const w = [{ id: 'w', name: '项目', hostID: 'host-a' }];
+  const card = {
+    run: 'r1', terminal: 't1', ws: 'w', hostID: 'host-a', title: '自定义会话',
+    latestTitle: '修复 | 账单链路…', profile: 'claude', engine: 'claude', state: 'done',
+    reply: '秘密回复词', created: '2026-11-06T01:00:00Z',
+  };
+  const terms = [{ id: 't1', ws: 'w', hostID: 'host-a', alive: true, agent: { run: 'r1' } }];
+  const lookup = (q, extra = {}) => switcherAgentRows({ q, workspaces: w, wsId: 'w', agentsByWs: new Map([['w', [card]]]), terminals: terms, hostID: 'host-a', ...extra });
+  const hit = lookup(' 账单链路 ');
+  assert.equal(lookup(card.latestTitle)[0].run, card.run);
+  assert.deepEqual(hit.map((r) => r.terminal), ['t1']);
+  assert.deepEqual(hit[0].pos, [], 'a latest-task hit keeps the no-position highlight semantics');
+  assert.equal(lookup('秘密回复').length, 0, 'reply text does not match');
+  assert.ok(lookup('自定义')[0].pos.length > 0, 'ordinary title matching still highlights');
+  const english = lookup('export billing', { agentsByWs: new Map([['w', [{ ...card, latestTitle: 'Feature | Export Billing' }]]]) });
+  assert.deepEqual(english.map((r) => [r.terminal, r.pos]), [['t1', []]]);
+  // Same-id card from another host never matches.
+  const foreign = new Map([['w', [{ ...card, hostID: 'host-b', latestTitle: '其他主机任务' }]]]);
+  assert.equal(lookup('其他主机', { agentsByWs: foreign }).length, 0);
+  assert.equal(lookup('账单链路', { terminals: [{ ...terms[0], hostID: 'host-b' }] }).length, 0);
+  // Old cards without latestTitle still match by title only.
+  const old = new Map([['w', [{ ...card, latestTitle: undefined }]]]);
+  assert.equal(lookup('自定义', { agentsByWs: old }).length, 1);
+  assert.equal(lookup('账单链路', { agentsByWs: old }).length, 0);
+});

@@ -58,6 +58,8 @@ test('preview is one readable line, truncated with a longer hover title, and avo
   assert.equal(withHint.hintFull, '修复 | 新一轮任务');
   assert.equal(previewOf({ ...card, title: '我的名称', latestTitle: '我的名称', reply: '完成了' }).hint, '');
   assert.equal(previewOf({ ...card, title: '我的名称', latestTitle: '完成了', reply: '完成了' }).hint, '', 'hint equals preview');
+  const repeated = '同一段文字'.repeat(32);
+  assert.equal(previewOf({ ...card, latestTitle: repeated, reply: repeated }).hint, '', 'compare before clipping the hint for hover');
   assert.equal(previewOf({ ...card, title: '我的名称', latestTitle: 'x'.repeat(80) }).hint.endsWith('…'), true);
 });
 

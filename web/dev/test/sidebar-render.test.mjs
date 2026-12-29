@@ -874,3 +874,71 @@ test('same-id card from another host never leaks its preview into this host side
   assert.ok(!row.getAttribute('aria-label').includes('其他主机任务'));
   assert.ok(!row.textContent.includes('其他主机的秘密回复'));
 });
+
+test('sidebar search finds trusted latest tasks, refreshes rotated hits, and keeps no-query refreshes in place', () => {
+  const p = page({ workspaces: 1, sessions: 2 });
+  const [a, b] = p.app.agentsByWs.get('w0');
+  Object.assign(a, { title: '自定义 A', latestTitle: '修复 | 账单链路…', state: 'done', reply: '秘密回复词' });
+  Object.assign(b, { title: '自定义 B', latestTitle: 'Feature | Export Billing', state: 'done' });
+  p.render();
+
+  p.setQuery(' 账单链路 ');
+  const rowA = p.row('term-0-0');
+  assert.ok(rowA);
+  assert.equal(p.row('term-0-1'), null);
+  const title = assertSingleLineRow(rowA);
+  assert.match(title.textContent, /自定义 A/);
+  assert.match(rowA.getAttribute('title'), /最近任务：修复 \| 账单链路/);
+  assert.match(rowA.getAttribute('aria-label'), /最近任务：修复 \| 账单链路/);
+  assert.ok(!rowA.textContent.includes('账单链路'), 'latest task stays in the tooltip only');
+
+  p.setQuery('秘密回复');
+  assert.equal(p.row('term-0-0'), null, 'reply text does not match');
+  p.setQuery('  export billing ');
+  assert.equal(p.row('term-0-0'), null);
+  assert.ok(p.row('term-0-1'), 'English latest task matches case-insensitively');
+
+  // Same query, same session set and same hit count, but the hit moves to
+  // another session: the cached workspace must not keep the old row.
+  p.setQuery('账单链路');
+  assert.ok(p.row('term-0-0'));
+  assert.equal(p.row('term-0-1'), null);
+  a.latestTitle = '另一个任务';
+  b.latestTitle = '修复 | 账单链路';
+  p.reset();
+  p.setQuery('账单链路');
+  assert.equal(p.row('term-0-0'), null);
+  const rotated = p.row('term-0-1');
+  assert.ok(rotated, 'rotated latest-task hit is drawn');
+  assert.match(assertSingleLineRow(rotated).textContent, /自定义 B/);
+
+  // Ordinary no-query activity/latest-task refreshes still update in place.
+  p.setQuery('');
+  const kept = p.row('term-0-0');
+  assert.ok(kept);
+  p.reset();
+  a.activity = '读取账单文件';
+  a.latestTitle = '新任务';
+  p.render();
+  assert.equal(p.created, 0, 'no-query activity refresh allocates no rows');
+  assert.equal(p.row('term-0-0'), kept);
+  assert.match(kept.getAttribute('title'), /最近任务：新任务/);
+});
+
+test('sidebar search never matches a same-id latest task from another host', () => {
+  const p = page({ workspaces: 1, sessions: 1 });
+  const card = p.app.agentsByWs.get('w0')[0];
+  Object.assign(card, { title: '本机会话', hostID: 'remote-b', latestTitle: '其他主机的最近任务' });
+  p.render();
+  p.setQuery('其他主机');
+  assert.equal(p.row('term-0-0'), null);
+  p.setQuery('本机');
+  assert.ok(p.row('term-0-0'), 'ordinary title matching still works');
+  assert.ok(!p.row('term-0-0').getAttribute('title').includes('其他主机'));
+
+  // Before the summary arrives the terminal itself owns the host stamp.
+  p.terminals([{ id: 'early', ws: 'w0', alive: true, hostID: 'remote-b',
+    agent: { run: 'embedded', title: '等待摘要', latestTitle: '其他主机的最近任务' } }]);
+  p.setQuery('其他主机');
+  assert.equal(p.row('early'), null);
+});
