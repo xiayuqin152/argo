@@ -105,6 +105,18 @@ final class Stage62BrowserMacTests: XCTestCase {
         XCTAssertTrue(targetFn.contains("BrowserMemoryWatchdog.agentEvictionLoadError"))
     }
 
+    func testBackgroundHoverChoosesOnePathAfterCommit() throws {
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let body = try LoomSource.slice(auto, from: "case \"click\", \"hover\":", to: "case \"fill\":")
+        XCTAssertTrue(body.contains("if r.op == \"hover\", view.parked || at.hidden"))
+        XCTAssertTrue(body.contains("at.affine.invert(p)"), "remote frames need local coordinates")
+        let commit = try XCTUnwrap(body.range(of: "try await commitWrite(view, r"))
+        let synthetic = try XCTUnwrap(body.range(of: "syntheticHover(ref, x, y)"))
+        let native = try XCTUnwrap(body.range(of: "} else {\n                try mouse(view, .mouseMoved, p, count: 0)"))
+        XCTAssertLessThan(commit.lowerBound, synthetic.lowerBound)
+        XCTAssertLessThan(synthetic.lowerBound, native.lowerBound)
+    }
+
     func testRemoteFrameActionabilityRemapsBeforeParentHitChecks() throws {
         let frames = try LoomSource.read("BrowserPageFrames.swift")
         let attempt = try LoomSource.slice(frames, from: "func attempt(_ t: BrowserFrameTarget", to: "private func refCallRaw(")

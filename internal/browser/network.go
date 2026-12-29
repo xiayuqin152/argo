@@ -119,9 +119,9 @@ func networkSummary(entries []any) []string {
 			lines = append(lines, fmt.Sprintf(format, append([]any{len(list), hostSample(urls(list))}, args...)...))
 		}
 	}
-	add(s5xx, "HTTP 5xx ×%d%s：服务端出错，页面本身没问题；稍后重试，持续出现请把响应内容反馈给服务方")
-	add(auth, "HTTP 401/403 ×%d%s：未登录、登录已失效或无权限；确认登录状态，需要用户登录时用 ask-user --until-url")
-	add(login, "被重定向到登录页 ×%d%s：登录已失效；不要继续在这个页面操作，需要用户登录时用 ask-user --until-url")
+	add(s5xx, "HTTP 5xx ×%d%s，所列请求返回服务端错误。请对照当前页面、console 和 --since 后的新增记录，勿自动重放写请求")
+	add(auth, "HTTP 401/403 ×%d%s，所列请求未获授权。请核对相关资源的权限，确需登录时用 ask-user --until-url")
+	add(login, "被重定向到登录页 ×%d%s，如当前仍在登录页，请暂停操作并用 ask-user --until-url 请用户登录")
 	add(s4xx, "HTTP 4xx ×%d%s：请求被服务端拒绝（参数、路径或权限）；失败请求的响应内容见 network --failed 的“响应”行（仅本地 localhost 和项目主机）")
 	add(timeout, "请求超时 ×%d%s：页面设置的 XHR 超时已到，服务端或网络没有及时响应")
 	add(fast, "网络错误 ×%d%s，耗时 ≤%dms：页面层看不到具体原因（WebKit 统一报 TypeError / Load failed）；这么快失败通常是 DNS 解析失败、连接被拒、证书错误，或被跨域/拦截策略挡下（推测）", fastFailMs)

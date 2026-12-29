@@ -876,8 +876,10 @@ new `url` do not clear `grantedRuns`), including SSO redirects and Agent `goto`.
   Reply `{"entries":[{"seq":42,"level":"error","text":"...","uncaught":true,"at":"..."}],"total":1,"last":42,"dropped":0}`.
 - `network` (read): `failed`, `filter` (URL substring ≤500), `since`, `limit`.
   Entries `{"seq","type":"fetch|xhr","method","url","status","ok","duration","size","contentType","error","at"}`.
-  No bodies, no request/response headers; URL userinfo and secret-looking
-  parameters are `***`. Optional `redirect` is the final (redacted) URL of a
+  No request bodies or headers. Only local and project hosts can include
+  a redacted error response preview. URL userinfo and secret-looking
+  parameters are `***`. Records are added on response or failure and persist
+  across navigation in the same tab. Use `since` for new records. Optional `redirect` is the final (redacted) URL of a
   redirected request. The CLI/MCP text adds `失败汇总：` lines (HTTP 5xx,
   401/403, redirect to a sign-in page, 4xx, XHR `timeout`, network errors by
   duration — WebKit reports DNS/TLS/refused/timeout/CORS alike — and aborts).
@@ -1385,6 +1387,16 @@ document, and (f) the role+name now matches exactly one connected element that
 has not been used. Otherwise nothing is retargeted and nothing is clicked; the
 error lists the live same-name/similar controls and a local snapshot, each with
 a usable ref. The reply carries `relocated.via:"role+name"`.
+
+### Background hover
+
+For a `hover` by ref, a parked web view or a hidden target document can drop
+native mouse moves. After the usual actionability checks and write commit,
+the shell dispatches DOM pointer and mouse events at the hit target in that
+frame (`method: "dom-synthetic"`). These events are untrusted and cannot
+activate CSS `:hover`. The reply identifies the method. Visible foreground
+refs and coordinate commands use `method: "native"`. The two paths are
+exclusive, even on error, since hovering can trigger requests.
 
 ## Browser activity audit
 

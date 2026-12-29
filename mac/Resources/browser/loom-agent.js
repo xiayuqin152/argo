@@ -888,7 +888,10 @@
       }
     }
     if (!candidates.length) return { ok: false, reason: 'outside_viewport', rect: box(el, key) };
-    const done = (p) => ({ ok: true, ...p, rect: box(el, key), name: cueName(s, control) });
+    const done = (p) => ({
+      ok: true, ...p, rect: box(el, key), name: cueName(s, control),
+      ...(action === 'hover' ? { hidden: el.ownerDocument.hidden } : {}),
+    });
     if (!states.includes('hit')) return done(candidates[0]);
     let covered = hitCheck(el, key, candidates[0].x, candidates[0].y);
     if (!covered) return done(candidates[0]);
@@ -1436,6 +1439,49 @@
 
   const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
 
+  // Background WebKit views may discard native mouse moves. Track the last
+  // synthetic target weakly so another move inside it doesn't repeat entry.
+  let lastHover;
+
+  function hoverBranch(node, other) {
+    const branch = [];
+    for (let n = node; n && !containsDeep(n, other); n = n.parentElement || n.getRootNode().host) branch.push(n);
+    return branch;
+  }
+
+  function dispatchHover(target, x, y) {
+    const doc = target.ownerDocument, win = doc.defaultView;
+    const old = lastHover?.deref();
+    const prev = old?.isConnected && old.ownerDocument === doc ? old : null;
+    function fire(node, type, relatedTarget = null) {
+      const bubbles = !/(enter|leave)$/.test(type);
+      const init = { bubbles, cancelable: bubbles, composed: bubbles, view: win, clientX: x, clientY: y, relatedTarget };
+      const event = type.startsWith('pointer')
+        ? new win.PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: -1 })
+        : new win.MouseEvent(type, init);
+      node.dispatchEvent(event);
+    }
+    if (prev !== target) {
+      if (prev) {
+        const leaving = hoverBranch(prev, target);
+        fire(prev, 'pointerout', target);
+        for (const el of leaving) fire(el, 'pointerleave', target);
+        fire(prev, 'mouseout', target);
+        for (const el of leaving) fire(el, 'mouseleave', target);
+        // A leave handler may have moved or replaced the next trigger.
+        if (!target.isConnected || hitElementAt(doc, x, y) !== target) fail('not_found', '悬停目标已变化，请重新 snapshot');
+      }
+      lastHover = new WeakRef(target);
+      const entering = hoverBranch(target, prev).reverse();
+      fire(target, 'pointerover', prev);
+      for (const el of entering) fire(el, 'pointerenter', prev);
+      fire(target, 'mouseover', prev);
+      for (const el of entering) fire(el, 'mouseenter', prev);
+    }
+    fire(target, 'pointermove');
+    fire(target, 'mousemove');
+  }
+
   const api = {
     configure(opts) { if (opts && opts.browserName) browserName = opts.browserName; },
 
@@ -1513,6 +1559,21 @@
       const target = current ? describe(scriptFor(current.ownerDocument.defaultView), current).line : null;
       return { method: 'html5-synthetic', started: true, accepted, dropped, target,
         note: '页面收到的是脚本合成的 HTML5 拖放事件（isTrusted 为 false，dataTransfer.dropEffect 恒为 none）' };
+    },
+
+    // The frame instance owns x,y. Descend into local frames for client
+    // coordinates and send events to the actual descendant under the pointer.
+    syntheticHover(ref, x, y) {
+      const { el, key } = find(ref);
+      const { outer } = localMaps(key);
+      const px = outer ? (x - outer.content.x) / positiveScale(outer.kx) : x;
+      const py = outer ? (y - outer.content.y) / positiveScale(outer.ky) : y;
+      const target = hitElementAt(el.ownerDocument, px, py);
+      if (!containsDeep(el, target) || hitCheck(el, key, x, y)) {
+        fail('not_found', `@${ref} 的悬停位置已变化或被遮挡，请重新 snapshot`);
+      }
+      dispatchHover(target, px, py);
+      return {};
     },
 
     // One document's lines: ctx {key: local frame ("" own document),

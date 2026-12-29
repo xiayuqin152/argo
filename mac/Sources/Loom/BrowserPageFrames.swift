@@ -228,6 +228,8 @@ struct BrowserPageFrames: Sendable {
         var history: [String: Any]?
         /// The element's accessible name, for the pane's top bar (B-04).
         var name = ""
+        /// Hover only: the target document reports visibilityState "hidden".
+        var hidden = false
     }
 
     /// One actionability attempt for a ref in any frame. A remote document
@@ -308,6 +310,7 @@ struct BrowserPageFrames: Sendable {
         out.affine = affine
         out.localRect = rect(a["rect"])
         out.name = a["name"] as? String ?? ""
+        out.hidden = a["hidden"] as? Bool ?? false
         if let x = (a["x"] as? NSNumber)?.doubleValue, let y = (a["y"] as? NSNumber)?.doubleValue {
             out.point = CGPoint(x: x, y: y)
         }

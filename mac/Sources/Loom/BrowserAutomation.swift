@@ -596,14 +596,20 @@ final class BrowserAutomation {
             try gate.check()
             let p: CGPoint
             var relocated: [String: Any]?
+            var hover: (target: BrowserFrameTarget, ref: String, point: CGPoint)?
             if case .ref(let ref) = t {
                 let at = try await actionPoint(view, r, ref: ref)
                 p = at.point; relocated = at.relocated
                 if at.relocated != nil { relocatedHistory = at.history }
+                if r.op == "hover", view.parked || at.hidden {
+                    let resolved = try frames(view).route((relocated?["to"] as? String) ?? ref)
+                    hover = (target: resolved.target, ref: resolved.ref, point: at.affine.invert(p))
+                }
             } else { p = try await point(view, t, r) }
             try gate.check()
             try await commitWrite(view, r, ref: relocated?["to"] as? String, from: relocated?["from"] as? String)
             try gate.check()
+            var result: [String: Any] = ["x": p.x, "y": p.y]
             if r.op == "click" {
                 let count = max(1, min(3, Int(r.number("clickCount") ?? (r.bool("double") ? 2 : 1))))
                 let button = r.string("button") ?? "left"
@@ -621,10 +627,17 @@ final class BrowserAutomation {
                         try await sleep(view, 20_000_000)
                     }
                 }
+            } else if let hover {
+                // WebKit can discard mouseMoved behind the workspace or in a hidden
+                // document. Pick one path up front: hover itself can cause requests.
+                _ = try await frames(view).refCall(hover.target, ref: hover.ref,
+                                                   "return __loomAgent.syntheticHover(ref, x, y)",
+                                                   ["ref": hover.ref, "x": hover.point.x, "y": hover.point.y])
+                result["method"] = "dom-synthetic"
             } else {
                 try mouse(view, .mouseMoved, p, count: 0)
+                result["method"] = "native"
             }
-            var result: [String: Any] = ["x": p.x, "y": p.y]
             if let relocated { result["relocated"] = relocated }
             return result
         case "fill":

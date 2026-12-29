@@ -31,8 +31,8 @@ func TestNetworkSummaryNamesWhyRequestsFailed(t *testing.T) {
 	got := strings.Join(networkSummary(entries), "\n")
 	for _, want := range []string{
 		"HTTP 5xx ×2（api.corp）",
-		"HTTP 401/403 ×2（api.corp）：未登录、登录已失效或无权限",
-		"被重定向到登录页 ×1（api.corp）：登录已失效",
+		"HTTP 401/403 ×2（api.corp）",
+		"被重定向到登录页 ×1（api.corp）",
 		"HTTP 4xx ×1（api.corp）",
 		"请求超时 ×1（api.corp）",
 		"网络错误 ×1（cdn.corp），耗时 ≤300ms：页面层看不到具体原因",
@@ -69,6 +69,34 @@ func TestFormatNetworkPrintsSummaryAndRedirects(t *testing.T) {
 	ok := Format("network", map[string]any{"last": 1.0, "entries": []any{netEntry(1, "GET", "https://a/", 200, map[string]any{"ok": true})}})
 	if strings.Contains(ok, "失败汇总") {
 		t.Errorf("no failures, no summary:\n%s", ok)
+	}
+}
+
+func TestNetworkSummaryScopesFailuresToRecordedRequests(t *testing.T) {
+	// The document loads, a subrequest fails and succeeds on a later page
+	// load, and unrelated resources require authorization. All are in one tab.
+	entries := []any{
+		netEntry(1, "GET", "https://app.corp/form", 200, nil),
+		netEntry(2, "GET", "https://api.corp/items?token=secret", 500, nil),
+		netEntry(3, "GET", "https://app.corp/form", 200, nil),
+		netEntry(4, "GET", "https://api.corp/items?token=secret", 200, nil),
+		netEntry(5, "PUT", "https://api.corp/widgets", 503, nil),
+		netEntry(6, "GET", "https://cdn.corp/asset.js", 403, nil),
+		netEntry(7, "GET", "https://cdn.corp/profile", 401, nil),
+	}
+	got := strings.Join(networkSummary(entries), "\n")
+	for _, want := range []string{
+		"HTTP 5xx ×2（api.corp）", "所列请求返回服务端错误", "console", "--since",
+		"HTTP 401/403 ×2（cdn.corp）", "所列请求未获授权", "ask-user --until-url",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("summary lacks %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"页面本身没问题", "稍后重试", "登录已失效", "app.corp", "/items", "secret", "/profile"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("unexpected %q in summary:\n%s", bad, got)
+		}
 	}
 }
 

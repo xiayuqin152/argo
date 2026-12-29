@@ -223,6 +223,16 @@ func TestFormatWriteEffectByteParity(t *testing.T) {
 	}
 }
 
+func TestFormatHoverMethods(t *testing.T) {
+	if got := Format("hover", map[string]any{"method": "native"}); got != "已悬停\n" {
+		t.Fatalf("native hover = %q", got)
+	}
+	got := Format("hover", map[string]any{"method": "dom-synthetic"})
+	if !strings.Contains(got, "脚本合成") || !strings.Contains(got, "纯 CSS :hover") {
+		t.Fatalf("synthetic hover = %q", got)
+	}
+}
+
 func TestClipEdgeCases(t *testing.T) {
 	cases := []struct {
 		s    string

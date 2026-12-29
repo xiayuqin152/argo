@@ -69,6 +69,7 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                数值控件会附页面声明的 ARIA value/min/max；默认搜所有 frame，--frame f2 只搜该 iframe；--scroll 沿滚动容器找虚拟列表中的元素，
                                默认最多滚动 80 次（--scroll-steps 1..200），输出范围；会滚动页面，用户接管时禁用
   click <@eN|x,y>   hover <@eN|x,y>   fill <@eN> <文本>   select <@eN> <值>
+                               hover 可悬停在禁用控件上。后台页面按 ref 悬停会合成脚本事件，不触发纯 CSS :hover
   type <文本> [--timeout <ms>]   press [@eN] <键，如 Enter、Control+A>   scroll [@eN] <dx> <dy> [--timeout <ms>]
   drag <@eA> <@eB> | drag <@eA> --to <@eB> [--offset x,y] | drag <@eA> --by <dx,dy>
                                拖放：拖到 @eB 中心、@eB 左上角偏移 x,y 处，或从起点移动 dx,dy（页面像素）；
@@ -106,9 +107,9 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
   console [--errors] [--since <序号>] [--limit N]
                                授权期间记录的 console 输出与未捕获异常（每个标签最多 500 条，最新在后）
   network [--failed] [--filter <子串>] [--since <序号>] [--limit N]
-                               授权期间的 fetch/XHR：方法、URL、状态、耗时、大小、类型；不含请求/响应体和请求头，
-                               token 类参数已脱敏。有失败请求时附“失败汇总”：HTTP 4xx/5xx、401/403（登录失效或无权限）、
-                               被重定向到登录页、请求超时、网络错误（页面层区分不了 DNS/TLS/连接，只按耗时给推测）。
+                               授权期间已收到响应或已失败的 fetch/XHR，包含同一标签之前页面的记录。用 --since 看新增记录。
+                               显示方法、URL、状态、耗时、大小和类型。敏感参数已脱敏，不含请求体和请求头。
+                               仅本地和项目主机上的文本错误响应附脱敏后的前 2 KB。失败汇总按状态和错误类型分组。
                                写命令的结果会报告动作期间新增的 console 错误数和失败的请求
   dialog [accept [--text <文本>] | dismiss]
                                Agent 控制的标签里，网页的 alert/confirm/prompt 不弹窗而是等待 Agent 处理；
