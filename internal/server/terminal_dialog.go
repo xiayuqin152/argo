@@ -72,6 +72,8 @@ func (s *Server) terminalDialog(w http.ResponseWriter, r *http.Request) {
 func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target      *terminalAgentIdentity `json:"target,omitempty"`
+		Agent       string                 `json:"agent,omitempty"`
+		QuestionID  string                 `json:"questionID,omitempty"`
 		Fingerprint string                 `json:"fingerprint"`
 		Index       int                    `json:"index"`
 		Label       string                 `json:"label"`
@@ -141,7 +143,7 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	}
 	guardedCtx := ptyd.WithKeyboard(ctx, info.Keyboard, info.InputAt)
 	key := dialogAnswerKey(menu, body.Index)
-	err = interruptInput(s, guardedCtx, info, key, func() error {
+	verify := func() error {
 		current, serr := s.screenContext(ctx, id)
 		if serr != nil {
 			return serr
@@ -160,7 +162,26 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 			return check()
 		}
 		return nil
-	})
+	}
+	// Two long scripts may show the same last lines, warning and Yes/No
+	// choices. Keep a managed permission tied to the exact hook request
+	// through the PTY write, as for /reply. Screen-only dialogs have no ID.
+	if body.QuestionID != "" {
+		agent := agentOf(info)
+		if agent == nil {
+			writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
+			return
+		}
+		err = s.agents.withFreshHookLock(ctx, agent.Run, func(e *agentRun) error {
+			ask := e.matchQuestion(body.Agent, body.QuestionID)
+			if ask == nil || ask.Kind != "permission" || ask.Plan != "" {
+				return errStaleQuestion
+			}
+			return interruptInput(s, guardedCtx, info, key, verify)
+		})
+	} else {
+		err = interruptInput(s, guardedCtx, info, key, verify)
+	}
 	if err != nil {
 		if uncertainInput(err) {
 			keepAttempt(w)
@@ -172,7 +193,7 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		}
 		var held errHeld
 		var remote *ptyd.RemoteError
-		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) ||
+		if errors.As(err, &held) || errors.Is(err, errStaleQuestion) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) ||
 			errors.As(err, &remote) && remote.Code() == "terminal_exited" {
 			writeError(w, http.StatusConflict, markNotSent(err))
 			return

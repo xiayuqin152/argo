@@ -109,6 +109,46 @@ func TestTerminalDialogReadAndAnswer(t *testing.T) {
 	}
 }
 
+func TestTerminalDialogBindsScrollablePermissionToCurrentAsk(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	root, _ := e.repos()
+	term, m := notificationAgent(t, e, e.workspace(root), root)
+	showScreen(t, ptyd.Screen{Lines: []string{
+		" │ echo finished", strings.Repeat("╌", 80),
+		" │ Dangerous rm operation on possibly-empty variable path: ${…}/srv",
+		"", " Do you want to proceed?", " ❯ 1. Yes", "   2. No",
+		" ↑ 121 more lines", " tab to amend · esc to cancel",
+	}})
+	notificationHook(t, m, "PermissionRequest", map[string]any{
+		"tool_name": "Bash", "tool_input": map[string]any{"command": "echo demo"},
+	})
+	q := waitingQuestion(t, e, m.ID)
+	path := "/api/terminals/" + term.ID + "/dialog"
+	var view struct {
+		Open bool                 `json:"open"`
+		Menu providers.ClaudeMenu `json:"menu"`
+	}
+	e.api(http.MethodGet, path, nil, &view)
+	if !view.Open || view.Menu.HiddenLines != 121 {
+		t.Fatalf("expected the active scrollable permission: %+v", view)
+	}
+	body := map[string]any{
+		"agent": q.Agent, "questionID": "previous-permission",
+		"fingerprint": view.Menu.Fingerprint, "index": 0, "label": "Yes",
+	}
+	stale := e.do(http.MethodPost, path, body, bearer)
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("stale permission accepted: %d %s", stale.Code, stale.Body)
+	}
+	assertNotSent(t, stale, true)
+	body["questionID"], body["index"], body["label"] = q.QuestionID, 1, "No"
+	e.api(http.MethodPost, path, body, nil)
+	waitNotificationInput(t, e, m.ID, "2")
+}
+
 func TestTerminalDialogAttemptReplaysUncertainWrite(t *testing.T) {
 	dialogScreen := ptyd.Screen{
 		Lines: []string{

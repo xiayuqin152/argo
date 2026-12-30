@@ -101,6 +101,8 @@ public struct AttentionQuestion: Codable, Equatable, Sendable {
     /// dialog, multiSelect, a Codex run showing approvals, queued dialogs);
     /// nil when it can be answered here. Such a question offers no reply.
     public let terminalOnly: String?
+    /// The Codex turn ended. Replying from this snapshot starts a new message.
+    public let followUp: Bool?
     /// The note under each option, in option order (FT76-02); nil from an
     /// older host.
     public let optionNotes: [String]?
@@ -110,12 +112,13 @@ public struct AttentionQuestion: Codable, Equatable, Sendable {
 
     public init(run: String, terminal: String, ws: String, workspace: String, title: String,
                 agent: String = "", name: String = "", kind: String = "question", question: String, options: [String] = [], questionID: String? = nil, at: String? = nil,
-                terminalOnly: String? = nil, optionNotes: [String]? = nil, tab: String? = nil, unread: Bool? = nil) {
+                terminalOnly: String? = nil, followUp: Bool? = nil, optionNotes: [String]? = nil, tab: String? = nil, unread: Bool? = nil) {
         self.questionID = questionID
         self.unread = unread
         self.run = run; self.terminal = terminal; self.ws = ws; self.workspace = workspace
         self.title = title; self.agent = agent; self.name = name; self.kind = kind
         self.question = question; self.options = options; self.at = at; self.terminalOnly = terminalOnly
+        self.followUp = followUp
         self.optionNotes = optionNotes; self.tab = tab
     }
 
@@ -134,6 +137,9 @@ public struct AttentionQuestion: Codable, Equatable, Sendable {
     /// a background job, a permission request, or a question the host answers
     /// only in the terminal (BG1-21).
     public var acceptsReply: Bool { !isBrowser && !isBackground && !isPermission && terminalOnly == nil }
+    public var followUpHint: String? {
+        acceptsReply && followUp == true ? "本轮已结束，回复将作为新消息发送。" : nil
+    }
 
     public func target(host: UUID) -> AttentionTarget {
         AttentionTarget(host: host, ws: ws, run: run, terminal: terminal, tab: isBrowser ? tab : nil)
@@ -679,7 +685,9 @@ public final class AttentionClient: @unchecked Sendable {
         guard let id = question.questionID, !id.isEmpty else {
             throw LoomError.message("旧通知缺少问题标识，回复已保留，请查看当前问题")
         }
-        let body = try JSONSerialization.data(withJSONObject: ["terminal": question.terminal, "agent": question.agent, "questionID": id, "text": text])
+        var fields: [String: Any] = ["terminal": question.terminal, "agent": question.agent, "questionID": id, "text": text]
+        if question.followUp == true { fields["followUp"] = true }
+        let body = try JSONSerialization.data(withJSONObject: fields)
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))
         let run = question.run.addingPercentEncoding(withAllowedCharacters: allowed)!
         return request(path: "/api/agents/\(run)/reply", method: "POST", body: body)

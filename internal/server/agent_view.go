@@ -147,7 +147,7 @@ type askView struct {
 	Index int             `json:"index,omitempty"`
 	Count int             `json:"count,omitempty"`
 	items []model.AskItem // every question when there are several
-	async bool            // the native Ask.Async, after the turn too (/reply refuses it)
+	async bool            // the native Ask.Async, including after the turn
 	// state.Of excludes runners outside the lead's CLI from its waiting state.
 	ownsRunner bool
 	// Preview: options with previews (no free-text row); Questions: how
@@ -166,7 +166,8 @@ type askView struct {
 	// Async: the Agent asked without stopping and its turn is still running
 	// (Codex request_user_input_async, FT104-03). Once the turn ends it is an
 	// ordinary wait, answered by a new message.
-	Async bool `json:"async,omitempty"`
+	Async    bool `json:"async,omitempty"`
+	FollowUp bool `json:"followUp,omitempty"` // the panel expired; send a new Codex message
 }
 
 // effectView is one command of the run with an outside or irreversible
@@ -1325,6 +1326,12 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			continue
 		}
 		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, OptionPreviews: a.Ask.OptionPreviews, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
+		if a.Ask.Async {
+			q, index, _ := a.Ask.AsyncItem()
+			ask.Text, ask.Options, ask.OptionNotes = q.Text, q.Options, q.OptionNotes
+			ask.Index, ask.Count, ask.items = index, len(a.Ask.Items), nil // no modal tab bar to probe
+			ask.FollowUp = a.Status == model.Done
+		}
 		ask.ownsRunner = a.OwnsRunner()
 		if a.ParentID != "" {
 			ask.Agent = a.ID

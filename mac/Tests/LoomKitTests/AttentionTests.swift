@@ -157,6 +157,14 @@ final class AttentionTests: XCTestCase {
         XCTAssertEqual(body["text"] as? String, "回复\n第二行")
         XCTAssertEqual(body["questionID"] as? String, "native-question-1")
         XCTAssertEqual(body["agent"] as? String, "child")
+        XCTAssertNil(body["followUp"])
+        let finished = AttentionQuestion(run: "same-run", terminal: "terminal", ws: "ws", workspace: "W", title: "Q",
+                                         question: "确认？", questionID: "native-question-1", followUp: true)
+        XCTAssertTrue(finished.acceptsReply)
+        XCTAssertEqual(finished.followUpHint, "本轮已结束，回复将作为新消息发送。")
+        let next = try client.replyRequest(finished, text: "继续")
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(next.httpBody)) as? [String: Any])
+        XCTAssertEqual(fields["followUp"] as? Bool, true)
         XCTAssertNil(body["submit"], "waiting replies never enter the ordinary queue")
         XCTAssertNil(body["host"], "host selection is the established tunnel, never request data")
     }

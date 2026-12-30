@@ -1457,3 +1457,38 @@ test('Bug 08: Codex compaction sequence coalesces twin bare compact events into 
   assert.equal(mergedUsers.length, 1, 'paired CommandExecution does not split same-offset user blocks');
   assert.deepEqual(mergedUsers[0].mergedIds, ['u-part1', 'u-part2']);
 });
+
+test('Codex async questions offer options and free text in ChatUI without a terminal switch', async (t) => {
+  const f = createChatFixture(t, { managed: true, engine: 'codex', isMac: true });
+  await f.chat.load('latest');
+  const card = f.cards.get('run-1');
+  card.state = 'waiting';
+  card.ask = { kind: 'question', questionID: 'q-panel', async: true, text: '现在切换吗？', options: ['立即切换并验证', '继续等待空闲'] };
+  f.chat.renderQuestion();
+  const buttons = f.chat.cards.querySelectorAll('[data-ask-role="opt"]');
+  assert.equal(buttons.length, 2);
+  assert.ok(f.chat.cards.querySelector('[data-ask-role="input"]'));
+  assert.equal(f.chat.cards.querySelector('[data-ask-role="term"]'), null);
+  assert.equal(f.chat.cards.querySelector('[data-ask-role="esc"]'), null);
+  buttons[1].click();
+  buttons[1].click();
+  await flush();
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.replies[0].body.questionID, 'q-panel');
+  assert.equal(f.replies[0].body.text, '继续等待空闲');
+  assert.equal(f.delivered.length, 0);
+  card.ask = { kind: 'question', questionID: 'q-after', async: true, text: '还有补充吗？', options: [] };
+  f.chat.renderQuestion();
+  f.chat.cards.querySelector('[data-ask-role="input"]').value = '添加回归测试';
+  card.ask = { ...card.ask, async: false, followUp: true };
+  f.chat.renderQuestion();
+  assert.match(f.chat.cards.textContent, /作为新消息发送/);
+  assert.equal(f.chat.cards.querySelector('[data-ask-role="term"]'), null);
+  const input = f.chat.cards.querySelector('[data-ask-role="input"]');
+  assert.equal(input.value, '添加回归测试');
+  f.chat.cards.querySelector('[data-ask-role="reply"]').click();
+  await flush();
+  assert.equal(f.replies[1].body.followUp, true);
+  assert.equal(f.replies[1].body.questionID, 'q-after');
+  assert.equal(f.replies[1].body.text, '添加回归测试');
+});

@@ -63,7 +63,6 @@ var (
 	errRemaining        = terminalOnly{"从这一题起请在终端里回答：多选或带预览的题目只能在终端里选", http.StatusBadRequest}
 	errReviewPage       = terminalOnly{"终端停在「提交答案」确认页，请在终端里确认", http.StatusConflict}
 	errScreenUnknown    = terminalOnly{"看不清终端当前停在哪一题，请在终端里回答", http.StatusConflict}
-	errAsyncQuestion    = terminalOnly{"它问完没停下，这个问题没有对话框：请在终端里按 ⇧← 回答，或直接给它发消息", http.StatusConflict}
 )
 
 // errMovedOn: the dialog is on another question than the one answered (the
@@ -189,8 +188,6 @@ func itemAsk(ask *model.Ask, k int) *model.Ask {
 //   - A Codex launch that shows approvals: they never become an Ask.
 //   - Several waiting dialogs: the CLI shows them one at a time.
 //   - A multiSelect question: a number toggles a box ticked in the terminal.
-//   - An async Codex question (FT104-03): it has no dialog to take keys,
-//     during the turn or after it.
 func remoteRefusal(m model.Manifest, snap model.Snapshot, reset time.Time, ask *model.Ask) error {
 	open := 0
 	for _, a := range snap.Agents {
@@ -207,8 +204,6 @@ func remoteRefusal(m model.Manifest, snap model.Snapshot, reset time.Time, ask *
 		}
 	}
 	switch {
-	case ask != nil && ask.Async:
-		return errAsyncQuestion
 	case providers.CodexApprovalsShown(m):
 		return errCodexApprovals
 	case open > 1:
@@ -239,8 +234,7 @@ func remoteRefusal(m model.Manifest, snap model.Snapshot, reset time.Time, ask *
 //     preview dialog has no such row.
 //   - An async question (Codex request_user_input_async) has no dialog: the
 //     TUI answers it from a ⇧← panel while the turn runs, and keys sent now
-//     would be typed into the composer (FT104-03). remoteRefusal refuses it;
-//     a new message is the remote answer.
+//     would be typed into the composer. replyCodexAsync handles it separately.
 //   - remoteRefusal has already left permission dialogs and multiSelect
 //     questions to the terminal.
 //
@@ -255,6 +249,9 @@ func remoteRefusal(m model.Manifest, snap model.Snapshot, reset time.Time, ask *
 // custom "Type something" text needs the option digit to mount <TextInput />,
 // then bracketed paste, then Enter).
 func answerKeySteps(engine string, ask *model.Ask, text string) ([]replyKeyStep, error) {
+	if ask != nil && ask.Async {
+		return nil, errStaleQuestion
+	}
 	typed := append(bracketedPaste(text), '\r')
 	if ask == nil || len(ask.Options) == 0 || engine != "claude" && engine != "codex" {
 		return []replyKeyStep{{data: typed}}, nil

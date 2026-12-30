@@ -1,70 +1,131 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
 
-// FT104-03 ②, measured on the real Codex 0.163 TUI: an async question opens
-// no dialog. A number key from /reply would be typed into the composer, so
-// the reply is refused before any claim or PTY write; the card says whether
-// the Agent is still working (async) or has ended its turn.
-func TestCodexAsyncQuestionIsNotAnsweredWithDialogKeys(t *testing.T) {
+const asyncComposer = "• Queued follow-up inputs\n  ? 1 question\n    shift+← to answer\n──────────────────────────────────\n› Ask Codex to do anything\n──────────────────────────────────\n  gpt-5.4 · /tmp/work"
+const asyncPanel = "• Queued follow-up inputs\n  选哪个？\n  › 1. A\n    2. B\n    3. Other\n  enter submit   ^] skip   shift+→ main prompt"
+
+func asyncAskFixture(t *testing.T) (*codexAgent, attentionQuestion) {
+	t.Helper()
+	c := startCodexAgent(t, true)
+	c.working()
+	c.record("response_item", map[string]any{
+		"type": "function_call", "name": "request_user_input_async", "call_id": "ask-1", "arguments": `{"questions":[{"title":"选哪个？","options":["A","B"]}]}`,
+	})
+	card := waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil })
+	if info, ok := c.e.s.AgentNotice(c.run); !card.Ask.Async || !ok || !info.Async || card.Ask.TerminalOnly != "" {
+		t.Fatalf("async card %+v", card.Ask)
+	}
+	q := waitingQuestion(t, c.e, c.run)
+	if q.TerminalOnly != "" || strings.Join(q.Options, "/") != "A/B" {
+		t.Fatalf("question %+v", q)
+	}
+	return c, q
+}
+
+func TestCodexAsyncQuestionNativePanel(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	c := startCodexAgent(t, false)
-	c.working()
-	c.record("response_item", map[string]any{
-		"type": "function_call", "name": "request_user_input_async", "call_id": "ask-1",
-		"arguments": `{"questions":[{"title":"选哪个？","options":["A","B"]}]}`,
-	})
-	card := waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil })
-	if info, ok := c.e.s.AgentNotice(c.run); !card.Ask.Async || !ok || !info.Async {
-		t.Fatalf("a running Agent's async question is not marked: %+v %+v", card.Ask, info)
+	for _, tc := range []struct {
+		name, text, want string
+		open             bool
+	}{
+		{"choice", "B", "\x1b[1;2D2", false},
+		{"focused", "A", "1", true},
+		{"custom", "自选", "\x1b[1;2D\x1b[200~自选\x1b[201~\r", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, q := asyncAskFixture(t)
+			old := askScreen
+			t.Cleanup(func() { askScreen = old })
+			askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+				got := c.ptyInput()
+				panel := asyncComposer
+				if tc.open || strings.HasPrefix(got, "\x1b[1;2D") {
+					panel = asyncPanel
+				}
+				if strings.Contains(got, "自选") {
+					panel = strings.NewReplacer("› 1.", "  1.", "  3. Other", "› 3. 自选").Replace(panel)
+				}
+				return ptyd.Screen{Lines: strings.Split(panel, "\n")}, nil
+			}
+			path := "/api/agents/" + c.run + "/reply"
+			w := c.e.do(http.MethodPost, path, replyBody(q, tc.text), bearer)
+			if w.Code != 200 {
+				t.Fatalf("%d %s; input %q", w.Code, w.Body, c.ptyInput())
+			}
+			if w = c.e.do(http.MethodPost, path, replyBody(q, "B"), bearer); w.Code != 409 {
+				t.Fatalf("duplicate accepted: %d", w.Code)
+			}
+			deadline := time.Now().Add(time.Second)
+			for c.ptyInput() != tc.want && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := c.ptyInput(); got != tc.want || len(c.nativeCalls()) != 0 {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
-	var snapshot struct {
-		Waiting []attentionQuestion `json:"waiting"`
+}
+
+func TestCodexAsyncQuestionStaleAndFinished(t *testing.T) {
+	if isolate(t) {
+		return
 	}
-	c.e.api(http.MethodGet, "/api/attention", nil, &snapshot)
-	// BG1-21: no entry offers the reply /reply would refuse.
-	if len(snapshot.Waiting) != 1 || !strings.Contains(snapshot.Waiting[0].TerminalOnly, "发消息") {
-		t.Fatalf("waiting: %+v", snapshot.Waiting)
+	c, q := asyncAskFixture(t)
+	old := askScreen
+	t.Cleanup(func() { askScreen = old })
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+		return ptyd.Screen{Lines: strings.Split(strings.Replace(asyncPanel, "选哪个？", "另一题", 1), "\n")}, nil
 	}
-	before := c.ptyInput()
-	for _, text := range []string{"A", "我自己的回答"} {
-		w := c.e.do(http.MethodPost, "/api/agents/"+c.run+"/reply", replyBody(snapshot.Waiting[0], text), bearer)
-		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "发消息") {
-			t.Fatalf("%q was not refused: %d %s", text, w.Code, w.Body)
+	path := "/api/agents/" + c.run + "/reply"
+	refuse := func() {
+		t.Helper()
+		if w := c.e.do(http.MethodPost, path, replyBody(q, "A"), bearer); w.Code != 409 {
+			t.Fatalf("unsafe reply accepted: %d %s", w.Code, w.Body)
+		}
+		if c.ptyInput() != "" || len(c.nativeCalls()) != 0 {
+			t.Fatal("unverified reply produced input")
+		}
+		var claims map[string]string
+		if err := store.Read(c.run, "question-replies.json", &claims); err == nil && len(claims) > 0 {
+			t.Fatalf("stale claim %v", claims)
 		}
 	}
-	if got := c.ptyInput(); got != before {
-		t.Fatalf("a refused reply reached the terminal: %q", strings.TrimPrefix(got, before))
-	}
-	var claims map[string]string
-	if err := store.Read(c.run, "question-replies.json", &claims); err == nil && len(claims) != 0 {
-		t.Fatalf("a refused reply claimed the question: %v", claims)
-	}
+	refuse()
 	c.done()
-	card = waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil && !card.Ask.Async })
-	if !strings.Contains(card.Ask.TerminalOnly, "发消息") {
-		t.Fatalf("after the turn the card offers a reply /reply refuses: %+v", card.Ask)
+	card := waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil && !card.Ask.Async })
+	if !card.Ask.FollowUp || card.Ask.QuestionID != q.QuestionID {
+		t.Fatalf("follow-up not refreshed: %+v", card.Ask)
 	}
-	if info, _ := c.e.s.AgentNotice(c.run); info.Async {
-		t.Fatal("a question left open after the turn ended still reads as asked while working")
+	refuse()
+	fresh := waitingQuestion(t, c.e, c.run)
+	if !fresh.FollowUp {
+		t.Fatal("attention snapshot missing follow-up mode")
 	}
-	// The turn ended between reading the question and answering it: the
-	// TUI's ⇧← entry is gone, so keys are still the wrong answer.
-	if w := c.e.do(http.MethodPost, "/api/agents/"+c.run+"/reply", replyBody(snapshot.Waiting[0], "A"), bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "发消息") {
-		t.Fatalf("a reply after the turn ended was not refused: %d %s", w.Code, w.Body)
+	body := replyBody(fresh, "B")
+	body["followUp"] = true
+	c.e.api(http.MethodPost, path, body, nil)
+	c.waitNative("> 选哪个？\n\nB")
+	if c.ptyInput() != "" {
+		t.Fatal("sent keys after task_complete")
 	}
-	if got := c.ptyInput(); got != before {
-		t.Fatalf("a reply after the turn ended reached the terminal: %q", strings.TrimPrefix(got, before))
-	}
+	c.record("event_msg", map[string]any{"type": "task_started", "turn_id": "t2"})
+	c.record("response_item", map[string]any{
+		"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "> 选哪个？\n\nB"}},
+	})
+	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Working && card.Ask == nil })
 }
 
 func TestCodexRejectedAsyncAskDoesNotStayWaiting(t *testing.T) {

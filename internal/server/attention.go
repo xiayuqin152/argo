@@ -51,6 +51,7 @@ type attentionQuestion struct {
 	// TerminalOnly is /reply's refusal for this question, when it has one:
 	// the shell then offers no remote reply (BG1-21).
 	TerminalOnly string `json:"terminalOnly,omitempty"`
+	FollowUp     bool   `json:"followUp,omitempty"`
 	// Tab is set for a browser ask-user (Kind "browser"): the shell opens
 	// that tab instead of offering a reply (B-01).
 	Tab string `json:"tab,omitempty"`
@@ -246,7 +247,14 @@ func questionIdentity(m model.Manifest, a model.Agent) string {
 	if a.Ask.ID == "" {
 		at = a.Ask.At.UTC().Format(time.RFC3339Nano)
 	}
-	identity, _ := json.Marshal([]string{m.ID, m.LaunchID, m.RootSessionID, a.ID, a.Ask.Kind, a.Ask.ID, at})
+	parts := []string{m.ID, m.LaunchID, m.RootSessionID, a.ID, a.Ask.Kind, a.Ask.ID, at}
+	if a.Ask.Async && len(a.Ask.Items) > 1 {
+		// Keep reminders stable through task_complete; only a different
+		// native question gets a new identity.
+		_, index, _ := a.Ask.AsyncItem()
+		parts = append(parts, fmt.Sprintf("async:%d", index))
+	}
+	identity, _ := json.Marshal(parts)
 	sum := sha256.Sum256(identity)
 	return hex.EncodeToString(sum[:])
 }
@@ -734,7 +742,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 				QuestionID: ask.QuestionID,
 				Run:        run, Terminal: info.ID, WS: wsID, Workspace: name,
 				Title: v.Title, Agent: ask.Agent, Name: ask.Name, Kind: ask.Kind,
-				Question: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, OptionPreviews: ask.OptionPreviews, TerminalOnly: ask.TerminalOnly, At: ask.At, Tab: ask.Tab,
+				Question: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, OptionPreviews: ask.OptionPreviews, TerminalOnly: ask.TerminalOnly, FollowUp: ask.FollowUp, At: ask.At, Tab: ask.Tab,
 			})
 		}
 	}

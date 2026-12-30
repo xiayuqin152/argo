@@ -1534,7 +1534,7 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
       // once (announce-model.js); a re-render must not read it again (FT61-02).
       body.append(h('div.ask' + (risk ? '.' + risk : ''), { role: 'group', 'aria-label': labels.title },
         h('b', icon('question'), labels.title, choices.step ? h('span.ask-step', choices.step) : null, timeTag(a.ask.at, { cls: '.ask-when', kind: 'wait' })), h('div.q', a.ask.text || '问题内容见终端'),
-        choices.note ? h('div.ask-note', choices.note) : null,
+        choices.note ? h('div.ask-note', choices.note) : a.ask.followUp ? h('div.ask-note', '本轮已结束，回复将作为新消息发送。') : null,
         // FT44-01: what Agents changed since the question, from their own
         // records; the answer is not held back.
         a.ask.changedSince > 0 ? h('div.ask-changed', `提问之后这个工作区有 ${a.ask.changedSince} 个文件被改过`) : null,
@@ -1846,7 +1846,7 @@ async function answerAsk(a, text, p) {
   try {
     // FT37-01: waits for an unknown link like the Mac panel, typed once.
     if (writesPaused()) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
-    await apiFor(hostID).replyAgent(a.run, { terminal: a.terminal, agent: a.ask.agent || '', questionID: a.ask.questionID, text }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
+    await apiFor(hostID).replyAgent(a.run, { terminal: a.terminal, agent: a.ask.agent || '', questionID: a.ask.questionID, text, ...(a.ask.followUp ? { followUp: true } : {}) }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
     // FT76-04: the dialog moved to the next question; show it now rather
     // than at the next agent event.
     if (current() && a.ask.count > 1) bus.emit('agents-changed');

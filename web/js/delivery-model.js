@@ -671,14 +671,15 @@ export function clearQuestion(v) {
 // While the Agent waits on one plain single-choice question, Enter in the
 // composer answers it through /reply (loomd types the option's number, or
 // the text into the free-form row, after checking the question still
-// waits). Permission requests, multiSelect, previews and several questions
-// stay in the terminal (/reply refuses them, D69). → {mode, text} | null
+// waits). A Codex async batch exposes a separate ID for each question.
+// Synchronous batches still need the dialog controls. → {mode, text} | null
 export function answerTarget(card) {
   const ask = card?.state === 'waiting' ? card.ask : null;
   if (!ask) return null;
-  // BG1-21: the reason /reply would refuse it (Codex approvals, queued dialogs, async).
   if (ask.terminalOnly) return { mode: 'terminal', text: ask.terminalOnly };
-  if (ask.kind !== 'question' || ask.multi || ask.preview || ask.questions > 1 || !ask.questionID) return { mode: 'terminal', text: '这个问题请在终端里回答' };
+  const modalBatch = ask.questions > 1 && !ask.async && !ask.followUp;
+  if (ask.kind !== 'question' || ask.multi || ask.preview || modalBatch || !ask.questionID) return { mode: 'terminal', text: '这个问题请在终端里回答' };
+  if (ask.followUp) return { mode: 'reply', text: '本轮已结束，回复将作为新消息发送。' };
   return { mode: 'reply', text: `将作为对「${preview(ask.text || '这个问题', 40)}」的回答` };
 }
 // replyText is the option itself when the answer is one (ignoring the space

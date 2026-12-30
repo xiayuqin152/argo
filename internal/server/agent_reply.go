@@ -33,7 +33,7 @@ func (e *agentRun) matchQuestion(agent, id string) *model.Ask {
 }
 
 // POST /api/agents/{run}/reply answers one exact waiting question. Unlike
-// ordinary /queue, it never queues or becomes a later prompt. The native
+// ordinary /queue, it is never held for a different question. The native
 // record is reloaded under the same cross-process lock used by loomd hook;
 // that lock and the run mutex cover validation, the claim and the PTY write.
 func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +42,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		Agent      string `json:"agent"`
 		QuestionID string `json:"questionID"`
 		Text       string `json:"text"`
+		FollowUp   bool   `json:"followUp,omitempty"`
 	}
 	if err := decode(r, 256<<10, &body); err != nil {
 		fail(w, markNotSent(err))
@@ -129,6 +130,10 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		if matched == nil {
 			return errStaleQuestion
 		}
+		// Finishing a turn never changes a panel click into a new message.
+		if body.FollowUp != (matched.Async && e.snap.Agents[0].Status == model.Done) {
+			return errStaleQuestion
+		}
 		// Keep only the latest claim for each member. The native question
 		// can stay visible until its next hook arrives; a second client or
 		// serve restart must not submit it again during that interval.
@@ -145,6 +150,10 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		claim := body.QuestionID
 		target, submit, reviewStep := matched, false, false
 		engine, n := e.manifest.Profile.Engine, len(matched.Items)
+		if matched.Async {
+			// Native per-item events, not modal screen tabs, advance these questions.
+			n = 0
+		}
 		if n > 1 {
 			if k < 0 || k > n {
 				return errStaleQuestion
@@ -177,12 +186,17 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		var steps []replyKeyStep
-		if reviewStep {
+		switch {
+		case matched.Async:
+			if engine != "codex" || body.Agent != "" || matched.Kind != "question" {
+				return errStaleQuestion
+			}
+		case reviewStep:
 			if text != reviewConfirmOption {
 				return invalid("确认提交页只支持点击「提交答案」，如需修改请在终端里操作")
 			}
 			steps = []replyKeyStep{{data: []byte{'1'}}}
-		} else {
+		default:
 			steps, err = answerKeySteps(engine, target, text)
 			if err != nil {
 				return err
@@ -191,41 +205,48 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 		previous, hadClaim := claims[body.Agent]
 		claimed := false
 		beforeOutputAt := info.OutputAt
-		err = s.writeAgentChecked(ctx, info, steps[0].data, true, func() error {
-			// A different question or a changed Submit page can give the
-			// same key sequence another meaning while hello is in flight.
-			if n > 1 {
-				pos, ok := s.dialogPositionContext(ctx, info.ID, engine, matched.Items)
-				if reviewStep {
-					if err := reviewPositionRefusal(pos, ok); err != nil {
-						return err
-					}
-				} else {
-					if err := positionRefusal(pos, ok, k); err != nil {
-						return err
-					}
-					if submitsAfter(engine, pos, k, n) != submit {
-						return errStaleQuestion
-					}
-				}
-			} else if (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
-				// A highlighted menu alone could be a permission request.
-				item := model.AskItem{Text: matched.Text, Options: matched.Options}
-				pos, ok := s.dialogPositionContext(ctx, info.ID, engine, []model.AskItem{item})
-				if !ok || pos.Review {
-					return errStaleQuestion
-				}
-			}
-			if err := check(); err != nil {
-				return errStaleQuestion
-			}
-			// Claim only once the input is still valid. Keep the claim if
-			// the write later has an uncertain or partial outcome.
+		claimAnswer := func() error {
 			claims[body.Agent] = claim
 			err := store.Write(run, "question-replies.json", claims)
 			claimed = err == nil
 			return err
-		})
+		}
+		if matched.Async {
+			err = s.replyCodexAsync(ctx, info, e.manifest, e.snap.Agents[0].Status, matched, text, check, claimAnswer)
+		} else {
+			err = s.writeAgentChecked(ctx, info, steps[0].data, true, func() error {
+				// A different question or a changed Submit page can give the
+				// same key sequence another meaning while hello is in flight.
+				if n > 1 {
+					pos, ok := s.dialogPositionContext(ctx, info.ID, engine, matched.Items)
+					if reviewStep {
+						if err := reviewPositionRefusal(pos, ok); err != nil {
+							return err
+						}
+					} else {
+						if err := positionRefusal(pos, ok, k); err != nil {
+							return err
+						}
+						if submitsAfter(engine, pos, k, n) != submit {
+							return errStaleQuestion
+						}
+					}
+				} else if (engine == "claude" || engine == "codex") && info.InputAt.After(matched.At) {
+					// A highlighted menu alone could be a permission request.
+					item := model.AskItem{Text: matched.Text, Options: matched.Options}
+					pos, ok := s.dialogPositionContext(ctx, info.ID, engine, []model.AskItem{item})
+					if !ok || pos.Review {
+						return errStaleQuestion
+					}
+				}
+				if err := check(); err != nil {
+					return errStaleQuestion
+				}
+				// Claim only once the input is still valid. Keep the claim if
+				// the write later has an uncertain or partial outcome.
+				return claimAnswer()
+			})
+		}
 		if !claimed {
 			return err
 		}
@@ -289,7 +310,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if len(matched.Items) > 1 {
+		if n > 1 {
 			// Bind the claim to the input time these keys left.
 			haveFollowAfter := false
 			if now, err := s.PTY.GetContext(ctx, info.ID); err == nil {
@@ -314,7 +335,7 @@ func (s *Server) replyToQuestion(w http.ResponseWriter, r *http.Request) {
 				needFollow = true
 			}
 		}
-		// Only a successful PTY write acknowledges this exact question.
+		// Only a successful delivery acknowledges this exact question.
 		// A retained dedupe claim after a partial/failed write is not a reply.
 		if !slices.Contains(e.waitingCurrent, body.QuestionID) {
 			e.waitingCurrent = append(e.waitingCurrent, body.QuestionID)

@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -619,5 +620,55 @@ func TestCodexAsyncAskRejectedClearsPendingAsk(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCodexAsyncIndividualRepliesAdvanceByOriginalIndex(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "root.jsonl")
+	writeLines(t, path, codexMeta("root", "", ""), native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+		call("batch", "request_user_input_async", object{"questions": []any{
+			object{"title": "一", "options": []string{"A", "B"}}, object{"title": "二"}, object{"title": "三"},
+		}}, 2))
+	c := newCodexCollector(model.Agent{ID: "root", Status: model.Unknown})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	initial := c.agents["root"].Ask
+	for i, step := range []struct {
+		reply, want      string
+		index, remaining int
+	}{
+		{`["request_user_input_async","batch",null]`, "一", 0, 3},
+		{`["request_user_input_async","batch",4]`, "一", 0, 3},
+		{`["request_user_input_async","batch",0]`, "二", 1, 2},
+		{`["request_user_input_async","batch",0]`, "二", 1, 2},
+		{`["request_user_input_async","other",1]`, "二", 1, 2},
+		{`["request_user_input_async","batch",2]`, "二", 1, 1},
+		{`["request_user_input_async","batch",1]`, "", 0, 0},
+	} {
+		encoded, _ := json.Marshal([]map[string]string{{"questionItemId": step.reply, "answer": "x"}})
+		b, _ := json.Marshal(native("response_item", object{"type": "message", "role": "user", "content": []any{object{"type": "input_text", "text": codexQuestionReplyOpen + string(encoded) + codexQuestionReplyClose}}}, i+3))
+		appendRaw(t, path, string(b)+"\n")
+		if err := c.parse(path, "root"); err != nil {
+			t.Fatal(err)
+		}
+		got := c.agents["root"].Ask
+		if step.remaining == 0 {
+			if got != nil {
+				t.Fatalf("completed batch still waiting: %+v", got)
+			}
+			continue
+		}
+		if got == nil {
+			t.Fatalf("reply %d cleared all items", i)
+		}
+		item, index, remaining := got.AsyncItem()
+		if item.Text != step.want || index != step.index || remaining != step.remaining {
+			t.Fatalf("reply %d: got %q at %d (%d left)", i, item.Text, index, remaining)
+		}
+	}
+	if first, _, n := initial.AsyncItem(); n != 3 || first.Text != "一" {
+		t.Fatal("answer mutated a prior snapshot")
 	}
 }

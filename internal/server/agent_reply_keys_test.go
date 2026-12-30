@@ -134,10 +134,10 @@ func TestRemoteRefusal(t *testing.T) {
 		{"multiSelect", claude, []model.Agent{lead(question, nil)}, &model.Ask{Multi: true}, errMultiSelect},
 		{"codex showing approvals", model.Manifest{Profile: model.Profile{Engine: "codex", Args: []string{"--full-auto"}}}, []model.Agent{lead(question, nil)}, question, errCodexApprovals},
 		{"codex default launch", model.Manifest{Profile: model.Profile{Engine: "codex"}}, []model.Agent{lead(question, nil)}, question, nil},
-		// FT104-03 ②: an async Codex question has no dialog to take keys.
-		{"codex async question", model.Manifest{Profile: model.Profile{Engine: "codex"}}, []model.Agent{lead(question, nil)}, &model.Ask{Kind: "question", Options: []string{"A"}, Async: true}, errAsyncQuestion},
+		// Async questions use a verified follow-up panel, never modal keys.
+		{"codex async question", model.Manifest{Profile: model.Profile{Engine: "codex"}}, []model.Agent{lead(question, nil)}, &model.Ask{Kind: "question", Options: []string{"A"}, Async: true}, nil},
 		{"codex async, second of two questions", model.Manifest{Profile: model.Profile{Engine: "codex"}}, []model.Agent{lead(question, nil)},
-			itemAsk(&model.Ask{Kind: "question", Async: true, Items: []model.AskItem{{Text: "1", Options: []string{"A"}}, {Text: "2", Options: []string{"B"}}}}, 1), errAsyncQuestion},
+			itemAsk(&model.Ask{Kind: "question", Async: true, Items: []model.AskItem{{Text: "1", Options: []string{"A"}}, {Text: "2", Options: []string{"B"}}}}, 1), nil},
 	} {
 		if got := remoteRefusal(c.m, model.Snapshot{Agents: c.snap}, reset, c.ask); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
