@@ -93,6 +93,60 @@ func TestClaudeDialogMenu(t *testing.T) {
 	}
 }
 
+func TestClaudeDialogMenuScrollablePermission(t *testing.T) {
+	t.Parallel()
+	// Claude Code 2.1.358, Bash safetyCheck in bypass mode. The command
+	// scrolls above the viewport. The timer changes once a second.
+	screen := []string{
+		" │ echo finished",
+		strings.Repeat("╌", 96),
+		"",
+		" │ Dangerous rm operation on possibly-empty variable path: ${…}/srv (use a literal path: when",
+		" │ the expansion is empty this removes /srv)",
+		" ⚠ Claude Code will automatically block this request in 1:57, to avoid holding up an unattended",
+		" session", "", "",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. No",
+		" ↑ 149 more lines",
+		" tab to amend · esc to cancel",
+	}
+	menu, ok := ClaudeDialogMenu(screen)
+	if !ok || !menu.Numbered || menu.Highlighted != 0 || strings.Join(menu.Options, "|") != "Yes|No" || menu.Prompt != "Do you want to proceed?" {
+		t.Fatalf("missing active confirmation: %+v", menu)
+	}
+	if menu.HiddenLines != 149 || !strings.Contains(menu.Warning, "when the expansion is empty this removes /srv)") || strings.Contains(menu.Warning, "1:57") {
+		t.Fatalf("missing or unstable safety explanation: %+v", menu)
+	}
+	screen[5] = strings.ReplaceAll(screen[5], "1:57", "1:56")
+	again, ok := ClaudeDialogMenu(screen)
+	if !ok || again.Fingerprint != menu.Fingerprint {
+		t.Fatalf("countdown invalidated a live menu: %+v", again)
+	}
+	screen[0] = " │ echo another script"
+	changed, ok := ClaudeDialogMenu(screen)
+	if !ok || changed.Fingerprint == menu.Fingerprint {
+		t.Fatalf("different command retained the same confirmation: %+v", changed)
+	}
+	screen[12] = " ↑ 1 more line"
+	if _, ok := ClaudeDialogMenu(screen); !ok {
+		t.Fatal("single hidden line rejected")
+	}
+	if _, ok := ClaudeDialogMenu(screen[:13]); ok {
+		t.Fatal("scroll count without a confirmation footer is not a dialog")
+	}
+	for _, row := range []string{"↑ 153 tokens", "↑ 12 more lines of output", "↑ 999999999999999999999 more lines", "✻ Thinking… (1s · ↑ 15)", "● Done."} {
+		screen[12] = row
+		if _, ok := ClaudeDialogMenu(screen); ok {
+			t.Errorf("mistook %q for a dialog scroll indicator", row)
+		}
+	}
+	screen[10], screen[11], screen[12] = " ❯ 2. Always allow", "   3. No", " ↑ 149 more lines"
+	if _, ok := ClaudeDialogMenu(screen); ok || !ClaudePermissionShown(screen) {
+		t.Fatal("a clipped menu must block normal input without offering misnumbered choices")
+	}
+}
+
 func TestClaudeDialogMenuUnnumberedHidesPromptAndPhDrops(t *testing.T) {
 	t.Parallel()
 	rule := "────────────────────────────────────────"
@@ -1055,4 +1109,3 @@ func TestClaudeDialogMenuCC21358TrustAndBypassDialogs(t *testing.T) {
 		t.Fatalf("stale numbered scrollback menu accepted: %+v", ms)
 	}
 }
-

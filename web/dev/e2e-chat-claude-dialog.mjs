@@ -154,7 +154,34 @@ sys.stdout.flush()
 
 c3 = os.read(0, 16).decode('utf-8', 'replace')
 (home / 'multi-steps').write_text(f'{c1},{c2},{c3}')
+sys.stdout.write('\x1b[2J\x1b[H● 已收到两项确认。\r\n')
+sys.stdout.flush()
 hook({'hook_event_name': 'PostToolUse', 'session_id': sid, 'cwd': cwd, 'tool_use_id': 'toolu_multi_ask', 'tool_name': 'AskUserQuestion'})
+
+# Claude Code 2.1.358: distinct permission hooks can show identical visible
+# command tails, warnings and choices. The first frame can precede the menu.
+for n in (1, 2):
+    tool = {'session_id': sid, 'cwd': cwd, 'tool_name': 'Bash', 'tool_input': {'command': f'echo script-{n}\necho finished'}}
+    hook(dict(tool, hook_event_name='PreToolUse', tool_use_id=f'toolu_long_{n}'))
+    hook(dict(tool, hook_event_name='PermissionRequest'))
+    sys.stdout.write(
+        '\x1b[2J\x1b[H'
+        ' │ echo finished\r\n'
+        '╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\r\n\r\n'
+        ' │ Dangerous rm operation on possibly-empty variable path\r\n'
+        ' ⚠ Claude Code will automatically block this request in 1:57\r\n\r\n'
+        ' Do you want to proceed?\r\n'
+        ' ❯ 1. Yes\r\n'
+        '   2. No\r\n'
+        ' ↑ 121 more lines\r\n'
+        ' tab to amend · esc to cancel'
+    )
+    sys.stdout.flush()
+    (home / f'permission-{n}').write_bytes(os.read(0, 16))
+    sys.stdout.write('\x1b[2J\x1b[H● Rejected\r\n')
+    sys.stdout.flush()
+    hook(dict(tool, hook_event_name='PostToolUseFailure', tool_use_id=f'toolu_long_{n}', error='Rejected'))
+
 hook({'hook_event_name': 'Stop', 'session_id': sid, 'cwd': cwd})
 sys.stdout.write(
     '\x1b[2J\x1b[H'
@@ -279,7 +306,23 @@ time.sleep(30)
   const steps = fs.readFileSync(path.join(host.env.HOME, 'multi-steps'), 'utf8');
   ok(steps === '1,2,1', `separate PTY writes for Q1 ('1'), Q2 ('2'), and Review submit ('1'): got ${JSON.stringify(steps)}`);
 
-  await until(`!document.querySelector('.chat-question')`, 'managed multi-question card dismissed after Stop');
+  // Part 3: Back-to-back managed Bash permissions with the same visible menu.
+  for (const n of [1, 2]) {
+    const selector = '.chat-question[data-kind="permission-dialog"]';
+    await until(`document.querySelector('${selector}')?.textContent.includes('script-${n}')`, `ChatUI shows permission ${n}`);
+    const state = await ev(`(() => {
+      const card = document.querySelector('${selector}');
+      const buttons = [...card.querySelectorAll('[data-ask-role="opt"]')];
+      return { text: card.textContent, options: buttons.map(b => b.textContent.trim()) };
+    })()`);
+    ok(state.text.includes('Dangerous rm operation') && state.text.includes('121 行'), 'shows risk and hidden line count');
+    ok(state.options.join('|') === 'Yes|No', `permission ${n} options: ${JSON.stringify(state.options)}`);
+    await ev(`document.querySelectorAll('${selector} [data-ask-role="opt"]')[1].click()`);
+    const receipt = path.join(host.env.HOME, `permission-${n}`);
+    await wait(() => fs.existsSync(receipt), `PTY received permission ${n}`);
+    ok(fs.readFileSync(receipt, 'utf8') === '2', `permission ${n} sent just the No key`);
+  }
+  await until(`!document.querySelector('.chat-question')`, 'managed permission card dismissed after Stop');
   ok(errors.length === 0, `zero runtime exceptions (${errors.join('; ')})`);
   console.log('PASS e2e-chat-claude-dialog');
 } finally {

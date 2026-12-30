@@ -522,6 +522,170 @@ test('deactivating Chat immediately aborts an in-flight terminal dialog probe', 
   await flush();
 });
 
+const permissionMenu = (fingerprint) => ({
+  open: true, menu: { fingerprint, prompt: 'Do you want to proceed?', options: ['Yes', 'No'], numbered: true, highlighted: 0 },
+});
+
+test('binding a waiting session replaces its unbound dialog probe and ignores the late response', async (t) => {
+  const { chat, api, pane } = createChatFixture(t, { managed: false });
+  chat.active = true;
+  pane.info.unmanaged.state = 'waiting';
+  const first = deferred();
+  const signals = [];
+  api.terminalDialog = (_id, signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? first.promise : Promise.resolve(permissionMenu('current'));
+  };
+  api.answerTerminalDialog = async () => ({ sent: true });
+  chat.renderQuestion();
+  await chat.load('latest');
+  await flush();
+  first.resolve(permissionMenu('old'));
+  await flush();
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0].aborted, true);
+  assert.equal(chat.screenDialog.fingerprint, 'current');
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 2);
+});
+
+test('a Claude permission retries missing frames and transient failures, then retires the old buttons', async (t) => {
+  const { chat, api, cards, timers } = createChatFixture(t);
+  chat.active = true;
+  await chat.load('latest');
+  const card = cards.get('run-1');
+  Object.assign(card, { state: 'waiting', ask: { kind: 'permission', questionID: 'first', text: 'Run test?', terminalOnly: '去终端批准' } });
+  const second = deferred(), answers = [];
+  let reads = 0;
+  api.terminalDialog = async () => {
+    reads++;
+    if (reads === 1) return { open: false };
+    if (reads === 2) throw new Error('connection reset');
+    return reads === 3 ? permissionMenu('first') : second.promise;
+  };
+  api.answerTerminalDialog = async (_id, body) => { answers.push(body); return { sent: true }; };
+  const retry = async () => {
+    const id = chat.dialogRetryTimer;
+    assert.ok(timers.has(id), 'a visible unresolved permission needs a fresh screen');
+    const fn = timers.get(id);
+    timers.delete(id);
+    fn();
+    await flush();
+  };
+  chat.renderQuestion();
+  await flush();
+  chat.renderQuestion();
+  assert.equal(reads, 1, 'agent events do not multiply retries');
+  await retry();
+  await retry();
+  assert.equal(reads, 3);
+  assert.ok(!chat.dialogRetryTimer);
+  const buttons = chat.cards.querySelectorAll('[data-ask-role="opt"]');
+  assert.equal(buttons.length, 2);
+  card.ask = { ...card.ask, questionID: 'next' };
+  chat.renderQuestion();
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 0);
+  buttons[0].click();
+  assert.equal(answers.length, 0);
+  second.resolve(permissionMenu('next'));
+  await flush();
+  chat.cards.querySelectorAll('[data-ask-role="opt"]')[1].click();
+  await flush();
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].questionID, 'next');
+  assert.equal(answers[0].label, 'No');
+  assert.equal(answers[0].target.session, 's-1');
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 0);
+
+  // A fresh permission may have the same visible command tail and choices.
+  chat.visible = false;
+  chat.cancelRead();
+  card.ask = { ...card.ask, questionID: 'after-switch' };
+  chat.visible = true;
+  chat.renderQuestion();
+  await flush();
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 2);
+  assert.equal(answers.length, 1, 'returning to a permission never resends the previous choice');
+});
+
+test('waiting dialog retries stop when hidden or replaced by a plan', async (t) => {
+  const { chat, cards, api, timers } = createChatFixture(t);
+  chat.active = true;
+  const card = cards.get('run-1');
+  Object.assign(card, { state: 'waiting', ask: { kind: 'permission', questionID: 'p' } });
+  api.terminalDialog = async () => ({ open: false });
+  chat.renderQuestion();
+  await flush();
+  const pending = chat.dialogRetryTimer;
+  assert.ok(timers.has(pending));
+  chat.visible = false;
+  chat.cancelRead();
+  assert.equal(timers.has(pending), false);
+  chat.visible = true;
+  chat.renderQuestion();
+  await flush();
+  const next = chat.dialogRetryTimer;
+  assert.ok(timers.has(next));
+  card.ask.plan = 'plan-id';
+  chat.renderQuestion();
+  assert.equal(timers.has(next), false);
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 0);
+});
+
+test('an unreadable permission stops polling and can be re-read in Chat without sending a choice', async (t) => {
+  const { chat, cards, api, timers } = createChatFixture(t);
+  chat.active = true;
+  Object.assign(cards.get('run-1'), { state: 'waiting', ask: { kind: 'permission', questionID: 'p', terminalOnly: '去终端批准' } });
+  let reads = 0, writes = 0;
+  api.terminalDialog = async () => ++reads <= 5 ? { open: false } : permissionMenu('ready');
+  api.answerTerminalDialog = async () => { writes++; return { sent: true }; };
+  chat.renderQuestion();
+  await flush();
+  for (let retry = 0; retry < 4; retry++) {
+    timers.get(chat.dialogRetryTimer)();
+    await flush();
+  }
+  assert.equal(chat.dialogRetryTimer, 0);
+  chat.cards.querySelector('[data-ask-role="retry-dialog"]').click();
+  await flush();
+  assert.equal(reads, 6);
+  assert.equal(writes, 0);
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 2);
+});
+
+test('a dropped key allows manual re-selection and a reconnect never dispatches a stale choice', async (t) => {
+  const { chat, cards, api, timers } = createChatFixture(t);
+  chat.active = true;
+  await chat.load('latest');
+  const card = cards.get('run-1');
+  Object.assign(card, { state: 'waiting', ask: { kind: 'permission', questionID: 'p', terminalOnly: '去终端批准' } });
+  let writes = 0;
+  const link = deferred();
+  api.terminalDialog = async () => {
+    const res = permissionMenu('same');
+    res.menu.notAnsweredYet = writes > 0;
+    return res;
+  };
+  api.answerTerminalDialog = async (_id, body, opts) => {
+    if (writes) await link.promise;
+    opts.onDispatch();
+    writes++;
+    return { sent: true };
+  };
+  chat.renderQuestion();
+  await flush();
+  chat.cards.querySelectorAll('[data-ask-role="opt"]')[1].click();
+  await flush();
+  timers.get(chat.dialogRefreshTimer)();
+  await flush();
+  assert.equal(writes, 1, 'the follow-up read must not press the key again');
+  chat.cards.querySelectorAll('[data-ask-role="opt"]')[1].click();
+  card.ask = { ...card.ask, questionID: 'new' };
+  link.resolve();
+  await flush();
+  assert.equal(writes, 1);
+  assert.equal(chat.cards.querySelectorAll('[data-ask-role="opt"]').length, 2);
+});
+
 test('live chat feed backs off fallback polling and returns to fast polling when disconnected', async (t) => {
   const f = createChatFixture(t);
   const { chat, cards } = f;

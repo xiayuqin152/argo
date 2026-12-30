@@ -81,6 +81,8 @@ func inputBoxBelow(rest []string) bool {
 type ClaudeMenu struct {
 	Prompt         string   `json:"prompt,omitempty"`
 	Detail         string   `json:"detail,omitempty"`
+	Warning        string   `json:"warning,omitempty"`
+	HiddenLines    int      `json:"hiddenLines,omitempty"`
 	Options        []string `json:"options"`
 	Highlighted    int      `json:"highlighted"`
 	Numbered       bool     `json:"numbered"`
@@ -114,6 +116,7 @@ func isCheckboxOption(label string) bool {
 type menuFooterInfo struct {
 	active         bool
 	hasFooter      bool
+	hiddenLines    int
 	notAnsweredYet bool
 	needsDownArrow bool
 }
@@ -259,6 +262,29 @@ func emptyComposerBoxAt(rest []string, boxTop int) bool {
 		return false
 	}
 	return !hasInvalidComposerBoxTail(rest[closeIdx+1:])
+}
+
+// Claude Code 2.1.358 puts the scroll count between the last choice and
+// the footer on long commands. An arrow followed by a number is also used
+// for token counts, so require the whole row and a live footer underneath.
+var claudeScrollCount = regexp.MustCompile(`^↑ ([1-9][0-9]*) more lines?$`)
+
+func numberedMenuBelow(rest []string) menuFooterInfo {
+	for len(rest) > 0 && strings.TrimSpace(rest[0]) == "" {
+		rest = rest[1:]
+	}
+	if len(rest) > 0 {
+		if m := claudeScrollCount.FindStringSubmatch(strings.TrimSpace(rest[0])); m != nil {
+			info := analyzeMenuBelow(rest[1:])
+			count, err := strconv.Atoi(m[1])
+			if err != nil || !info.hasFooter {
+				return menuFooterInfo{}
+			}
+			info.hiddenLines = count
+			return info
+		}
+	}
+	return analyzeMenuBelow(rest)
 }
 
 func analyzeMenuBelow(rest []string) menuFooterInfo {
@@ -557,6 +583,38 @@ func hasQuestionHeadingAbove(lines []string, menuStart int, prompt string) bool 
 	return false
 }
 
+// Bash safety checks separate the command from the question with a framed
+// explanation and an optional, changing auto-denial countdown. Keep the
+// explanation and bind the visible command to the choice, never the timer.
+func claudeBashWarning(rows []string) (warning string, command []string) {
+	for i := len(rows) - 1; i >= max(0, len(rows)-16); i-- {
+		row := strings.TrimSpace(rows[i])
+		if isBoxBorder(row) || isClaudeTranscriptRow(rows[i], row) || strings.HasPrefix(row, "❯") {
+			break
+		}
+		if !isDashedDivider(row) {
+			continue
+		}
+		var parts []string
+		for _, line := range rows[i+1:] {
+			text := strings.TrimSpace(line)
+			if text == "" && len(parts) == 0 {
+				continue
+			}
+			if !strings.HasPrefix(text, "│") {
+				break
+			}
+			parts = append(parts, strings.TrimSpace(strings.TrimPrefix(text, "│")))
+		}
+		start := i
+		for start > 0 && strings.HasPrefix(strings.TrimSpace(rows[start-1]), "│") {
+			start--
+		}
+		return strings.Join(parts, " "), rows[start:i]
+	}
+	return "", nil
+}
+
 // ClaudeDialogMenu parses the active Claude numbered or unnumbered
 // (hideIndexes:true) menu at the bottom of the terminal screen. Multi-select
 // checkbox menus, multi-tab review screens and menus with more than 9 options
@@ -573,7 +631,7 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 		if !ok {
 			continue
 		}
-		if info := analyzeMenuBelow(lines[end:]); info.active {
+		if info := numberedMenuBelow(lines[end:]); info.active {
 			menuStart, menuEnd, footer = i, end, info
 		}
 		i = end - 1
@@ -585,6 +643,11 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 			row := strings.TrimSpace(raw)
 			m := claudeMenuOption.FindStringSubmatch(row)
 			if m != nil {
+				// The answer key is 1 + index. A clipped menu starting at
+				// another number still blocks input, but cannot be answered.
+				if m[2] != strconv.Itoa(len(options)+1) {
+					return ClaudeMenu{}, false
+				}
 				if m[1] != "" {
 					highlighted = len(options)
 				}
@@ -727,7 +790,12 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 	} else if extraDetail != "" {
 		detail = extraDetail
 	}
-	if hasControlRune(prompt) || hasControlRune(detail) {
+	var warning string
+	var command []string
+	if numbered && dividerIdx < 0 && equalFoldASCII(prompt, "do you want to proceed?") {
+		warning, command = claudeBashWarning(lines[:menuStart])
+	}
+	if hasControlRune(prompt) || hasControlRune(detail) || hasControlRune(warning) {
 		return ClaudeMenu{}, false
 	}
 
@@ -736,6 +804,16 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 	h.Write([]byte{0})
 	h.Write([]byte(detail))
 	h.Write([]byte{0})
+	if warning != "" || footer.hiddenLines > 0 {
+		h.Write([]byte(strconv.Itoa(footer.hiddenLines)))
+		h.Write([]byte{0})
+		h.Write([]byte(warning))
+		h.Write([]byte{0})
+		for _, line := range command {
+			h.Write([]byte(line))
+			h.Write([]byte{0})
+		}
+	}
 	for _, opt := range options {
 		h.Write([]byte(opt))
 		h.Write([]byte{0})
@@ -744,6 +822,8 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 	return ClaudeMenu{
 		Prompt:         prompt,
 		Detail:         detail,
+		Warning:        warning,
+		HiddenLines:    footer.hiddenLines,
 		Options:        options,
 		Highlighted:    highlighted,
 		Numbered:       numbered,
