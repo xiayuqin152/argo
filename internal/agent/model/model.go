@@ -1013,8 +1013,26 @@ type Ask struct {
 	At   time.Time
 }
 
+// AsyncItem returns the first unanswered question and the number still in
+// Codex's follow-up panel. The native item IDs retain their original index.
+func (a *Ask) AsyncItem() (item AskItem, index, remaining int) {
+	if len(a.Items) == 0 {
+		return AskItem{Text: a.Text, Options: a.Options, OptionNotes: a.OptionNotes}, 0, 1
+	}
+	for i, q := range a.Items {
+		if !q.Answered {
+			if remaining == 0 {
+				item, index = q, i
+			}
+			remaining++
+		}
+	}
+	return
+}
+
 // AskItem is one question of a request that asks several.
 type AskItem struct {
+	Answered       bool // native Codex async reply for this exact item
 	Text           string
 	Options        []string
 	OptionNotes    []string

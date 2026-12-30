@@ -306,7 +306,10 @@ test('FT76-03: which waiting questions the composer answers', () => {
     ['previews', q({ preview: true }), { mode: 'terminal', text: '这个问题请在终端里回答' }],
     ['two questions', q({ questions: 2 }), { mode: 'terminal', text: '这个问题请在终端里回答' }],
     ['no question id', q({ questionID: '' }), { mode: 'terminal', text: '这个问题请在终端里回答' }],
-    // BG1-21: whatever /reply would refuse (Codex approvals, queued dialogs, async) says why.
+    ['Codex async batch', q({ questions: 2, async: true }), { mode: 'reply', text: '将作为对「要不要顺便改测试？」的回答' }],
+    ['Codex finished', q({ questions: 2, followUp: true }), { mode: 'reply', text: '本轮已结束，回复将作为新消息发送。' }],
+    ['Codex async blocked', q({ async: true, terminalOnly: '已有审批' }), { mode: 'terminal', text: '已有审批' }],
+    // BG1-21: whatever /reply would refuse (Codex approvals, queued dialogs) says why.
     ['terminal-only', q({ terminalOnly: '这个终端里有多个待处理的对话框，按键可能落到别的对话框上：请在终端里回答' }), { mode: 'terminal', text: '这个终端里有多个待处理的对话框，按键可能落到别的对话框上：请在终端里回答' }],
     ['working', { state: 'working', ask: q({}).ask }, null],
     ['waiting without an ask', { state: 'waiting' }, null],

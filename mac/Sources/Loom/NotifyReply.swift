@@ -40,6 +40,8 @@ enum NotifyReply {
         }
         if let reason = question.terminalOnly {
             content.body += "\n" + reason // a click still opens the Agent's terminal
+        } else if let hint = question.followUpHint {
+            content.body += "\n" + hint
         }
         for line in notice.optionLines { content.body += "\n" + line }
         if question.acceptsReply, question.options.count > AttentionNotice.maxOptions {

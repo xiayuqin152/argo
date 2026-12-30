@@ -467,6 +467,12 @@ func (s *codexSpend) charge(u *model.Usage, c, prev CodexCall, sum codexTokens, 
 
 func (c *codexCollector) startTurn(f *codexFile, a *model.Agent, turn, parent string, at time.Time) {
 	c.flushAnswer(f, a)
+	// A completed turn no longer has a follow-up panel. Its reminder can
+	// take a new message until the next turn starts, never that turn's keys.
+	if a.Ask != nil && a.Ask.Async && a.Status == model.Done && !at.Before(a.StatusAt) && (turn == "" || turn != f.turn) {
+		a.Ask = nil
+		delete(c.answered, a.ID)
+	}
 	f.turnEvents = true
 	f.turn, f.answerTurn = turn, turn
 	if turn != "" {
@@ -1945,9 +1951,11 @@ func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageI
 	}
 	for _, reply := range m.replies {
 		if reply.matches(a.Ask, at) {
-			a.Ask = nil
+			a.Ask = reply.remaining(a.Ask)
 			delete(c.answered, a.ID)
-			break
+			if a.Ask == nil {
+				break
+			}
 		}
 	}
 	if !prompt {
@@ -3721,6 +3729,44 @@ func (r codexQuestionReply) matches(ask *model.Ask, at time.Time) bool {
 		return at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)
 	}
 	return codexReplyItemsMatchAsk(ask, r.items, at)
+}
+
+// A single native call can ask several questions. Modern Codex emits a
+// separate message for each answer; retransmissions must not advance twice.
+func (r codexQuestionReply) remaining(ask *model.Ask) *model.Ask {
+	if len(ask.Items) < 2 {
+		return nil
+	}
+	next := *ask
+	next.Items = slices.Clone(ask.Items)
+	indexed := false
+	for _, item := range r.items {
+		raw := item["questionItemId"]
+		if len(raw) == 0 {
+			raw = item["question_item_id"]
+		}
+		var encoded string
+		if json.Unmarshal(raw, &encoded) == nil {
+			raw = json.RawMessage(encoded)
+		}
+		var parts []json.RawMessage
+		if json.Unmarshal(raw, &parts) != nil || len(parts) != 3 || codexQuestionItemCallID(raw) != ask.ID {
+			continue
+		}
+		indexed = true
+		var i *int
+		if json.Unmarshal(parts[2], &i) == nil && i != nil && *i >= 0 && *i < len(next.Items) {
+			next.Items[*i].Answered = true
+		}
+	}
+	// Older replies address the call as a whole.
+	if !indexed {
+		return nil
+	}
+	if _, _, n := next.AsyncItem(); n == 0 {
+		return nil
+	}
+	return &next
 }
 
 func codexReplyItemsMatchAsk(ask *model.Ask, items []map[string]json.RawMessage, at time.Time) bool {

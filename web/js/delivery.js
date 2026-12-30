@@ -1806,7 +1806,7 @@ function composer(p, compact) {
     setBusy(true);
     let dispatched = false;
     try {
-      const receipt = await hostApi.replyAgent(run, { terminal: card.terminal, agent: ask.agent || '', questionID: ask.questionID, text: M.replyText(text, ask.options) }, { attempt, waitLink: LINK_WAIT_MS, onDispatch: () => {
+      const receipt = await hostApi.replyAgent(run, { terminal: card.terminal, agent: ask.agent || '', questionID: ask.questionID, text: M.replyText(text, ask.options), ...(ask.followUp ? { followUp: true } : {}) }, { attempt, waitLink: LINK_WAIT_MS, onDispatch: () => {
         if (!currentSendOwner() || app.wsId !== ws || paneOf(id, hostID)?.agent?.run !== run || paneOf(id, hostID)?.ws !== ws) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
         dispatched = true;
       } });

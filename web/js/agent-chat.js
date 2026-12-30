@@ -5143,6 +5143,10 @@ export class AgentChat {
     if (key === this.askKey) return;
     this.askKey = key;
     this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
+    // The same question can outlive its native panel. Preserve a draft
+    // through that refresh without moving it to a different question.
+    const previousInput = (ask.async || ask.followUp) && this.cards.querySelector('[data-ask-role="input"]');
+    const draft = previousInput && previousInput.dataset.questionId === ask.questionID ? previousInput.value : '';
     this.cards.replaceChildren();
     const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
     const labels = askLabels(ask), choices = askChoices(ask);
@@ -5199,6 +5203,9 @@ export class AgentChat {
       this.planPreviewProbe?.abort?.();
       this.planPreviewProbe = null;
     }
+    if (ask.followUp && !answered && !unknown && !choices.note) {
+      block.append(h('p', { dataset: { askRole: 'note' } }, '本轮已结束，回复将作为新消息发送。'));
+    }
     if (answered) block.append(h('p', { dataset: { askRole: 'status' } }, '已回答 · 等待 Agent 更新'));
     else if (unknown) block.append(h('p', { dataset: { askRole: 'status' } }, unknownMsg));
     if (run && ask.questionID && !choices.note && !answered && !unknown) {
@@ -5206,7 +5213,8 @@ export class AgentChat {
       const current = () => this.sameSession(context) && this.askKey === key && this.p.agent?.run === run;
       const buttons = [];
       let answering = false;
-      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…', dataset: { askRole: 'input' } });
+      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…', dataset: { askRole: 'input', questionId: ask.questionID } });
+      if (draft) free.value = draft;
       const setBusy = (busy) => {
         answering = busy;
         for (const b of buttons) b.disabled = busy;
@@ -5217,7 +5225,7 @@ export class AgentChat {
         setBusy(true);
         let dispatched = false;
         try {
-          const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text }, {
+          const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text, ...(ask.followUp ? { followUp: true } : {}) }, {
             attempt: newAttemptID(),
             waitLink: LINK_WAIT_MS,
             onDispatch: () => {
@@ -5309,7 +5317,9 @@ export class AgentChat {
     if (ask.terminalOnly && typeof this.api?.cancelTerminalDialog === 'function') {
       block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消'));
     }
-    block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, labels.go));
+    if (!(ask.async || ask.followUp) || choices.note || !run || !ask.questionID) {
+      block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, labels.go));
+    }
     this.cards.append(block);
   }
   async resumeErroredRun(card) {
@@ -5504,7 +5514,7 @@ export class AgentChat {
     this.updateComposer();
     let dispatched = false;
     try {
-      const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text: answerText }, {
+      const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text: answerText, ...(ask.followUp ? { followUp: true } : {}) }, {
         attempt: newAttemptID(),
         waitLink: LINK_WAIT_MS,
         onDispatch: () => {

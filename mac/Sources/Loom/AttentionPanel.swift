@@ -121,6 +121,8 @@ private struct AttentionQuestionRow: View {
             if let reason = q.terminalOnly {
                 // BG1-21: the host would refuse any reply; 打开 Agent remains.
                 Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if let hint = q.followUpHint {
+                Text(hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             // B-01 / FT149-02: a browser ask-user is answered on the page, a
             // background job after attaching it; neither takes a reply here.
