@@ -49,6 +49,7 @@ func (f *fakeHandoffDaemon) start() error {
 	f.mu.Lock()
 	f.ln = ln
 	f.mu.Unlock()
+	f.t.Cleanup(f.stop)
 	go f.acceptLoop(ln)
 	return nil
 }
@@ -131,9 +132,10 @@ func (f *fakeHandoffDaemon) stop() {
 	f.ln = nil
 	f.mu.Unlock()
 	if ln != nil {
+		// net.Listen owns the Unix path. A second unlink after Close
+		// could remove the replacement daemon's newly bound socket.
 		_ = ln.Close()
 	}
-	_ = os.Remove(f.socket)
 }
 
 func handoffTerm(id, run string) ptyd.Info {
@@ -169,7 +171,6 @@ func TestRestartPTYDLosslessPreservesRealTerminalsAndAgents(t *testing.T) {
 	if err := old.start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(old.stop)
 	replacement := &fakeHandoffDaemon{t: t, socket: sock, pid: os.Getpid() + 1, terminals: after, detachShutdown: true}
 	f := newHandoffTestFeatures(t, sock, replacement.start)
 	f.setHandoff(drift.HandoffReport{Status: drift.HandoffQueued})
@@ -198,7 +199,6 @@ func TestRestartPTYDLosslessReportsPartialLoss(t *testing.T) {
 	if err := old.start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(old.stop)
 	replacement := &fakeHandoffDaemon{t: t, socket: sock, pid: os.Getpid() + 1, terminals: after, detachShutdown: true}
 	f := newHandoffTestFeatures(t, sock, replacement.start)
 	f.setHandoff(drift.HandoffReport{Status: drift.HandoffQueued})
@@ -222,7 +222,6 @@ func TestRestartPTYDLosslessReportsUnknownWhenAfterUnobservable(t *testing.T) {
 	if err := old.start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(old.stop)
 	// The replacement answers hello but never returns a settled list.
 	replacement := &fakeHandoffDaemon{t: t, socket: sock, pid: os.Getpid() + 1, detachShutdown: true, unclaimed: 1}
 	f := newHandoffTestFeatures(t, sock, replacement.start)
@@ -252,7 +251,6 @@ func TestRestartPTYDLosslessRefusedBeforeHandoffReportsFailure(t *testing.T) {
 	if err := old.start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(old.stop)
 	f := newHandoffTestFeatures(t, sock, func() error { t.Fatal("spawn must not run"); return nil })
 	f.setHandoff(drift.HandoffReport{Status: drift.HandoffQueued})
 
@@ -278,7 +276,6 @@ func TestRestartPTYDLosslessFailureAfterDetachIsUnknownNotEnded(t *testing.T) {
 	if err := old.start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(old.stop)
 	f := newHandoffTestFeatures(t, sock, func() error { return errors.New("spawn failed") })
 	f.setHandoff(drift.HandoffReport{Status: drift.HandoffQueued})
 

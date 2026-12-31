@@ -52,7 +52,8 @@ import { errorLine } from './error-model.js';
 import { claimResume } from './resume-claim.js';
 import { searchNote } from './websearch-model.js';
 import { keepUnread } from './seen-all.js';
-import { markAgentSeen } from './agent-seen.js';
+import { sendQuestionReply } from './agent-reply.js';
+import { markAgentSeen, questionAnswered } from './agent-seen.js';
 import { openWorkSummary } from './worksummary.js';
 import { renderMarkdown } from './session-markdown.js';
 import { plainMarkdownExcerpt } from './markdown-model.js';
@@ -339,6 +340,7 @@ export function syncWorkspaces() {
 }
 const pendingRuns = new Map(); // host + ws -> {hostID, wsID, runs}
 const workspaceReads = new Map(); // host + ws -> one read loop and its pending runs
+const summaryReads = new Set(); // in-flight host summaries and the workspaces they cover
 // One validator per host/workspace listing. A 304 proves loomd's encoded
 // listing is byte-identical to the cards the page already published, so the
 // 200 ms event-burst rereads cost one small request and no list reprocessing.
@@ -376,6 +378,16 @@ export function closeHost(hostID) {
   retireHost(hostID);
   const prefix = workspaceKey(hostID, '');
   for (const key of [...pendingRuns.keys()]) if (key.startsWith(prefix)) pendingRuns.delete(key);
+  for (const [key, read] of workspaceReads) {
+    if (!key.startsWith(prefix)) continue;
+    workspaceReads.delete(key);
+    read.controller.abort();
+  }
+  for (const read of summaryReads) {
+    if (read.hostID !== hostID) continue;
+    summaryReads.delete(read);
+    read.controller.abort();
+  }
   for (const m of [workspaceReads._seqs, workspaceReads._applied]) {
     if (!m) continue;
     for (const key of [...m.keys()]) if (key.startsWith(prefix)) m.delete(key);
@@ -394,6 +406,7 @@ const flush = soon(() => {
   for (const [key, { hostID, wsID, runs }] of [...pendingRuns]) { pendingRuns.delete(key); refreshWs(wsID, runs, hostID); }
 }, 200);
 function onEvent(wsId, m, hostID = activeHostID()) {
+  if (closedAgentHosts.has(hostID)) return;
   const key = workspaceKey(hostID, wsId);
   if (!pendingRuns.has(key)) pendingRuns.set(key, { hostID, wsID: wsId, runs: new Set() });
   pendingRuns.get(key).runs.add(m.run);
@@ -416,7 +429,7 @@ export async function refreshWs(wsId, runs, hostID = activeHostID()) {
     else if (current.runs) for (const run of runs) current.runs.add(run);
     return current.promise;
   }
-  const read = { pending: false, runs: runs ? new Set(runs) : undefined };
+  const read = { controller: new AbortController(), pending: false, runs: runs ? new Set(runs) : undefined };
   workspaceReads.set(key, read);
   read.promise = (async () => {
     try {
@@ -430,9 +443,9 @@ export async function refreshWs(wsId, runs, hostID = activeHostID()) {
         // An event received during this GET needs a read started after it.
         // Reusing the HTTP layer's in-flight promise would publish its old
         // snapshot twice and lose the final state until another event.
-      } while (read.pending && hasAgentWorkspace(hostID, wsId));
+      } while (read.pending && !read.controller.signal.aborted && hasAgentWorkspace(hostID, wsId));
       return ok;
-    } finally { workspaceReads.delete(key); }
+    } finally { if (workspaceReads.get(key) === read) workspaceReads.delete(key); }
   })();
   return read.promise;
 }
@@ -450,9 +463,9 @@ async function readWorkspaceAgents(wsId, runs, hostID, seq = 0, read = null) {
   // force a full 200 (an empty listing is itself a valid cached representation).
   const etag = cache.has(wsId) ? agentsEtags.get(key) || '' : '';
   let res;
-  try { res = await apiFor(hostID).agents(wsId, { conditional: { etag } }); } catch { return false; }
+  try { res = await apiFor(hostID).agents(wsId, { conditional: { etag }, signal: read?.controller.signal }); } catch { return false; }
   // Workspace deletion wins over both the reply and a queued reread.
-  if (!hasAgentWorkspace(hostID, wsId)) return false;
+  if (read?.controller.signal.aborted || !hasAgentWorkspace(hostID, wsId)) return false;
   if (appliedMap && seq && (appliedMap.get(key) || 0) > seq) return cache.has(wsId);
   if (res?.notModified) {
     // Defense in depth: a 304 with no local representation cannot preserve
@@ -536,34 +549,52 @@ async function refreshAllWorkspaces(wsIds, hostID, runsByWs = null) {
     return false;
   }
   const cache = app.agentsByWs.bound(hostID);
-  const hostEtags = typeof hostAgentsEtags !== 'undefined' ? hostAgentsEtags : null;
-  const seqs = typeof workspaceReads !== 'undefined' ? (workspaceReads._seqs ||= new Map()) : null;
-  const appliedMap = typeof workspaceReads !== 'undefined' ? (workspaceReads._applied ||= new Map()) : null;
-  const started = new Map();
-  if (seqs) {
-    for (const wsId of list) {
-      const key = workspaceKey(hostID, wsId);
-      const n = (seqs.get(key) || 0) + 1;
-      seqs.set(key, n);
-      started.set(wsId, n);
+  const prevEtag = list.every(id => cache.has(id)) ? (hostAgentsEtags.get(hostID) || '') : '';
+  const seqs = workspaceReads._seqs ||= new Map();
+  // A repeated catalog notification can join only a read which started
+  // after the last event for every requested workspace. Reusing its body
+  // with a newer sequence would overwrite a more recent scoped reply.
+  for (const read of summaryReads) {
+    if (read.hostID === hostID && read.etag === prevEtag && read.runsByWs === runsByWs
+      && list.every(id => read.started.has(id) && read.started.get(id) === seqs.get(workspaceKey(hostID, id)))) {
+      return read.promise;
     }
   }
-  const prevEtag = hostEtags && list.every((wsId) => cache.has(wsId)) ? (hostEtags.get(hostID) || '') : '';
+  const started = new Map();
+  for (const wsId of list) {
+    const key = workspaceKey(hostID, wsId);
+    const n = (seqs.get(key) || 0) + 1;
+    seqs.set(key, n);
+    started.set(wsId, n);
+  }
+  const read = { hostID, etag: prevEtag, runsByWs, started, controller: new AbortController() };
+  summaryReads.add(read);
+  read.promise = readHostAgents(read, hostApi, cache, seqs);
+  return read.promise;
+}
+async function readHostAgents(read, hostApi, cache, seqs) {
+  const { hostID, etag: prevEtag, runsByWs, started, controller } = read;
+  const appliedMap = workspaceReads._applied ||= new Map();
   let res;
-  try { res = await (prevEtag ? hostApi.agents(undefined, { conditional: { etag: prevEtag } }) : hostApi.agents(undefined, { conditional: { etag: '' } })); } catch { return false; }
-  if (res && typeof res === 'object' && res.notModified) {
-    const remaining = list.filter((wsId) => hasAgentWorkspace(hostID, wsId));
-    if (!remaining.length) return false;
-    if (!prevEtag || !remaining.every((wsId) => cache.has(wsId)) || hostEtags?.get(hostID) !== prevEtag || res.etag === '') {
-      hostEtags?.delete(hostID);
+  try {
+    res = await hostApi.agents(undefined, { conditional: { etag: prevEtag }, signal: controller.signal });
+  } catch { return false; }
+  finally { summaryReads.delete(read); }
+  if (controller.signal.aborted) return false;
+  // A superseded response cannot clear the new ETag or trigger a recovery
+  // read, even if the old validator is no longer present.
+  const remaining = [...started.keys()].filter(id => hasAgentWorkspace(hostID, id)
+    && seqs.get(workspaceKey(hostID, id)) === started.get(id));
+  if (!remaining.length) return false;
+  if (res?.notModified) {
+    if (!prevEtag || !remaining.every((wsId) => cache.has(wsId)) || hostAgentsEtags.get(hostID) !== prevEtag || res.etag === '') {
+      hostAgentsEtags.delete(hostID);
       return prevEtag ? refreshAllWorkspaces(remaining, hostID, runsByWs) : false;
     }
     let confirmedActive = false;
     for (const wsId of remaining) {
       const key = workspaceKey(hostID, wsId);
-      const startedSeq = started.get(wsId) || 0;
-      if (seqs && seqs.get(key) !== startedSeq) continue;
-      if (appliedMap && startedSeq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, startedSeq));
+      appliedMap.set(key, started.get(wsId));
       if (wsId === app.wsId) confirmedActive = true;
     }
     if (hostFocused(hostID)) {
@@ -592,33 +623,23 @@ async function refreshAllWorkspaces(wsIds, hostID, runsByWs = null) {
     if (!bucket) { bucket = []; byWs.set(ws, bucket); }
     bucket.push(card);
   }
-  const listSet = new Set(list);
-  let applied = false;
-  let allCurrent = true;
-  for (const wsId of list) {
-    if (!hasAgentWorkspace(hostID, wsId)) { allCurrent = false; continue; }
-    const key = workspaceKey(hostID, wsId);
-    const startedSeq = started.get(wsId) || 0;
-    if (seqs && seqs.get(key) !== startedSeq) { allCurrent = false; continue; }
-    if (appliedMap && startedSeq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, startedSeq));
+  for (const wsId of remaining) {
+    appliedMap.set(workspaceKey(hostID, wsId), started.get(wsId));
     applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', runsByWs?.get(wsId), hostID, { batch: true });
-    applied = true;
   }
-  const coversAll = allCurrent
-    && [...byWs.keys()].every((ws) => listSet.has(ws))
-    && [...cache.keys()].every((ws) => listSet.has(ws));
-  if (coversAll && nextEtag) hostEtags?.set(hostID, nextEtag);
-  else hostEtags?.delete(hostID);
-  if (applied) {
-    if (hostFocused(hostID)) {
-      updateBadge();
-      scheduleExpiry();
-      bus.emit('agents', { hostID });
-    } else {
-      bus.emit('agents-host', { hostID });
-    }
+  const coversAll = remaining.length === started.size
+    && [...byWs.keys()].every(ws => started.has(ws))
+    && [...cache.keys()].every(ws => started.has(ws));
+  if (coversAll && nextEtag) hostAgentsEtags.set(hostID, nextEtag);
+  else hostAgentsEtags.delete(hostID);
+  if (hostFocused(hostID)) {
+    updateBadge();
+    scheduleExpiry();
+    bus.emit('agents', { hostID });
+  } else {
+    bus.emit('agents-host', { hostID });
   }
-  return applied;
+  return true;
 }
 async function loadFollowDetail(run) {
   if (followLoading.has(run)) return;
@@ -1530,11 +1551,13 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
     } else if (a.state === 'waiting' && a.ask) {
       const choices = askChoices(a.ask), labels = askLabels(a.ask);
       const risk = askRiskClass(a.ask);
+      const freeReply = a.terminal && a.ask.questionID && !choices.note && !choices.plan ? askReply(p, a, choices.optionsOnly) : null;
       // A group, not an alert: the status bar's live region speaks the question
       // once (announce-model.js); a re-render must not read it again (FT61-02).
       body.append(h('div.ask' + (risk ? '.' + risk : ''), { role: 'group', 'aria-label': labels.title },
         h('b', icon('question'), labels.title, choices.step ? h('span.ask-step', choices.step) : null, timeTag(a.ask.at, { cls: '.ask-when', kind: 'wait' })), h('div.q', a.ask.text || '问题内容见终端'),
         choices.note ? h('div.ask-note', choices.note) : a.ask.followUp ? h('div.ask-note', '本轮已结束，回复将作为新消息发送。') : null,
+        p.askReply?.status ? h('div.ask-note', { role: 'status' }, p.askReply.status) : null,
         // FT44-01: what Agents changed since the question, from their own
         // records; the answer is not held back.
         a.ask.changedSince > 0 ? h('div.ask-changed', `提问之后这个工作区有 ${a.ask.changedSince} 个文件被改过`) : null,
@@ -1545,13 +1568,14 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
             const btn = h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null && !(a.ask?.count > 1)) { p.close(false); focusTerminal(a.terminal); } } },
               h('span.ask-opt-label', o.label),
               o.note ? h('span.ask-opt-note', o.note) : null);
+            btn.disabled = !!(p.askReply?.pending || p.askReply?.status);
             return typeof o.preview === 'string' && o.preview
               ? h('div.ask-opt-row', { dataset: { key: 'ask-row:' + o.label } }, btn, h('pre.ask-opt-preview', null, o.preview))
               : btn;
           }) : []),
           choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, hostID: a.hostID || p.hostID || activeHostID(), ws: a.ws || p.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => p.toTerminal(a) }) }, icon('eye'), '查看计划') : null,
           a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => p.toTerminal(a) }, labels.go) : null),
-        a.terminal && a.ask.questionID && !choices.note && !choices.plan ? askReply(p, a) : null));
+        freeReply));
     }
     const following = !!app.ui.follow?.[a.run];
     body.append(h('div.asp-follow',
@@ -1838,27 +1862,49 @@ function renderMemberView(p, body, { retainMember = false } = {}) {
 async function answerAsk(a, text, p) {
   const reply = p.askReply;
   const hostID = activeHostID(), wsID = app.wsId;
+  const { run, terminal, ask } = a;
+  const { questionID } = ask;
   const scope = askReplyScope(a);
-  const current = () => !p.disposed && p.askReply === reply && hostFocused(hostID) && app.wsId === wsID
-    && p.agent?.state === 'waiting' && reply.scope === scope && askReplyScope(p.agent) === scope;
-  if (!reply || !current() || reply.pending) return false;
-  reply.pending = true; reply.button.disabled = true;
+  const owns = id => !p.disposed && hostFocused(hostID) && app.wsId === wsID
+    && p.agent?.state === 'waiting' && p.agent.ask?.questionID === id && askReplyScope(p.agent, questionID) === scope;
+  const current = () => p.askReply === reply && reply.scope === scope && owns(questionID);
+  if (!reply || !current() || reply.pending || reply.status || p.answeredAskScopes?.includes(scope)) return false;
+  const busy = value => {
+    reply.pending = value;
+    reply.button.disabled = value || !!reply.status;
+    if (p.askReply === reply) {
+      for (const option of p.body.querySelectorAll('.ask-opt')) option.disabled = reply.button.disabled;
+    }
+  };
+  busy(true);
   try {
-    // FT37-01: waits for an unknown link like the Mac panel, typed once.
-    if (writesPaused()) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
-    await apiFor(hostID).replyAgent(a.run, { terminal: a.terminal, agent: a.ask.agent || '', questionID: a.ask.questionID, text, ...(a.ask.followUp ? { followUp: true } : {}) }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
-    // FT76-04: the dialog moved to the next question; show it now rather
-    // than at the next agent event.
-    if (current() && a.ask.count > 1) bus.emit('agents-changed');
+    if (writesPaused(hostID)) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
+    const receipt = await sendQuestionReply(apiFor(hostID), { run, terminal, ask, text }, {
+      attempt: newAttemptID(), waitLink: LINK_WAIT_MS,
+      currentAsk: () => current() && p.selected === null ? p.agent.ask : null,
+    });
+    // The review can arrive before or after its receipt, even while a
+    // render is deferred. Keep the two exact scopes outside the draft.
+    if (!current() && !(receipt.submittedID && owns(receipt.submittedID))) return false;
+    if (ask.count > 1 || receipt.submittedID) {
+      p.answeredAskScopes = [scope];
+      if (receipt.submittedID) p.answeredAskScopes.push(askReplyScope(p.agent, receipt.submittedID));
+      if (p.selected === null) p.render();
+    }
+    questionAnswered(run, receipt, hostID);
     return current();
   } catch (e) {
     if (!current()) return false;
-    if (e.status === 409) {
+    if (!e.notSent && e.mayHaveBeenDelivered) {
+      reply.status = UNKNOWN_DELIVERY_MESSAGE;
+      toast(UNKNOWN_DELIVERY_MESSAGE, 'warn');
+      if (p.selected === null) p.render();
+    } else if (e.status === 409) {
       toast('这个问题已在别处回答或已经变了，没有发送', 'warn');
-      refreshWs(wsID, new Set([a.run]), hostID);
     } else toastError('回答未发送：', e);
+    if (e.status === 409 || reply.status) refreshWs(wsID, new Set([run]), hostID);
     return false;
-  } finally { reply.pending = false; reply.button.disabled = false; }
+  } finally { busy(false); }
 }
 // The free-form answer of a question. Not offered where /reply takes no
 // remote answer (askChoices note: permission prompts, D69; multiSelect, WF-4);
@@ -1867,8 +1913,8 @@ async function answerAsk(a, text, p) {
 // One current question per pane, with no history cache. The form is opaque to
 // morph: returning an empty keyed placeholder never detaches the live input
 // while a fresh question block is being built off-screen.
-function askReplyScope(a) {
-  return JSON.stringify([activeHostID(), app.wsId, a?.run, a?.terminal, a?.ask?.agent || '', a?.ask?.questionID]);
+function askReplyScope(a, id = a?.ask?.questionID) {
+  return JSON.stringify([activeHostID(), app.wsId, a?.run, a?.terminal, a?.ask?.agent || '', id]);
 }
 function clearAskReply(p) {
   const reply = p.askReply;
@@ -1878,18 +1924,24 @@ function clearAskReply(p) {
   }
   p.askReply = null; p.askDraft = null;
 }
-function askReply(p, a) {
+function askReply(p, a, optionsOnly = false) {
   const questionID = a.ask.questionID;
   const scope = askReplyScope(a);
-  const attrs = { key: scope, 'data-opaque': true };
+  const attrs = { key: scope, 'data-opaque': true, hidden: optionsOnly };
+  const status = p.answeredAskScopes?.includes(scope) ? '已回答 · 等待 Agent 更新' : '';
   if (p.askReply?.scope === scope) {
-    p.askReply.button.disabled = p.askReply.pending;
+    if (status) p.askReply.status = status;
+    // The opaque wrapper keeps the live IME. Update its visibility
+    // directly if preview metadata arrives after the first snapshot.
+    p.askReply.optionsOnly = optionsOnly;
+    p.askReply.input.parentNode.hidden = optionsOnly;
+    p.askReply.button.disabled = p.askReply.pending || !!p.askReply.status;
     return h('div.ask-free', attrs);
   }
   clearAskReply(p);
   p.askDraft = { id: questionID, value: '', focused: false, start: 0, end: 0 };
   const ime = createImeGuard();
-  const reply = p.askReply = { scope, ime, pending: false };
+  const reply = p.askReply = { scope, ime, pending: false, status, optionsOnly };
   const isCurrent = () => !p.disposed && p.askReply === reply && p.agent?.state === 'waiting' && askReplyScope(p.agent) === scope;
   const keep = () => {
     if (!isCurrent()) return;
@@ -1900,10 +1952,11 @@ function askReply(p, a) {
     oninput: keep, onselect: keep, onkeyup: keep, onclick: keep, onfocus: () => { if (isCurrent()) p.askDraft.focused = true; }, onblur: () => { if (isCurrent() && !p.rendering) p.askDraft.focused = false; },
     onkeydown: (e) => { e.stopPropagation(); if (ime.ownsKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); } } });
   const btn = h('button.btn.sm', { type: 'button', onclick: () => go() }, '回复');
+  btn.disabled = !!status;
   Object.assign(reply, { input, button: btn, unbindIme: bindImeGuard(input, ime) });
   async function go() {
     const text = input.value;
-    if (!isCurrent() || !text.trim()) return;
+    if (!isCurrent() || reply.optionsOnly || !text.trim()) return;
     const draft = p.askDraft;
     const ok = await answerAsk(p.agent, text, p);
     // A member view can unmount the same input while this answer is pending.

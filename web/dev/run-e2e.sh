@@ -326,6 +326,7 @@ REAL_SCRIPTS=(
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs
   e2e-chat-claude-dialog.mjs
+  e2e-chat-codex-async.mjs
   e2e-simulator.mjs
   e2e-dependencies.mjs
   e2e-term-qol.mjs
@@ -661,8 +662,8 @@ run_script() {
   if [[ "$name" == "e2e-browser-agent-engines.mjs" ]]; then
     if ((WEBKIT)); then extra=(--engine both); else extra=(--engine chromium); fi
   fi
-  # Session Vault uses the requested engine; --webkit checks both.
-  if [[ "$name" == "e2e-session-vault.mjs" ]] && ! ((WEBKIT)); then extra=(--engine chromium); fi
+  # Session Vault and Agent approvals default to both engines. Only --webkit needs both here.
+  if [[ "$name" == "e2e-session-vault.mjs" || "$name" == "e2e-agent-approvals.mjs" ]] && ! ((WEBKIT)); then extra=(--engine chromium); fi
   # A hand-started CLI is an Agent target in the multi-send, quote, conflict and drop menus: both engines.
   if [[ "$name" == "e2e-manual-targets.mjs" ]] && ((WEBKIT)); then extra=(--engine both); fi
   # The checkpoint image comparison runs Chromium by default; --webkit drives

@@ -1,4 +1,5 @@
 import { setChatDelivery } from './agent-chat.js';
+import { sendQuestionReply } from './agent-reply.js';
 import { questionAnswered } from './agent-seen.js';
 import { apiFor } from './api.js';
 // The one path for writing messages into Agent terminals (docs/api.md v1.22
@@ -1797,26 +1798,30 @@ function composer(p, compact) {
       notice.dataset.kind = 'warn';
       return;
     }
-    const ask = card.ask;
+    const { ask, terminal } = card;
+    const { questionID } = ask;
     state.lastWhen = 'auto';
     state.attempt = null;
     const attempt = newAttemptID();
-    state.lastView = { at: Date.now(), text, attempt, hostID, ws, run, terminal: card.terminal, questionID: ask.questionID };
+    state.lastView = { at: Date.now(), text, attempt, hostID, ws, run, terminal, questionID };
     showLast({ kind: 'sending', state: '正在回答…' });
     setBusy(true);
-    let dispatched = false;
     try {
-      const receipt = await hostApi.replyAgent(run, { terminal: card.terminal, agent: ask.agent || '', questionID: ask.questionID, text: M.replyText(text, ask.options), ...(ask.followUp ? { followUp: true } : {}) }, { attempt, waitLink: LINK_WAIT_MS, onDispatch: () => {
-        if (!currentSendOwner() || app.wsId !== ws || paneOf(id, hostID)?.agent?.run !== run || paneOf(id, hostID)?.ws !== ws) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
-        dispatched = true;
-      } });
-      if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
-      questionAnswered(run, ask.questionID, p.hostID);
+      const receipt = await sendQuestionReply(hostApi, { run, terminal, ask, text: M.replyText(text, ask.options) }, {
+        attempt, waitLink: LINK_WAIT_MS,
+        currentAsk() {
+          const pane = paneOf(id, hostID);
+          if (!currentSendOwner() || activeHostID() !== hostID || app.wsId !== ws || pane?.agent?.run !== run || pane.ws !== ws) return null;
+          const live = app.agents.get(run);
+          return live?.terminal === id && terminal === id && M.answerTarget(live)?.mode === 'reply' ? live.ask : null;
+        },
+      });
+      questionAnswered(run, receipt, hostID);
       const current = settleOwnedDraft(draftOwner, text);
       if (current?.ta === ta && !ta.value) hideList();
       showLast({ kind: 'delivered', state: '已回答' });
     } catch (e) {
-      if (e.notSent || !dispatched) showLast({ kind: 'failed', state: '回答未发送，文字留在输入框', title: e.message });
+      if (e.notSent || !e.mayHaveBeenDelivered) showLast({ kind: 'failed', state: '回答未发送，文字留在输入框', title: e.message });
       else {
         const current = settleOwnedDraft(draftOwner, text);
         if (current?.ta === ta && !ta.value) hideList();

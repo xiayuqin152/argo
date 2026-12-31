@@ -761,7 +761,7 @@ test('WMH-04: older refreshWs does not overwrite newer refreshAllWorkspaces and 
     ui: {},
   };
   const ctx = {
-    app,
+    app, AbortController,
     activeHostID: () => 'host-a',
     hostFocused: (h) => h === 'host-a',
     workspaceKey,

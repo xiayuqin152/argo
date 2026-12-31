@@ -345,7 +345,7 @@ test('#49: in-place mutations clear _etag/_json and refreshAgentTerminals recove
   let responder;
 
   const sandbox = {
-    document: { hidden: false },
+    AbortController, document: { hidden: false },
     activeHostID: () => host,
     hostFocused: () => true,
     treeEl: {},
@@ -365,7 +365,7 @@ test('#49: in-place mutations clear _etag/_json and refreshAgentTerminals recove
     }),
   };
   vm.runInNewContext(
-    `'use strict';\nlet terminalSeq=0, terminalRead=null, terminalMissed=false;\n(() => {\n${sidebarSrc.slice(listenersStart, listenersEnd)}\n})();\n`
+    `'use strict';\nconst terminalMissed=new Set(); const terminalReads=new Map();\n(() => {\n${sidebarSrc.slice(listenersStart, listenersEnd)}\n})();\n`
     + sidebarSrc.slice(refreshStart, refreshEnd).replace('export ', '')
     + '\nthis.refreshAgentTerminals = refreshAgentTerminals;',
     sandbox,

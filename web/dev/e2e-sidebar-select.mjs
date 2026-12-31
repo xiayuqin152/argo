@@ -4,53 +4,34 @@
 // two Projects x two Workspaces x two managed fake Agents, private HOME/XDG.
 //
 //   node web/dev/e2e-sidebar-select.mjs [--loomd <path>] [--shots <dir>]
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import net from 'node:net';
 import assert from 'node:assert/strict';
-import { launchChrome, connectPage, freePort } from './cdp.mjs';
 import { loomdBinary, shotsDir } from './e2e-args.mjs';
-import { safePath } from './safe-path.mjs';
+import { createFixture, sleep, token } from './multihost-fixture.mjs';
 
 const args = process.argv.slice(2);
 const binary = loomdBinary(args);
 const out = shotsDir(args, '/tmp/loom-sidebar-select');
-const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'lss-ui-'));
-const env = { PATH: safePath(`${runtime}/bin`), HOME: `${runtime}/h`, SHELL: '/bin/bash', LANG: 'C.UTF-8', TERM: 'xterm-256color' };
-for (const [key, suffix] of Object.entries({ XDG_CONFIG_HOME: 'c', XDG_STATE_HOME: 's', XDG_DATA_HOME: 'd', XDG_CACHE_HOME: 'k', XDG_RUNTIME_DIR: 'r' })) env[key] = `${runtime}/${suffix}`;
-for (const d of [`${runtime}/h`, `${runtime}/c`, `${runtime}/s`, `${runtime}/d`, `${runtime}/k`, `${runtime}/r`, `${runtime}/bin`]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+const { runtime, checks, envFor, startHost, call, launchBrowser, openPage, cleanup, ok, wait } =
+  createFixture({ binary, out, prefix: 'lss-ui-' });
+const local = envFor('local');
+const { env, config } = local;
+local.token = token('d');
+const api = (method, route, body) => call(local, method, route, body);
 // A managed Claude launch ignores every argv; the CLI only answers the two
 // probes loomd uses before launching it.
-const fake = `${runtime}/bin/fakecc`;
+const fake = `${local.base}/bin/fakecc`;
 fs.writeFileSync(fake, '#!/bin/sh\ncase "$1" in\n--version) echo "2.1.289 (Claude Code)"; exit 0;;\nagents) echo "[]"; exit 0;;\nesac\nexec /usr/bin/sleep 600\n', { mode: 0o700 });
 for (const name of ['claude', 'codex', 'gemcc', 'altcc', 'extcli', 'traexcc', 'code', 'openvscode-server']) {
-  fs.writeFileSync(`${runtime}/bin/${name}`, '#!/bin/sh\nif [ "$1" = agents ]; then echo "[]"; exit; fi\necho "fake"\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(`${local.base}/bin/${name}`, '#!/bin/sh\nif [ "$1" = agents ]; then echo "[]"; exit; fi\necho "fake"\nexit 0\n', { mode: 0o700 });
 }
-const config = `${env.XDG_CONFIG_HOME}/loom`;
-fs.mkdirSync(config, { recursive: true, mode: 0o700 });
 fs.writeFileSync(`${config}/config.json`, JSON.stringify({ gateway: { listen: '127.0.0.1:0' }, ext: false, profiles: [
   { name: 'Fixture Agent', engine: 'claude', command: fake },
 ] }), { mode: 0o600 });
 const roots = [`${env.HOME}/proj-a`, `${env.HOME}/proj-b`];
 for (const p of roots) fs.mkdirSync(p, { recursive: true });
-const token = 'd'.repeat(64);
-const tokenFile = `${runtime}/token`;
-fs.writeFileSync(tokenFile, token, { mode: 0o600 });
-const socket = `${env.XDG_STATE_HOME}/loom/ptyd-v1.sock`;
-const children = [];
-const allPids = new Set();
-let serve, ptyd, chrome, page, base = '';
-const checks = [];
+let chrome, page;
 const errors = [];
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const ok = (condition, label) => { assert.ok(condition, label); checks.push(label); console.log('✓ ' + label); };
-const wait = async (fn, label, ms = 30000) => {
-  const end = Date.now() + ms; let last;
-  while (Date.now() < end) { try { last = await fn(); if (last) return last; } catch (e) { last = e.message; } await sleep(100); }
-  throw new Error(`timeout ${label}: ${JSON.stringify(last)}`);
-};
 const ev = (js) => page.evaluate(js);
 const q = (sel) => `document.querySelector(${JSON.stringify(sel)})`;
 const until = (js, label, ms) => wait(() => ev(`!!(${js})`), label, ms);
@@ -84,30 +65,6 @@ async function shot(name) {
   console.log('  📷', file);
   return file;
 }
-const api = async (method, url, body, expected = 200) => {
-  const r = await fetch(base + url, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-  const text = await r.text();
-  assert.equal(r.status, expected, `${method} ${url}: ${text}`);
-  return text ? JSON.parse(text) : null;
-};
-function start(argv, name) {
-  const log = fs.openSync(`${out}/${name}.log`, 'a', 0o600);
-  const child = spawn(binary, argv, { env, stdio: ['ignore', log, log], detached: true });
-  fs.closeSync(log); children.push(child); allPids.add(child.pid); return child;
-}
-async function stop(child) {
-  if (!child || child.exitCode !== null) return;
-  child.kill('SIGTERM');
-  await wait(() => child.exitCode !== null || child.signalCode !== null, 'process stops', 10000);
-}
-async function startDaemon(name = 'loomd') {
-  const port = await freePort();
-  base = `http://127.0.0.1:${port}`;
-  serve = start(['serve', '--port', String(port), '--token-file', tokenFile], name);
-  await wait(async () => { try { await api('GET', '/api/health'); return true; } catch { return false; } }, 'argo health', 60000);
-  return serve;
-}
-
 // Every row: identity, the ARIA current marker, and the painted background.
 const rowState = () => ev(`(() => {
   const parse = (s) => {
@@ -220,9 +177,7 @@ async function okCurrent(label, { ws = null, agent = null } = {}) {
 }
 
 try {
-  ptyd = start(['ptyd'], 'ptyd');
-  await wait(() => fs.existsSync(socket), 'private ptyd');
-  await startDaemon();
+  await startHost(local, { local: false });
 
   const projects = [];
   for (let i = 0; i < 2; i++) {
@@ -235,29 +190,26 @@ try {
     for (const ws of [p.ws1, p.ws2]) {
       for (let i = 1; i <= 2; i++) {
         const t = await api('POST', '/api/agents', { ws: ws.id, cwd: ws.path, profile: 'Fixture Agent', context: 'root:' + ws.path, cols: 100, rows: 30 });
-        agents.push({ project: p.project.id, ws: ws.id, terminal: t.id, pid: t.pid });
-        if (t.pid) allPids.add(t.pid);
+        agents.push({ project: p.project.id, ws: ws.id, terminal: t.id });
       }
     }
   }
   const shell = await api('POST', '/api/terminals', { ws: projects[0].ws2.id, cwd: projects[0].ws2.path, context: 'root:' + projects[0].ws2.path, command: ['/bin/bash', '--noprofile', '--norc', '-i'], cols: 100, rows: 30 });
-  if (shell.pid) allPids.add(shell.pid);
   const first = projects[0].ws1;
   // Start with a real plain terminal: Agent auto-adoption at boot would
   // otherwise make an Agent, rather than its Workspace, current.
   const initialShell = await api('POST', '/api/terminals', { ws: first.id, cwd: first.path, context: 'root:' + first.path, command: ['/bin/bash', '--noprofile', '--norc', '-i'], cols: 100, rows: 30 });
-  if (initialShell.pid) allPids.add(initialShell.pid);
   const ui = { ctx: 'root:' + first.path, codeHidden: true, editorState: 1, editorTabs: { tabs: [], active: null, manual: true }, contexts: {}, sizes: { sidebar: 300, code: 0.46 }, selected: [], collapsed: [] };
 
-  chrome = await launchChrome([], env);
-  page = await connectPage(chrome.port);
+  chrome = await launchBrowser([], env);
+  page = await openPage(chrome);
   page.on('Runtime.exceptionThrown', (p) => errors.push('exception: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text)));
   page.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error') errors.push('console: ' + p.args.map((a) => a.value ?? a.description).join(' ')); });
   page.on('Log.entryAdded', (p) => { if (p.entry.level === 'error') errors.push('log: ' + p.entry.text); });
   await page.send('Runtime.enable'); await page.send('Log.enable'); await page.send('Page.enable'); await page.send('Network.enable');
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('loom.ws.${first.id}', ${JSON.stringify(JSON.stringify(ui))}); localStorage.setItem('loom.lastWs', ${JSON.stringify(JSON.stringify(first.id))});` });
-  await page.send('Page.navigate', { url: `${base}/?t=${token}` });
+  await page.send('Page.navigate', { url: `${local.base}/?t=${local.token}` });
   await until(`document.documentElement.dataset.ready === '1'`, 'app ready');
   await ev(`__loom.app.settings.sidebarFollowOnPress = false; true`);
   await until(`document.querySelectorAll('#sidebar .agent-row').length === 8`, '8 Agent rows');
@@ -368,17 +320,8 @@ try {
   fs.writeFileSync(`${out}/assertions.json`, JSON.stringify({ checks, errors, failure: String(e), count: checks.length }, null, 2));
   process.exitCode = 1;
 } finally {
-  if (page) page.close();
-  if (chrome) await chrome.close();
-  for (const child of children.reverse()) { try { await stop(child); } catch { try { process.kill(-child.pid, 'SIGKILL'); } catch {} } }
-  await sleep(350);
-  for (const pid of allPids) { try { process.kill(pid, 'SIGTERM'); } catch {} }
-  await sleep(400);
-  const alive = [];
-  for (const pid of allPids) { try { process.kill(pid, 0); const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); if (!stat.includes(') Z ')) alive.push(pid); } catch {} }
-  fs.rmSync(runtime, { recursive: true, force: true });
-  const cleanup = { runtimePath: runtime, runtimeRemoved: !fs.existsSync(runtime), checkedPids: [...allPids], remainingPids: alive, profilesRemoved: !chrome || !fs.existsSync(chrome.profile) };
-  fs.writeFileSync(`${out}/cleanup.json`, JSON.stringify(cleanup, null, 2));
-  console.log('CLEANUP ' + JSON.stringify(cleanup));
-  if (alive.length) process.exitCode = 1;
+  await cleanup();
+  const receipt = { runtimePath: runtime, runtimeRemoved: !fs.existsSync(runtime), profilesRemoved: !chrome || !fs.existsSync(chrome.profile) };
+  fs.writeFileSync(`${out}/cleanup.json`, JSON.stringify(receipt, null, 2));
+  assert.ok(receipt.runtimeRemoved && receipt.profilesRemoved, 'fixture and browser directories removed');
 }

@@ -80,7 +80,7 @@ test('read and reply updates stay on their source host through a focus switch', 
   assert.deepEqual(requests, [['A', 'r', ['q1', 'q2']]]);
   for (const a of [app.agents.bound('A').get('r'), ...app.agentsByWs.bound('A').get('w'), terminals.get('A').get('t').agent]) assert.equal(a.unread, false);
   assert.equal(app.agents.get('r').unread, true);
-  seen.questionAnswered('r', 'q1', 'B');
+  seen.questionAnswered('r', { status: 'sent', id: 'q1' }, 'B');
   assert.deepEqual(app.agents.get('r').waitingIDs, ['q2']);
   assert.equal(app.agents.get('r').unread, true);
   assert.ok(events.some(([name]) => name === 'agents'), 'summary refreshes immediately');

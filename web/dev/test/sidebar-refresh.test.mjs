@@ -10,7 +10,7 @@ function refreshContext(allTerminals) {
   let observed = [];
   let nextInterval = 0;
   const sandbox = {
-    document, intervals, activeHostID: () => 'host', hostFocused: () => true, treeEl: {}, renderSoon() {},
+    AbortController, document, intervals, activeHostID: () => 'host', hostFocused: () => true, treeEl: {}, renderSoon() {},
     stampHost: (rows) => rows, agentTerminalCache: { bound: () => ({ get() { return observed; }, set(_key, rows) { observed = rows; } }) }, bus: { emit() {} },
     apiFor: () => ({ allTerminals }), agentTerminals: () => observed,
     debounce(fn) { let queued = false; return () => { if (!queued) { queued = true; pending.push(() => { queued = false; fn(); }); } }; },
@@ -19,7 +19,7 @@ function refreshContext(allTerminals) {
   };
   const start = source.indexOf('export async function refreshAgentTerminals()');
   const end = source.indexOf('export function currentTree', start);
-  vm.runInNewContext('let terminalSeq=0, terminalRead=null, terminalMissed=false;\n' + source.slice(start, end).replace('export ', '') + '\nthis.read=refreshAgentTerminals;', sandbox);
+  vm.runInNewContext('const terminalMissed=new Set(); const terminalReads=new Map();\n' + source.slice(start, end).replace('export ', '') + '\nthis.read=refreshAgentTerminals;', sandbox);
   return { sandbox, document, intervals, flush: async () => { while (pending.length) pending.shift()(); await new Promise((r) => setImmediate(r)); } };
 }
 
@@ -100,7 +100,7 @@ test('manual CLI observation refreshes every view within two seconds', () => {
   let rows = [], tick, interval, reads = 0;
   vm.runInNewContext(source.slice(start, end), {
     setInterval(fn, ms) { tick = fn; interval = ms; },
-    terminalMissed: false,
+    terminalMissed: new Set(),
     clearInterval() {}, document: { hidden: false, addEventListener() {} }, refreshAgentTerminals() {},
     agentTerminals: () => rows, refresh() { reads++; },
   });
@@ -121,13 +121,13 @@ test('an event during the terminal list read waits for a new snapshot', async ()
   const end = source.indexOf('export function currentTree', start);
   const pending = [], snapshots = [];
   const sandbox = {
-    document: { hidden: false },
+    AbortController, document: { hidden: false },
     activeHostID: () => 'host', hostFocused: () => true, treeEl: {}, renderSoon() {},
     stampHost: (rows) => rows,
     agentTerminalCache: { bound: () => ({ get: () => snapshots.at(-1), set: (_, rows) => snapshots.push(rows) }) }, bus: { emit() {} },
     apiFor: () => ({ allTerminals: () => new Promise((resolve) => pending.push(resolve)) }),
   };
-  vm.runInNewContext('let terminalSeq=0, terminalRead=null, terminalMissed=false;\n' + source.slice(start, end).replace('export ', '') + '\nthis.refresh=refreshAgentTerminals;', sandbox);
+  vm.runInNewContext('const terminalMissed=new Set(); const terminalReads=new Map();\n' + source.slice(start, end).replace('export ', '') + '\nthis.refresh=refreshAgentTerminals;', sandbox);
   const first = sandbox.refresh(), second = sandbox.refresh();
   assert.equal(pending.length, 1);
   pending[0]([{ id: 'term', state: 'working' }]);
@@ -151,4 +151,199 @@ test('unchanged terminal observations do not publish or redraw, changed observat
   await sandbox.read();
   assert.equal(events, 2);
   assert.equal(renders, 2);
+});
+
+function hostReads() {
+  let focused = 'a';
+  const caches = new Map([['a', new Map()], ['b', new Map()]]);
+  const calls = [], published = [], queued = [], listeners = new Map();
+  const views = [...caches.keys()].map(id => ({ id, online: true }));
+  const sandbox = {
+    AbortController, document: { hidden: false, addEventListener: (event, fn) => listeners.set(event, fn) },
+    treeEl: {}, renderSoon() {}, setInterval() {}, clearInterval() {},
+    queueAgentEvent: (host, ws, { run }) => queued.push([host, ws, run]),
+    agentTerminals: () => caches.get(focused).get('all') || [],
+    activeHostID: () => focused, hostFocused: id => id === focused, hostViews: () => views,
+    agentTerminalCache: { bound: id => caches.get(id) },
+    stampHost: (rows, hostID) => rows.map(row => ({ ...row, hostID })),
+    bus: {
+      on: (name, fn) => listeners.set(name, fn),
+      emit: (name, rows, host) => published.push([name, host, rows.map(t => t.id)]),
+    },
+    apiFor: host => ({
+      allTerminals: ({ conditional, signal }) => new Promise((resolve, reject) => {
+        calls.push({ host, conditional, signal, resolve, reject });
+      }),
+    }),
+    repoHints: { bound: () => new Map() }, seenRows: { bound: () => new Map() }, sidebarSets: new Map(),
+    COLLAPSED_PROJECTS: 'p', COLLAPSED_WORKSPACES: 'w', REPO_HINT_OFF: 'h', storageSlot: k => k,
+  };
+  const region = (from, to) => {
+    const start = source.indexOf(from), end = source.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, from);
+    return source.slice(start, end).replace(/^export /gm, '');
+  };
+  vm.runInNewContext(region('const terminalMissed', "bus.on('terminal-will-focus'")
+    + region('export function setLoadError(', 'export function currentTree(')
+    + region("  bus.on('hosts-removed'", "  bus.on('workspace-deleted'")
+    + region("  bus.on('terminal-title'", "  bus.on('terminal-seen'")
+    + region('  const refreshManual =', '  refreshAgentTerminals();')
+    + region("  bus.on('terminal-closed'", '  initBgTasks();'), sandbox);
+  return {
+    calls, published, queued, views, caches, document: sandbox.document,
+    focus: host => { focused = host; }, read: sandbox.refreshAgentTerminals,
+    background: sandbox.refreshBackgroundHostTerminals, hydrate: sandbox.hydrateBackgroundHosts,
+    remove: host => listeners.get('hosts-removed')([host]),
+    emit: (event, data) => listeners.get(event)(data),
+  };
+}
+
+for (const initial of ['focused', 'background']) {
+  test('terminal changes survive a host switch during a ' + initial + ' read', async () => {
+    const h = hostReads();
+    const fromFront = initial === 'focused';
+    const first = fromFront ? h.read() : h.background('b');
+    const id = fromFront ? 'a' : 'b';
+    h.focus('b');
+    const second = fromFront ? h.background('a') : h.read();
+    const third = fromFront ? h.background('a') : h.read();
+    assert.equal(h.calls.length, 1, 'the same host has one outstanding GET, independent of focus');
+    h.calls[0].resolve([{ id: 'already-closed' }]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.calls.map(c => c.host), [id, id]);
+    h.calls[1].resolve([{ id: 'still-live' }]);
+    await Promise.all([first, second, third]);
+    assert.equal(h.caches.get(id).get('all')[0].id, 'still-live');
+    assert.deepEqual(h.published, [['agent-terminals', id, ['still-live']]], 'do not paint the obsolete terminal');
+  });
+}
+
+test('removing the focused host fences its old GET even after the same ID returns', async () => {
+  const h = hostReads();
+  const first = h.read();
+  h.remove('a');
+  assert.equal(h.calls[0].signal.aborted, true);
+  const second = h.read();
+  assert.equal(h.calls.length, 2);
+  h.calls[1].resolve([{ id: 'new-pairing' }]);
+  await second;
+  h.calls[0].resolve([{ id: 'removed-pairing' }]);
+  await first;
+  assert.equal(h.caches.get('a').get('all')[0].id, 'new-pairing');
+  assert.equal(h.published.length, 1);
+});
+
+test('repeated catalog hydration joins the first background read without scheduling another', async () => {
+  const h = hostReads();
+  h.hydrate('b');
+  h.hydrate('b');
+  h.hydrate('b');
+  h.calls[0].resolve([{ id: 'latest' }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.caches.get('b').get('all')[0].id, 'latest');
+});
+
+test('a background terminal reread stops when the host goes offline', async () => {
+  const h = hostReads();
+  const first = h.background('b');
+  const second = h.background('b');
+  h.views[1].online = false;
+  h.calls[0].resolve([]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 1);
+  await Promise.all([first, second]);
+});
+
+
+test('a delayed GET never rolls a rename back, even when the host has no validator', async () => {
+  for (const etag of ['"old"', '']) {
+    const h = hostReads();
+    const initial = h.read();
+    h.calls[0].resolve({ notModified: false, etag, data: [{ id: 'x', title: 'old' }] });
+    await initial;
+    const second = h.read();
+    h.emit('terminal-title', { hostID: 'a', id: 'x', title: 'new' });
+    h.calls[1].resolve({ notModified: false, etag: '"late"', data: [{ id: 'x', title: 'old' }] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.caches.get('a').get('all')[0].title, 'new');
+    assert.equal(h.calls[2].conditional.etag, '');
+    h.calls[2].resolve({ notModified: false, etag: '"new"', data: [{ id: 'x', title: 'new' }] });
+    await second;
+    assert.equal(h.caches.get('a').get('all')._etag, '"new"');
+    assert.equal(h.published.length, 1, 'no transient rollback and redraw');
+  }
+});
+
+test('visibility recovers only the hosts with missed reads, including a hidden close', async () => {
+  const h = hostReads();
+  h.document.hidden = true;
+  for (let i = 0; i < 3; i++) h.emit('remote-terminal-closed', { hostID: 'b' });
+  assert.equal(h.calls.length, 0);
+  h.document.hidden = false;
+  h.emit('visibilitychange');
+  assert.deepEqual(h.calls.map(c => c.host), ['b']);
+  h.calls[0].resolve([]);
+  await new Promise(resolve => setImmediate(resolve));
+  h.document.hidden = true;
+  await h.read();
+  h.emit('remote-terminal-closed', { hostID: 'b' });
+  h.remove('b');
+  h.document.hidden = false;
+  h.emit('visibilitychange');
+  assert.deepEqual(h.calls.map(c => c.host), ['b', 'a']);
+  h.calls[1].resolve([]);
+});
+
+test('a slow background read neither delays the active host nor loses a close on failure', async () => {
+  const h = hostReads();
+  const slow = h.background('b');
+  const foreground = h.read();
+  h.emit('remote-terminal-closed', { hostID: 'b' });
+  assert.deepEqual(h.calls.map(c => c.host), ['b', 'a']);
+  h.calls[1].resolve([{ id: 'live' }]);
+  await foreground;
+  h.calls[0].reject(new Error('offline'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.calls.map(c => c.host), ['b', 'a', 'b']);
+  h.calls[2].resolve([]);
+  await slow;
+  assert.deepEqual(h.published, [['agent-terminals', 'a', ['live']], ['agent-terminals', 'b', []]]);
+});
+
+test('a slow snapshot already in flight at remote close is never displayed', async () => {
+  const h = hostReads(), initial = h.background('b');
+  h.emit('remote-terminal-closed', { hostID: 'b' });
+  h.calls[0].resolve([{ id: 'closed' }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 2);
+  h.calls[1].resolve([]);
+  await initial;
+  assert.deepEqual(h.published, [['agent-terminals', 'b', []]]);
+});
+
+
+test('a managed close refreshes both terminal and agent rows on their own host and workspace', async () => {
+  const h = hostReads();
+  for (const hostID of ['a', 'b']) h.emit('remote-terminal-closed', { hostID, wsID: 'other', run: 'same-run' });
+  assert.deepEqual(h.calls.map(c => c.host), ['a', 'b']);
+  assert.deepEqual(h.queued, [['a', 'other', 'same-run'], ['b', 'other', 'same-run']]);
+  for (const call of h.calls) call.resolve([]);
+  await new Promise(resolve => setImmediate(resolve));
+  h.emit('remote-terminal-closed', { hostID: 'b', wsID: 'other', run: '' });
+  h.calls[2].resolve([]);
+  assert.equal(h.queued.length, 2, 'a plain shell does not refresh agents');
+});
+
+
+test('a confirmed tab close invalidates a live read before the pane debounce fires', async () => {
+  const h = hostReads(), read = h.read();
+  h.emit('terminal-closed', { hostID: 'a', id: 'x' });
+  h.calls[0].resolve([{ id: 'x' }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.published, []);
+  assert.equal(h.calls.length, 2);
+  h.calls[1].resolve([]);
+  await read;
+  assert.deepEqual(h.published, [['agent-terminals', 'a', []]]);
 });

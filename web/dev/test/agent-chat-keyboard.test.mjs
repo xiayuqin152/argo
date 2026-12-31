@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
+import { questionFields, sendQuestionReply } from '../../js/agent-reply.js';
 import { askChoices, askLabels } from '../../js/ask-model.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 import { chatModelOptions, chatModelBlock, chatModelNameOK } from '../../js/chat-model-model.js';
@@ -68,7 +69,7 @@ function fixture() {
   const card = { state: 'waiting', ask: { kind: 'question', text: 'Continue?', questionID: 'q1', options: ['Yes'] } };
   const context = { document, window: { localStorage: { getItem: () => null }, addEventListener: (name, fn) => on(windowListeners, name, fn), removeEventListener: (name, fn) => off(windowListeners, name, fn) },
     h, icon: () => new Node('svg'), ChatWindow, chatScope: () => 'fixture', apiFor: () => ({}), isMac: false,
-    createImeGuard: () => createImeGuard({ schedule: fn => frames.push(fn) }), bindImeGuard, askChoices, askLabels,
+    createImeGuard: () => createImeGuard({ schedule: fn => frames.push(fn) }), bindImeGuard, askChoices, askLabels, questionFields, sendQuestionReply,
     app: { wsId: 'workspace', agents: { bound: () => new Map([['run', card]]) } }, activeHostID: () => hostID, visiblePane: () => true, bus: { on: () => () => {}, emit() {} },
     chatModelOptions, chatModelBlock, chatModelNameOK, toast() {},
     newAttemptID: () => 'attempt', LINK_WAIT_MS: 1, questionAnswered() {}, chatElapsed: () => '1 秒',

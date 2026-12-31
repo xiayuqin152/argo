@@ -40,7 +40,7 @@ function fixture() {
   const catalogs = new Map();
   p.bus.on('workspace-lists', () => log.publications.push({ hostID, ids: app.workspaces.map((w) => w.id) }));
   const c = vm.createContext({
-    ...p, app, clientFor, activeHostID: () => hostID, hostFocused: (id) => id === hostID,
+    ...p, app, clientFor, AbortController, activeHostID: () => hostID, hostFocused: (id) => id === hostID,
     workspaceKey: (host, ws) => `${host}/${ws}`,
     followSynced: { bound: () => ({ clear() {} }) }, updateBadge() {}, scheduleExpiry() {},
     async readWorkspaceAgents(wsID, runs, host) {

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { sendQuestionReply } from '../../js/agent-reply.js';
+import { UNKNOWN_DELIVERY_MESSAGE } from '../../js/delivery-model.js';
 import { askChoices, askLabels } from '../../js/ask-model.js';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { FOCUSABLE, captureFocusTarget, findFocusTarget } from '../../js/focus.js';
@@ -122,7 +124,7 @@ function fixture() {
     addEventListener: Element.prototype.addEventListener, removeEventListener: Element.prototype.removeEventListener,
   });
   Object.assign(document, { body, createElement: tag => new Element(tag), createTextNode: text => new Text(text) });
-  const response = deferred(), calls = [], requests = [], routes = [], focused = [], notices = [], events = [], refreshes = [], frames = [], copies = [];
+  const response = deferred(), calls = [], answered = [], requests = [], routes = [], focused = [], notices = [], events = [], refreshes = [], frames = [], copies = [];
   const timers = new Map(); let timerID = 0;
   let host = 'host';
   const api = { member: async (_run, _id, options) => options?.conditional ? { notModified: false, etag: '', data: null } : null, replyAgent: (...args) => {
@@ -136,7 +138,8 @@ function fixture() {
     clearTimeout: id => timers.delete(id),
     requestAnimationFrame: fn => { frames.push(fn); }, count() {},
     createImeGuard: () => createImeGuard({ schedule: fn => frames.push(fn) }), bindImeGuard,
-    FOCUSABLE, captureFocusTarget, findFocusTarget, askChoices, askLabels,
+    FOCUSABLE, captureFocusTarget, findFocusTarget, askChoices, askLabels, sendQuestionReply, UNKNOWN_DELIVERY_MESSAGE,
+    questionAnswered(...args) { answered.push(args); context.bus.emit('agents-changed'); },
     writesPaused: () => false, LINK_WAIT_MS: 1, newAttemptID: () => 'attempt', api,
     apiFor: id => { routes.push(id); return api; }, activeHostID: () => host, hostFocused: id => id === host,
     focusTerminal: id => focused.push(id), bus: { emit: (...args) => events.push(args) },
@@ -175,7 +178,7 @@ function fixture() {
     view.input.value = text; view.input.selectionStart = view.input.selectionEnd = text.length;
     view.input.oninput(); view.input.onfocus();
   };
-  return { p, response, calls, requests, routes, focused, notices, events, refreshes, render, view, edit, document, context, copies,
+  return { p, response, calls, answered, requests, routes, focused, notices, events, refreshes, render, view, edit, document, context, copies,
     async documentEvent(type, target, init = {}) {
       const event = { type, target, button: 0, ...init };
       for (const { fn } of document.listeners[type] || []) {
@@ -728,4 +731,127 @@ for (const change of ['question', 'host', 'workspace', 'answered', 'dispose']) t
   f.response.resolve({ status: 'sent', id: 'q1' }); await sending;
   assert.deepEqual(f.focused, []);
   if (change !== 'dispose') { f.p.back(); assert.equal(f.view().input?.value ?? '', ''); }
+});
+
+
+for (const change of ['disposed', 'host', 'workspace', 'run', 'terminal', 'question', 'agent', 'options', 'text', 'followUp', 'terminalOnly', 'metadata']) {
+  test('drawer rechecks the live question after link recovery: ' + change, async () => {
+    const f = fixture(), sent = [], link = deferred();
+    const ask = { questionID: 'q1', agent: 'agent', kind: 'question', text: '继续吗？', options: ['继续', '等待'], async: true };
+    const view = f.render('q1', { ask });
+    f.edit(view, '保留回答');
+    f.context.api.replyAgent = async (run, body, opts) => {
+      await link.promise;
+      opts.onDispatch?.();
+      sent.push(body);
+      return { status: 'sent', id: body.questionID };
+    };
+    const pending = view.button.onclick();
+    if (change === 'disposed') f.p.dispose();
+    if (change === 'host') f.setHost('other-host');
+    if (change === 'workspace') f.context.app.wsId = 'other-ws';
+    if (change === 'run' || change === 'terminal') f.p.agent[change] = 'other';
+    // Mutate the existing card: an object reference is not a snapshot.
+    if (change === 'options') ask.options.reverse();
+    if (change === 'text') ask.text = '删除吗？';
+    if (change === 'question') ask.questionID = 'q2';
+    if (change === 'agent') ask.agent = 'other-agent';
+    if (change === 'followUp') ask.followUp = true;
+    if (change === 'terminalOnly') ask.terminalOnly = '需要在终端操作';
+    if (change === 'metadata') Object.assign(ask, { unread: false, changedSince: 7 });
+    link.resolve();
+    await pending;
+    const accepted = change === 'metadata';
+    assert.equal(sent.length, accepted ? 1 : 0);
+    assert.equal(view.input.value, accepted ? '' : '保留回答');
+    assert.deepEqual(f.answered, accepted ? [['run', { status: 'sent', id: 'q1' }, 'host']] : []);
+    if (accepted) assert.equal(sent[0].text, '保留回答');
+    else assert.deepEqual(f.focused, []);
+  });
+}
+
+for (const result of ['null', 'wrong-question', 'missing-status', 'invalid-review', 'lost', 'partial-409', 'refused-409']) {
+  test('drawer distinguishes a refused answer from an unknown one: ' + result, async () => {
+    const f = fixture();
+    const ask = { questionID: 'q1', options: ['继续', '等待'] };
+    const view = f.render('q1', { ask });
+    f.edit(view, '原回答');
+    const pending = view.button.onclick();
+    f.calls[0][2].onDispatch?.();
+    if (result === 'lost') f.response.reject(Error('connection dropped after write'));
+    else if (result.endsWith('409')) f.response.reject(Object.assign(Error('stale'), { status: 409, notSent: result === 'refused-409' }));
+    else f.response.resolve({
+      'null': null, 'wrong-question': { status: 'sent', id: 'q2' }, 'missing-status': { id: 'q1' },
+      'invalid-review': { status: 'sent', id: 'q1', submittedID: ['review'] },
+    }[result]);
+    await pending;
+    assert.equal(view.input.value, '原回答');
+    assert.deepEqual(f.answered, []);
+    assert.deepEqual(f.focused, []);
+    const refused = result === 'refused-409';
+    assert.match(f.notices.at(-1)[0], refused ? /没有发送/ : /接收结果未知/);
+    f.render('q1', { ask: { ...ask, unread: false } });
+    assert.equal(view.button.disabled, !refused);
+    const option = f.p.body.querySelector('.ask-opt');
+    assert.equal(!!option.disabled, !refused);
+    const retry = option.onclick();
+    assert.equal(f.calls.length, refused ? 2 : 1, 'an unknown write is never staged for retry');
+    f.requests[1]?.resolve({ status: 'sent', id: 'q1' });
+    await retry;
+    const next = f.render('q2');
+    assert.equal(next.button.disabled, false);
+  });
+}
+
+test('the drawer acknowledges the question and the submitted Claude review from one receipt', async () => {
+  const f = fixture(), view = f.render('q1', { ask: { questionID: 'q1', count: 2, index: 1 } });
+  f.edit(view, '确认');
+  const pending = view.button.onclick();
+  f.response.resolve({ status: 'sent', id: 'q1', submittedID: 'review' });
+  await pending;
+  assert.deepEqual(f.answered, [['run', { status: 'sent', id: 'q1', submittedID: 'review' }, 'host']]);
+  assert.deepEqual(f.events, [['agents-changed']]);
+  assert.deepEqual(f.focused, []);
+});
+
+for (const order of ['receipt-first', 'review-first', 'render-deferred']) test('a confirmed multi-step drawer reply cannot be sent again: ' + order, async () => {
+  const f = fixture();
+  const ask = { questionID: 'q1', agent: 'agent', count: 2, index: 1, options: ['继续'] };
+  const view = f.render('q1', { ask });
+  const result = { status: 'sent', id: 'q1', submittedID: 'review' };
+  f.edit(view, '确认');
+  const sending = view.button.onclick();
+  const review = { ...ask, questionID: 'review', options: ['提交答案'] };
+  if (order === 'review-first') f.render('review', { ask: review });
+  if (order === 'render-deferred') f.p.agent = { ...f.p.agent, ask: review };
+  f.response.resolve(result);
+  await sending;
+  assert.deepEqual(f.answered, [['run', result, 'host']]);
+  if (order === 'receipt-first') assert.equal(f.render('q1', { ask }).button.disabled, true);
+  const current = f.render('review', { ask: review });
+  assert.equal(current.button.disabled, true);
+  assert.match(f.p.body.textContent, /已回答/);
+  const option = f.p.body.querySelector('.ask-opt');
+  assert.equal(option.disabled, true);
+  await option.onclick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.render('q3').button.disabled, false);
+  assert.deepEqual(f.focused, []);
+});
+
+for (const ask of [
+  { questionID: 'q', options: ['方案 A', '方案 B'], preview: true },
+  { questionID: 'q#2', count: 2, index: 1, options: ['提交答案'] },
+]) test('the drawer only accepts a visible option on ' + ask.questionID, async () => {
+  const f = fixture(), form = f.render(ask.questionID, { ask });
+  assert.equal(f.p.body.querySelector('.ask-free').hasAttribute('hidden'), true);
+  f.edit(form, '不支持自定义回答');
+  const ignored = form.button.onclick();
+  assert.equal(f.calls.length, 0);
+  await ignored;
+  const select = f.p.body.querySelector('.ask-opt').onclick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0][1].text, ask.options[0]);
+  f.response.resolve({ status: 'sent', id: ask.questionID });
+  await select;
 });

@@ -12,6 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { questionFields } from '../../js/agent-reply.js';
 import { createDOM } from './support/overlay-dom.mjs';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
@@ -106,7 +107,7 @@ function createChatFixture(t, { managed = true, engine = 'claude' } = {}) {
     readWorkingEnterMode, writeWorkingEnterMode,
     isSlashCommandText, chatSlashMatches, resolveChatSendMode,
     reconcileChatReceipts, CHAT_DELIVERED_GRACE_MS, chatReceiptStatus, capChatReceipts, chatScope, nearChatBottom,
-    projectChat, ChatWindow, askChoices, askLabels, messageQuote, MAX_CODE_CONTEXTS,
+    projectChat, ChatWindow, askChoices, askLabels, questionFields, messageQuote, MAX_CODE_CONTEXTS,
     slashTable: async () => [],
     chatElapsed: () => '5 秒',
     resolveToolFile: (_it, p) => ({ path: p, open: true }),

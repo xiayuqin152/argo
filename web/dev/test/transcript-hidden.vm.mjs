@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { questionFields } from '../../js/agent-reply.js';
 import fs from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Terminal } from '../../vendor/xterm/xterm.mjs';
@@ -663,7 +664,7 @@ async function createChatHarness(count = 1) {
   const emit = (name, value) => { for (const fn of callbacks.get(name) || []) fn(value); };
   const forbidDecision = (host, method, id) => { decisions.push({ host, method, id }); throw Error(`unexpected ${method} from visibility fixture`); };
   const context = vm.createContext({ document, window: { localStorage: { getItem: () => null }, addEventListener() {}, removeEventListener() {} },
-    h, icon: () => h('svg'), projectChat, ChatWindow, askChoices, askLabels, createImeGuard, bindImeGuard,
+    h, icon: () => h('svg'), projectChat, ChatWindow, askChoices, askLabels, questionFields, createImeGuard, bindImeGuard,
     chatScope: () => 'chat', apiFor: (host) => ({
       approveAgentRequest: id => forbidDecision(host, 'approve', id), rejectAgentRequest: id => forbidDecision(host, 'reject', id),
       replyAgent: id => forbidDecision(host, 'reply', id),

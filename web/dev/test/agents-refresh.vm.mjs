@@ -32,7 +32,7 @@ function advance(ms) {
   now = target;
 }
 const context = vm.createContext({
-  console,
+  console, AbortController,
   navigator: { platform: 'Linux', userAgent: 'Node' },
   window: { loomNative: { hostID: A }, addEventListener() {} },
   document: { visibilityState: 'visible', hasFocus: () => true, addEventListener() {} },

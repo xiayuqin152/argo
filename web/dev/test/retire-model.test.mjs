@@ -68,7 +68,7 @@ test('retireIdleAgents in sidebar.js pins originating hostApi and bound agentsBy
   let currentHost = 'host-a';
   const deletedByHost = { 'host-a': [], 'host-b': [] };
   const events = [];
-  let refreshed = 0;
+  const refreshed = [], queued = [];
   let resolveFirstDelete;
   const firstDeleteGate = new Promise((r) => { resolveFirstDelete = r; });
 
@@ -94,7 +94,8 @@ test('retireIdleAgents in sidebar.js pins originating hostApi and bound agentsBy
     h: (tag, attrs, ...kids) => ({ tag, attrs, kids, checked: Boolean(attrs?.checked) }),
     modal: async () => true,
     toast: () => {},
-    refreshAgentTerminals: () => { refreshed++; },
+    readHostTerminals: (hostID, opts) => refreshed.push([hostID, opts.afterClose]),
+    queueAgentEvent: (hostID, ws, { run }) => queued.push([hostID, ws, run]),
     bus: { emit: (ev) => events.push(ev) },
   });
 
@@ -109,6 +110,7 @@ test('retireIdleAgents in sidebar.js pins originating hostApi and bound agentsBy
 
   assert.deepEqual(deletedByHost['host-a'], ['t-run-1', 't-run-2'], 'both sequential deletes stay pinned to host-a');
   assert.deepEqual(deletedByHost['host-b'], [], 'host-b is never touched');
-  assert.equal(refreshed, 0, 'does not refresh focused host-b terminals');
+  assert.deepEqual(refreshed, [['host-a', true]], 'refresh only the host that retired terminals');
+  assert.deepEqual(queued, [['host-a', 'w1', 'run-1'], ['host-a', 'w1', 'run-2']]);
   assert.deepEqual(events, []);
 });

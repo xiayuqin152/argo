@@ -14,8 +14,8 @@
 //   2. a real change updates only what changed: a second Agent appears (and goes
 //      away again): its row and the workspace's count are drawn, the rows around
 //      them stay, and nothing is left stale;
-//   3. what a handler captured counts as a change even when the DOM looks the
-//      same, so a kept node never acts on old data;
+//   3. a retained workspace row opens the latest repository data, even when
+//      only the picker contents changed;
 //   4. keyboard focus stays on the same node through the storm.
 //
 //   node web/dev/e2e-hover-stability.mjs [--shots DIR] [--keep]
@@ -286,14 +286,18 @@ try {
 
   console.log('2. 真实变化只更新变化的部分');
   const agentRows = () => ev(`document.querySelectorAll('#sidebar .agent-row').length`);
+  const waitForCount = async (n) => {
+    const toggle = `document.querySelector(${JSON.stringify(TARGETS.工作区A行)})?.closest('.ws-card')?.querySelector('.ws-agents-toggle')`;
+    await until(`${toggle}?.querySelector('span')?.textContent === '${n}' && ${toggle}.getAttribute('aria-label').includes(' ${n} 个 Agent')`, `工作区 A 行显示 ${n} 个 Agent`);
+    await settleSidebar();
+  };
   const c2 = await counters();
   const agent2 = await apiPost('/api/agents', { ws: wsA.id, cwd: roots.api, profile: 'claude', context: 'root:' + roots.api });
   await ev(`__loom.agents.refreshWs(${JSON.stringify(wsA.id)}); __loom.bus.emit('terminals-changed')`);
   await until(`document.querySelectorAll('#sidebar .agent-row').length === 2`, '第二个 Agent 行显示出来');
-  await sleep(500);
+  await waitForCount(2);
   const kept2 = await ev(`__kept()`);
   ok(kept2['工作区A行'] === false, '计数变了的工作区 A 行被重建（没有残留旧节点）');
-  ok(await ev(`document.querySelector(${JSON.stringify(TARGETS.工作区A行)}).closest('.ws-card').querySelector('.ws-agents-toggle')?.textContent.includes('2 agents')`), '工作区 A 行显示 2 个 Agent');
   for (const k of ['项目行', '工作区B行', 'Agent行', '终端标签', '浏览器标签', '浏览器刷新图标', '状态栏上下文']) ok(kept2[k] === true, `没变的「${k}」仍是同一个节点；签名差异 ${JSON.stringify(await ev(`__sigDiff(${JSON.stringify(k)})`))}`);
   const c3 = await counters();
   ok(delta(c2, c3, 'patch.swapped') >= 2 && delta(c2, c3, 'patch.kept') >= 1, `这次换了变化的节点并保留了其余（换 ${delta(c2, c3, 'patch.swapped')} 保留 ${delta(c2, c3, 'patch.kept')}）`);
@@ -321,10 +325,7 @@ try {
   await apiPost(`/api/terminals/${agent2.id}`, {}, 'DELETE');
   await ev(`__loom.bus.emit('terminals-changed'); __loom.agents.refreshWs(${JSON.stringify(wsA.id)})`);
   await until(`document.querySelectorAll('#sidebar .agent-row').length === 1`, '第二个 Agent 行消失');
-  // The workspace row's count comes from the same render; wait for it and for
-  // the sidebar to stop rendering instead of sleeping a fixed 500 ms.
-  await until(`document.querySelector(${JSON.stringify(TARGETS.工作区A行)})?.closest('.ws-card').querySelector('.ws-agents-toggle')?.textContent.includes('1 agents')`, '工作区 A 行显示 1 个 Agent');
-  await settleSidebar();
+  await waitForCount(1);
   const kept2b = await ev(`__kept()`);
   // Evidence for the occasional -j10 failure: which captured identity stopped
   // matching, and what the remaining Agent's data looked like at that moment.
@@ -339,12 +340,23 @@ try {
   ok(await agentRows() === 1, '侧栏只剩一个 Agent 行');
   await sleep(300);
 
-  console.log('3. 处理函数捕获的数据变了，即使 DOM 看起来没变，也不保留旧节点');
+  console.log('3. 复用的工作区行在点击时读取最新仓库信息');
   await ev(`__mark(${JSON.stringify({ 工作区A行: TARGETS.工作区A行, Agent行: TARGETS.Agent行 })})`);
-  await ev(`(() => { const w = __loom.app.workspaces.find((x) => x.id === ${JSON.stringify(wsA.id)}); w.__hiddenFlag = Date.now(); __loom.sidebar.render(); })()`);
+  // Replace the snapshot, not a field on the old object held by the handler.
+  await ev(`(() => {
+    const app = __loom.app;
+    app.workspaces = app.workspaces.map(w => w.id !== ${JSON.stringify(wsA.id)} ? w : {
+      ...w, roots: w.roots.map(r => r.path === ${JSON.stringify(roots.api)} ? { ...r, name: 'hover-renamed' } : r)
+    });
+    __loom.sidebar.render();
+  })()`);
   const kept3 = await ev(`__kept()`);
-  ok(kept3['工作区A行'] === false && kept3['Agent行'] === true, '工作区对象里的看不见的字段变了：A 行重建，没有关系的 Agent 行保留');
-  await ev(`delete __loom.app.workspaces.find((x) => x.id === ${JSON.stringify(wsA.id)}).__hiddenFlag; __loom.sidebar.render()`);
+  ok(kept3['工作区A行'] && kept3['Agent行'], '只改仓库显示名，工作区行和 Agent 行都保留');
+  await ev(`__marks['工作区A行'].el.querySelector('.ws-focus').click()`);
+  await until(`!!document.querySelector('.focus-row')`, '打开关注仓库');
+  ok(await ev(`[...document.querySelectorAll('.focus-row')].some(row => row.dataset.root === ${JSON.stringify(roots.api)} && row.textContent.includes('hover-renamed'))`), '旧按钮打开的是最新仓库名');
+  await ev(`document.querySelector('.dialog footer .btn:not(.primary)').click()`);
+  await until(`!document.querySelector('.focus-row')`, '关闭关注仓库');
 
   console.log('4. 键盘焦点留在同一个节点上');
   await ev(`document.querySelector(${JSON.stringify(TARGETS.Agent行)}).focus()`);

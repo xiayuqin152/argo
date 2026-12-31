@@ -624,9 +624,8 @@ test('K18: stale HTTP terminal snapshots never clobber WS agent-attached or resu
   const cacheMap = new Map();
   const sidebarCtx = {
     document: { hidden: false },
-    terminalMissed: false,
-    terminalRead: null,
-    terminalSeq: 0,
+    terminalMissed: new Set(),
+    terminalReads: new Map(), AbortController,
     activeHostID: () => 'host-a',
     agentTerminalCache: { bound: () => cacheMap },
     apiFor: () => ({
