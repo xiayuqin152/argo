@@ -5,6 +5,7 @@
 // invented as Agents. Deduplication is by terminal id, so an Agent's metadata
 // and its terminal never produce two rows.
 import { handedText } from './fork-model.js';
+import { sameHostID } from './host-client.js';
 import { uiStatus, attention, isUnread, isNeedsYou, stateLabel, asking } from './agentstate.js';
 import { statusText } from './status-words.js';
 import { isStuck, busySeconds, stuckAt } from './usage.js';
@@ -323,9 +324,11 @@ export function agentRows(wsId, managed = [], terminals = [], now = Date.now()) 
       // The summary socket may still be connecting; show the terminal's own
       // managed metadata rather than hiding an opened Agent.
       if (!byTerminal.has(t.id)) {
-        const row = managedRow({ ...t.agent, terminal: t.id, context: t.context }, t.id, now);
-        row.hostID = t.hostID || row.hostID;
-        byTerminal.set(t.id, row);
+        // The outer record carries the host stamp. Mark-seen works on the
+        // embedded card, so bind it too, without relabeling a foreign card.
+        if (t.hostID && t.agent.hostID && !sameHostID(t.hostID, t.agent.hostID)) continue;
+        const card = { ...t.agent, terminal: t.id, context: t.context, hostID: t.hostID || t.agent.hostID };
+        byTerminal.set(t.id, managedRow(card, t.id, now));
       }
       continue;
     }
@@ -499,29 +502,39 @@ export function matchesStatusFilter(row, filter) {
   return true;
 }
 
-export function summarizeSidebarCounts(workspaces, agentsByWs, terminals = [], now = Date.now()) {
-  const byWs = new Map();
+// One host, one render. Counts, mark-seen candidates and the visible tree
+// must resolve managed vs manual ownership and sort each workspace only once.
+export function sidebarAgentIndex(workspaces, agentsByWs, terminals = [], now = Date.now()) {
+  const terminalsByWs = new Map(), orphanUnmanaged = [];
   for (const t of terminals || []) {
-    if (!t || !t.alive || !t.ws) continue;
-    if (!t.agent?.run && !t.unmanaged?.engine) continue;
-    let list = byWs.get(t.ws);
-    if (!list) { list = []; byWs.set(t.ws, list); }
+    if (!t?.alive) continue;
+    if (!t.ws) {
+      if (!t.agent && t.unmanaged?.engine) orphanUnmanaged.push(t);
+      continue;
+    }
+    let list = terminalsByWs.get(t.ws);
+    if (!list) { list = []; terminalsByWs.set(t.ws, list); }
     list.push(t);
   }
-  let unseen = 0, working = 0, attention = 0;
+  const rowsByWs = new Map(), unseenCards = [];
+  const counts = { unseen: 0, working: 0, attention: 0 };
   for (const ws of workspaces || []) {
     if (!ws?.id) continue;
-    const managed = agentsByWs?.get?.(ws.id) || [];
-    const terms = byWs.get(ws.id) || [];
+    const managed = agentsByWs?.get(ws.id) || [];
+    const terms = terminalsByWs.get(ws.id) || [];
     if (!managed.length && !terms.length) continue;
-    for (const r of agentRows(ws.id, managed, terms, now)) {
+    const rows = agentRows(ws.id, managed, terms, now);
+    rowsByWs.set(ws.id, rows);
+    for (const r of rows) {
       const ind = sidebarRowIndicator(r);
-      if (ind === 'unread-done') unseen++;
-      else if (ind === 'waiting' || ind === 'error') attention++;
-      else if (ind === 'working' || ind === 'background') working++;
+      if (ind === 'unread-done') {
+        counts.unseen++;
+        if (r.managed && r.agent?.run) unseenCards.push(r.agent);
+      } else if (ind === 'waiting' || ind === 'error') counts.attention++;
+      else if (ind === 'working' || ind === 'background') counts.working++;
     }
   }
-  return { unseen, working, attention };
+  return { terminalsByWs, orphanUnmanaged, rowsByWs, unseenCards, counts };
 }
 
 // One readable, single-line preview and its side cues for an Agent row
@@ -535,19 +548,24 @@ const HINT_MAX = 48, HINT_FULL_MAX = 140;
 export const EMPTY_PREVIEW = Object.freeze({
   kind: '', text: '', full: '', hint: '', hintFull: '', unreadReplies: 0, wait: '', meta: '',
 });
-const previewLine = (value) => String(value ?? '')
-  .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
-  .replace(/\s+/g, ' ')
-  .trim();
+function previewLine(value) {
+  const raw = String(value ?? '');
+  // Most replies already use single spaces. Avoid rebuilding every word
+  // on each refresh unless a control, other whitespace or a run needs it.
+  if (!/[\u0000-\u001f]|[^\S ]|  /.test(raw)) return raw.trim();
+  return raw.replace(/[\u0000-\u001f\s]+/g, ' ').trim();
+}
 const clipRunes = (s, max) => {
-  if (!s || !(max > 0)) return s;
-  const chars = Array.from(s);
+  if (s.length <= max) return s;
+  // Each code point needs at most two UTF-16 units. Inspect one extra
+  // unit to distinguish an exact fit from a longer all-emoji string.
+  const chars = Array.from(s.slice(0, max * 2 + 1));
   return chars.length <= max ? s : chars.slice(0, max - 1).join('').trimEnd() + '…';
 };
-const sameLine = (a, b) => {
-  const x = previewLine(a), y = previewLine(b);
-  return !!x && !!y && x.toLocaleLowerCase() === y.toLocaleLowerCase();
-};
+function previewCandidate(kind, raw) {
+  const line = typeof raw === 'string' ? previewLine(raw) : '';
+  return line ? { kind, line } : null;
+}
 
 // unreadReplies is optional on agent cards. Use it
 // only while the card is unread and the value is a positive finite number.
@@ -579,42 +597,31 @@ export function agentPreview(item, { now = Date.now(), trusted = true } = {}) {
   if (!canPreview(item, trusted)) return EMPTY_PREVIEW;
   const managed = item.managed === true;
   const card = managed ? item.agent || null : null;
-  const title = previewLine(item.titleSource || '');
-  const stateText = previewLine(item.stateText || '');
-  let candidate = null;
   const ask = managed ? card?.ask : item.ask;
-  if (ask && typeof ask.text === 'string' && previewLine(ask.text)) {
-    candidate = { kind: 'ask', raw: ask.text };
-  } else if (managed && card && asking(card) && typeof card.endsAsking === 'string' && previewLine(card.endsAsking)) {
-    candidate = { kind: 'ask', raw: card.endsAsking };
-  } else if (managed && card) {
-    const finished = card.state === 'done' || item.status === 'done' || item.status === 'interrupted';
-    const working = card.state === 'working' || item.status === 'working';
-    if (finished && typeof card.reply === 'string' && previewLine(card.reply)) {
-      candidate = { kind: 'reply', raw: card.reply };
-    } else if (working && typeof card.said?.text === 'string' && previewLine(card.said.text)) {
-      candidate = { kind: 'said', raw: card.said.text };
-    } else if (working && typeof card.activity === 'string' && previewLine(card.activity)) {
-      candidate = { kind: 'activity', raw: card.activity };
-    }
-  }
-  let kind = '', text = '', full = '';
-  if (candidate) {
-    const line = previewLine(candidate.raw);
-    if (line && !sameLine(line, title) && !sameLine(line, stateText)) {
+  const finished = card?.state === 'done' || item.status === 'done' || item.status === 'interrupted';
+  const working = card?.state === 'working' || item.status === 'working';
+  const candidate = previewCandidate('ask', ask?.text)
+    || (asking(card) && previewCandidate('ask', card.endsAsking))
+    || (finished && previewCandidate('reply', card?.reply))
+    || (working && (previewCandidate('said', card?.said?.text) || previewCandidate('activity', card?.activity)));
+  // Normalize each source once, before either the row or the hover text
+  // is shortened. A long question can also be the latest task title.
+  const latest = previewLine(card?.latestTitle || '');
+  let kind = '', text = '', full = '', hint = '', hintFull = '';
+  if (candidate || latest) {
+    const title = previewLine(item.titleSource).toLocaleLowerCase();
+    const state = previewLine(item.stateText).toLocaleLowerCase();
+    const line = candidate ? candidate.line.toLocaleLowerCase() : '';
+    if (line && line !== title && line !== state) {
       kind = candidate.kind;
-      full = clipRunes(line, PREVIEW_FULL_MAX);
-      text = clipRunes(line, PREVIEW_MAX);
+      full = clipRunes(candidate.line, PREVIEW_FULL_MAX);
+      text = clipRunes(candidate.line, PREVIEW_MAX);
     }
-  }
-  // A reused session keeps its user title; the latest instruction is shown
-  // underneath only when it says something different, and never repeats the
-  // preview or the status word.
-  let hint = '', hintFull = '';
-  const latest = managed && card ? previewLine(card.latestTitle || '') : '';
-  if (latest && !sameLine(latest, title) && !sameLine(latest, stateText) && !sameLine(latest, full) && !sameLine(latest, text)) {
-    hintFull = clipRunes(latest, HINT_FULL_MAX);
-    hint = clipRunes(latest, HINT_MAX);
+    const key = latest.toLocaleLowerCase();
+    if (key && key !== title && key !== state && key !== line && key !== full.toLocaleLowerCase() && key !== text.toLocaleLowerCase()) {
+      hintFull = clipRunes(latest, HINT_FULL_MAX);
+      hint = clipRunes(latest, HINT_MAX);
+    }
   }
   const unreadReplies = managed && card ? unreadReplyCount(card) : 0;
   // Waiting time for a turn that needs the user, from the existing state

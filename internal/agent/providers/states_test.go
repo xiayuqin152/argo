@@ -1128,7 +1128,7 @@ func TestAskRecordsMultiSelectAndQuestionCount(t *testing.T) {
 		t.Fatalf("no preview key = %+v", a)
 	}
 	codex := object{"questions": []any{object{"title": "a?", "options": []any{"x", "y"}}, object{"title": "b?"}, object{"title": "c?"}}}
-	if a := codexAsk(codex, at); a == nil || a.Multi || a.Questions != 3 || !slices.Equal(a.Options, []string{"x", "y"}) {
+	if a := codexAsk(codex, at, false); a == nil || a.Multi || a.Questions != 3 || !slices.Equal(a.Options, []string{"x", "y"}) {
 		t.Fatalf("codex = %+v", a)
 	}
 }
@@ -1187,7 +1187,7 @@ func TestAskKeepsOptionNotes(t *testing.T) {
 		t.Fatalf("claude notes = %q", a.OptionNotes)
 	}
 	codex := object{"questions": []any{object{"title": "选哪个？", "options": []any{"甲", object{"label": "乙", "description": "第二个"}}}}}
-	if c := codexAsk(codex, at); c == nil || !slices.Equal(c.OptionNotes, []string{"", "第二个"}) {
+	if c := codexAsk(codex, at, false); c == nil || !slices.Equal(c.OptionNotes, []string{"", "第二个"}) {
 		t.Fatalf("codex notes = %+v", c)
 	}
 	if b := claudeAsk(object{"questions": []any{object{"question": "q?", "options": []any{object{"label": "x"}}}}}, at); b == nil || b.OptionNotes != nil {
@@ -1309,7 +1309,7 @@ func TestAskKeepsEveryQuestion(t *testing.T) {
 		t.Fatalf("one question keeps no item list: %+v", a)
 	}
 	codex := object{"questions": []any{object{"title": "一？", "options": []any{"甲"}}, object{"title": "二？", "options": []any{object{"label": "乙", "description": "说明"}}}}}
-	if c := codexAsk(codex, at); c == nil || len(c.Items) != 2 || c.Items[1].Text != "二？" || c.Items[1].OptionNotes[0] != "说明" {
+	if c := codexAsk(codex, at, false); c == nil || len(c.Items) != 2 || c.Items[1].Text != "二？" || c.Items[1].OptionNotes[0] != "说明" {
 		t.Fatalf("codex items = %+v", c)
 	}
 	m := hookRun(t, "items")

@@ -391,8 +391,8 @@ func resolved(path string) string {
 
 // codexAsk reads request_user_input arguments: questions with a title (or
 // question) and optional options that are strings or {label} objects.
-func codexAsk(in object, at time.Time) *model.Ask {
-	return askOf(arr(in["questions"]), at, func(q object) model.AskItem {
+func codexAsk(in object, at time.Time, async bool) *model.Ask {
+	ask := askOf(arr(in["questions"]), at, func(q object) model.AskItem {
 		item := model.AskItem{Text: model.Clip(model.Clean(firstNonEmpty(str(q["title"]), str(q["question"]), str(q["header"]))), maxAskText)}
 		opts := arr(q["options"])
 		if len(opts) > maxAskOptions {
@@ -400,13 +400,25 @@ func codexAsk(in object, at time.Time) *model.Ask {
 		}
 		for _, o := range opts {
 			if label := firstNonEmpty(str(o), str(obj(o)["label"])); label != "" {
-				item.Options = append(item.Options, model.Clip(model.OneLine(label), maxOptionLabel))
+				if async {
+					// The live panel compares the full numbered rows, including
+					// indentation. Divide the existing question budget across
+					// the actual choices so a wrapped label need not be clipped.
+					label = model.Clip(model.Clean(label), maxAskOptions*maxOptionLabel/len(opts))
+				} else {
+					label = model.Clip(model.OneLine(label), maxOptionLabel)
+				}
+				item.Options = append(item.Options, label)
 				item.OptionNotes = append(item.OptionNotes, optionNote(o))
 			}
 		}
 		item.OptionNotes = notesOrNil(item.OptionNotes)
 		return item
 	})
+	if ask != nil {
+		ask.Async = async
+	}
+	return ask
 }
 
 const (

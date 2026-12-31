@@ -172,7 +172,22 @@ function createSidebarPage({ agentsByWs = null, pinnedWorkspaces = [], pinnedPro
 
 // ---------- 1. Pure model helpers ----------
 
-test('matchesStatusFilter and summarizeSidebarCounts stay mutually consistent across all states', () => {
+test('sidebar counts, rows and mark-seen candidates agree on terminal ownership', () => {
+  const current = { run: 'live', terminal: 't1', ws: 'w', state: 'done', unread: true, stateStartedAt: '2026-12-08T11:55:00Z' };
+  const retired = { ...current, run: 'old', terminal: 't2', released: true };
+  const manual = { id: 't2', ws: 'w', alive: true, unmanaged: { engine: 'claude', state: 'done', unread: true } };
+  const orphan = { ...manual, id: 't3', ws: '' };
+  const index = model.sidebarAgentIndex([{ id: 'w' }], new Map([['w', [current, retired]]]), [
+    { id: 't1', ws: 'w', alive: true, agent: { run: 'live', state: 'working' } },
+    manual, orphan, { ...manual, id: 'closed', alive: false },
+  ]);
+  assert.deepEqual(index.counts, { unseen: 2, working: 0, attention: 0 });
+  assert.deepEqual(index.unseenCards, [current], 'only the current managed run can be marked seen');
+  assert.deepEqual(index.orphanUnmanaged, [orphan]);
+  assert.deepEqual(index.rowsByWs.get('w').map(r => [r.terminalId, r.managed]).sort(), [['t1', true], ['t2', false]]);
+});
+
+test('matchesStatusFilter and sidebarAgentIndex stay mutually consistent across all states', () => {
   const now = Date.parse('2026-12-08T12:00:00Z');
   const at = '2026-12-08T11:55:00Z';
   const agentsByWs = new Map([
@@ -186,10 +201,11 @@ test('matchesStatusFilter and summarizeSidebarCounts stay mutually consistent ac
       { run: 'r7', terminal: 't7', ws: 'w0', state: 'done', unread: false, backgroundCommands: 2, stateStartedAt: at },
     ]],
   ]);
-  const counts = model.summarizeSidebarCounts([{ id: 'w0' }], agentsByWs, [], now);
+  const { counts, rowsByWs, unseenCards } = model.sidebarAgentIndex([{ id: 'w0' }], agentsByWs, [], now);
   assert.deepEqual(counts, { unseen: 1, working: 2, attention: 3 });
 
-  const rows = model.agentRows('w0', agentsByWs.get('w0'), [], now);
+  assert.deepEqual(unseenCards.map(a => a.run), ['r2']);
+  const rows = rowsByWs.get('w0');
   assert.deepEqual(rows.filter((r) => model.matchesStatusFilter(r, 'unseen')).map((r) => r.run), ['r2']);
   assert.deepEqual(rows.filter((r) => model.matchesStatusFilter(r, 'working')).map((r) => r.run), ['r1', 'r7']);
   assert.deepEqual(rows.filter((r) => model.matchesStatusFilter(r, 'attention')).map((r) => r.run), ['r4', 'r5', 'r6']);

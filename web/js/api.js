@@ -666,7 +666,7 @@ export function createApi(hostClient) {
   terminalDialog: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/dialog`, undefined, { quiet: true, signal }),
   terminalSuggestion: (id, signal = null, opts = null) => req('GET', `/api/terminals/${enc(id)}/suggestion${opts?.surface ? `?${qs({ surface: opts.surface })}` : ''}`, undefined, { quiet: true, signal }),
   answerTerminalDialog: (id, body, opts = {}) => req('POST', `/api/terminals/${enc(id)}/dialog`, body, opts),
-  cancelTerminalDialog: (id, target = null) => req('POST', `/api/terminals/${enc(id)}/cancel-dialog`, target ? { target } : {}),
+  cancelTerminalDialog: (id, body, opts = {}) => req('POST', `/api/terminals/${enc(id)}/cancel-dialog`, body, opts),
   terminalUserTurns: async (id, q = {}, { signal = null, conditional = null } = {}) => {
     const query = qs(q);
     const reply = cloneEnvelope(await req('GET', `/api/terminals/${enc(id)}/user-turns${query ? '?' + query : ''}`, undefined, { quiet: true, signal, conditional }));

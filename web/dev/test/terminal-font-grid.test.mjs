@@ -33,7 +33,11 @@ async function fixture(t) {
     window: { requestAnimationFrame(fn) { const id = --frameID; h.frames.set(id, fn); return id; }, cancelAnimationFrame: id => h.frames.delete(id) } };
   h = harness({ source, globals: { app, fontFamilyFor, termFontSize: () => controller.terminalFontSize(),
     switchTimings: { pending: () => null, mark: noop, stop: noop, afterGrid: noop, forget: noop },
-    bindTerminalIme: noop, WebglAddon: null, ResizeObserver: class { observe() {} disconnect() {} } },
+    bindTerminalIme: noop, WebglAddon: null, ResizeObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(host) { this.target = host; }
+      disconnect() { this.target = null; }
+    } },
   terminalFactory(p) {
     p.host.offsetWidth = 140; p.host.offsetHeight = 84;
     const term = new Terminal({ cols: 20, rows: 6, allowProposedApi: true,
@@ -167,11 +171,17 @@ test('unchanged warm reveal adds no measurement or parser fit', { timeout: 5000 
 
 test('a released pane applies the latest font before its replacement renderer opens', { timeout: 5000 }, async t => {
   const f = await fixture(t), { p, h } = f;
-  const previous = p.term;
+  const previous = p.term, observer = p.ro;
+  assert.ok(p.fit._terminal === previous && p.inputGeometry().term === previous);
+  assert.ok(observer.target === p.host);
   p.release();
+  assert.ok(!p.fit && !p.geometry?.term, 'eviction releases both references to the disposed renderer');
+  assert.ok(!p.ro && !observer.target, 'the host observer must not retain the old renderer through its callback');
   f.settings({ termFont: 18, termFontFamily: 'Wide', termLineHeight: 1.5 });
   p.ensureOpen();
   assert.notEqual(p.term, previous);
+  assert.ok(p.fit._terminal === p.term && p.inputGeometry().term === p.term);
+  assert.ok(p.ro !== observer && p.ro.target === p.host);
   assert.equal(p.term.options.fontSize, 18);
   assert.equal(p.term.options.fontFamily, fontFamilyFor('Wide'));
   assert.deepEqual([p.term._core._charSizeService.width, p.term._core._charSizeService.height], [18, 18]);
@@ -179,6 +189,22 @@ test('a released pane applies the latest font before its replacement renderer op
   assert.deepEqual([p.term.cols, p.term.rows], [7, 3]);
 });
 
+
+test('an evicted pane can stay in the pool without retaining xterm or its core', { skip: typeof globalThis.gc !== 'function' }, async t => {
+  const { p, h } = await fixture(t);
+  p.term.write('scrollback\r\n'.repeat(150));
+  await parsed(p); h.frame();
+  assert.ok(p.term.buffer.normal.length > p.term.rows);
+  // A listener can keep the core alive even after the wrapper is collected.
+  const term = new WeakRef(p.term), core = new WeakRef(p.term._core);
+  p.release();
+  for (let i = 0; i < 8; i++) {
+    await new Promise(setImmediate);
+    globalThis.gc();
+    if (!term.deref() && !core.deref()) return;
+  }
+  assert.fail('evicted terminal or its scrollback still reachable');
+});
 
 test('visible zoom then hidden reset must refresh the restored font cache', { timeout: 5000 }, async t => {
   const f = await fixture(t), { p, h } = f;

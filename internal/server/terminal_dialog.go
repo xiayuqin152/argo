@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -65,18 +66,44 @@ func (s *Server) terminalDialog(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// A managed permission may have the same visible command tail and choices
+// as the next one. Bind both selection and Esc to the displayed hook request.
+type dialogTarget struct {
+	Target      *terminalAgentIdentity `json:"target,omitempty"`
+	Agent       string                 `json:"agent,omitempty"`
+	QuestionID  string                 `json:"questionID,omitempty"`
+	Fingerprint string                 `json:"fingerprint,omitempty"`
+}
+
+func (s *Server) writeDialogInput(ctx context.Context, info ptyd.Info, target dialogTarget, key []byte, verify func() error) error {
+	write := func() error {
+		return interruptInput(s, ptyd.WithKeyboard(ctx, info.Keyboard, info.InputAt), info, key, verify)
+	}
+	if target.QuestionID == "" {
+		return write()
+	}
+	agent := agentOf(info)
+	if agent == nil {
+		return errStaleQuestion
+	}
+	return s.agents.withFreshHookLock(ctx, agent.Run, func(e *agentRun) error {
+		ask := e.matchQuestion(target.Agent, target.QuestionID)
+		if ask == nil || ask.Kind != "permission" || ask.Plan != "" {
+			return errStaleQuestion
+		}
+		return write()
+	})
+}
+
 // answerTerminalDialog is POST /api/terminals/{id}/dialog: under the terminal
 // submit lock, re-verifies terminal liveness, optional target identity, live
 // screen fingerprint, and keyboard state (both before and after daemon hello)
 // before sending the chosen digit key.
 func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Target      *terminalAgentIdentity `json:"target,omitempty"`
-		Agent       string                 `json:"agent,omitempty"`
-		QuestionID  string                 `json:"questionID,omitempty"`
-		Fingerprint string                 `json:"fingerprint"`
-		Index       int                    `json:"index"`
-		Label       string                 `json:"label"`
+		dialogTarget
+		Index int    `json:"index"`
+		Label string `json:"label"`
 	}
 	if err := decode(r, 8192, &body); err != nil {
 		fail(w, markNotSent(err))
@@ -141,7 +168,6 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
-	guardedCtx := ptyd.WithKeyboard(ctx, info.Keyboard, info.InputAt)
 	key := dialogAnswerKey(menu, body.Index)
 	verify := func() error {
 		current, serr := s.screenContext(ctx, id)
@@ -163,25 +189,7 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	// Two long scripts may show the same last lines, warning and Yes/No
-	// choices. Keep a managed permission tied to the exact hook request
-	// through the PTY write, as for /reply. Screen-only dialogs have no ID.
-	if body.QuestionID != "" {
-		agent := agentOf(info)
-		if agent == nil {
-			writeError(w, http.StatusConflict, markNotSent(errStaleQuestion))
-			return
-		}
-		err = s.agents.withFreshHookLock(ctx, agent.Run, func(e *agentRun) error {
-			ask := e.matchQuestion(body.Agent, body.QuestionID)
-			if ask == nil || ask.Kind != "permission" || ask.Plan != "" {
-				return errStaleQuestion
-			}
-			return interruptInput(s, guardedCtx, info, key, verify)
-		})
-	} else {
-		err = interruptInput(s, guardedCtx, info, key, verify)
-	}
+	err = s.writeDialogInput(ctx, info, body.dialogTarget, key, verify)
 	if err != nil {
 		if uncertainInput(err) {
 			keepAttempt(w)

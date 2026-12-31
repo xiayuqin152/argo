@@ -160,7 +160,6 @@ with tempfile.TemporaryDirectory(prefix='native-helper-lifecycle-') as temporary
         endpoint, events = root / 'ready.sock', root / 'events.jsonl'
         endpoint.unlink(missing_ok=True); events.unlink(missing_ok=True)
         proc = None
-        owners_before = set(Path(tempfile.gettempdir()).glob('*test*owner-*'))
         with socket.socket(socket.AF_UNIX) as server, (root / 'output.log').open('w+') as output:
             server.bind(str(endpoint)); server.listen(1); server.settimeout(8)
             try:
@@ -168,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix='native-helper-lifecycle-') as temporary
                 # marker/registry and collect a sibling's processes or HOME.
                 env = {key: value for key, value in os.environ.items()
                        if key != 'NODE_TEST_CONTEXT' and not key.startswith('ARGO_E2E_')}
-                env.update(LOOM_TEST_SWIFTC=str(fake), NATIVE_CASE=case,
+                env.update(TMPDIR=str(root), LOOM_TEST_SWIFTC=str(fake), NATIVE_CASE=case,
                            NATIVE_SOCKET=str(endpoint), NATIVE_EVENTS=str(events))
                 # Own the outer Node controller too. Killing node --test alone
                 # need not kill its file worker, which still owns the inner
@@ -220,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix='native-helper-lifecycle-') as temporary
                 assert len(actor_wait) == 1, row
                 expected = signal.SIGKILL if case == 'parent-KILL' else 0
                 assert actor_wait[0]['status'] == expected, row
-                assert set(Path(tempfile.gettempdir()).glob('*test*owner-*')) == owners_before, row
+                assert not list(root.glob('*test*owner-*')), row
             finally:
                 if proc and proc.stdin:
                     proc.stdin.close()

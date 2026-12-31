@@ -1168,9 +1168,7 @@ func terminalDialogOpen(engine string, screen ptyd.Screen) bool {
 // terminal submit lock it verifies liveness and optional target identity, then
 // sends Esc ONLY when a dialog/permission/overlay is positively on screen.
 func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Target *terminalAgentIdentity `json:"target,omitempty"`
-	}
+	var body dialogTarget
 	if r.ContentLength != 0 {
 		if err := decode(r, 4096, &body); err != nil {
 			fail(w, markNotSent(err))
@@ -1225,7 +1223,14 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
-	err = interruptInput(s, ctx, info, []byte("\x1b"), func() error {
+	if body.Fingerprint != "" {
+		menu, ok := providers.ClaudeDialogMenu(screen.Lines)
+		if !ok || menu.Fingerprint != body.Fingerprint {
+			writeError(w, http.StatusConflict, markNotSent(errHeld{"终端对话框已变化，没有发送取消键"}))
+			return
+		}
+	}
+	err = s.writeDialogInput(ctx, info, body, []byte("\x1b"), func() error {
 		current, err := s.screenContext(ctx, id)
 		if err != nil {
 			return err
@@ -1249,7 +1254,7 @@ func (s *Server) cancelTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		}
 		var held errHeld
 		var remote *ptyd.RemoteError
-		if errors.As(err, &held) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) ||
+		if errors.As(err, &held) || errors.Is(err, errStaleQuestion) || errors.Is(err, errWakeOrigin) || errors.Is(err, errWakeClosed) ||
 			errors.As(err, &remote) && remote.Code() == "terminal_exited" {
 			writeError(w, http.StatusConflict, markNotSent(err))
 			return

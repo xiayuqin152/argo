@@ -451,7 +451,7 @@
   counter-increment: ask-opt;
   display: inline-flex; align-items: center; gap: 6px;
   min-height: 30px; padding: 4px 11px; border-radius: 8px;
-  font-weight: 500; max-width: 100%; text-align: left; white-space: normal; line-height: 1.35;
+  font-weight: 500; max-width: 100%; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.35;
 }
 .chat-question [data-ask-role="opt"]::before {
   content: counter(ask-opt);

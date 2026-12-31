@@ -1950,8 +1950,8 @@ func (c *codexCollector) applyUserMessage(f *codexFile, a *model.Agent, messageI
 		return
 	}
 	for _, reply := range m.replies {
-		if reply.matches(a.Ask, at) {
-			a.Ask = reply.remaining(a.Ask)
+		if next := reply.remaining(a.Ask, at); next != a.Ask {
+			a.Ask = next
 			delete(c.answered, a.ID)
 			if a.Ask == nil {
 				break
@@ -3465,8 +3465,8 @@ func (c *codexCollector) startCall(f *codexFile, a *model.Agent, kind, id, turn,
 		noteCommandEffect(a, id, cmd, at)
 		commandStarted(a, id, cmd, at)
 	case "request_user_input", "request_user_input_async":
-		if ask := codexAsk(in, at); ask != nil {
-			ask.ID, ask.Async = id, name == "request_user_input_async"
+		if ask := codexAsk(in, at, name == "request_user_input_async"); ask != nil {
+			ask.ID = id
 			call.ask, a.Ask = ask, ask
 			delete(c.answered, a.ID)
 			a.Entries = model.AddEntry(a.Entries, model.Entry{Time: at, Role: "question", Text: ask.Text})
@@ -3591,78 +3591,97 @@ func (f *codexFile) finishCommand(a *model.Agent, cmd model.Command, turn string
 	f.owners.result(a, owner, r, f.jsonl.offset)
 }
 
-func isCodexAskToolName(s string) bool {
-	if i := strings.LastIndexByte(s, '.'); i >= 0 {
-		s = s[i+1:]
-	}
-	return s == "request_user_input" || s == "request_user_input_async"
-}
-
-func codexQuestionItemCallID(raw json.RawMessage) string {
-	return codexQuestionItemCallIDValue(raw, true)
-}
-
-func codexQuestionItemCallIDValue(raw json.RawMessage, allowRecurse bool) string {
+// Codex records either [tool, call, index] or [call, index], sometimes
+// encoded as a JSON string. A nil index is reserved for a whole-call reply.
+func codexQuestionItemID(raw json.RawMessage) (string, *int) {
 	b := bytes.TrimSpace(raw)
 	if len(b) == 0 {
-		return ""
+		return "", nil
 	}
-	switch b[0] {
-	case '"':
+	if b[0] == '"' {
 		var s string
 		if json.Unmarshal(b, &s) != nil {
-			return ""
+			return "", nil
 		}
 		s = strings.TrimSpace(s)
-		if s == "" {
-			return ""
+		if !strings.HasPrefix(s, "[") && !strings.HasPrefix(s, "{") {
+			return s, nil
 		}
-		if s[0] == '[' || s[0] == '{' {
-			if !allowRecurse {
-				return ""
-			}
-			return codexQuestionItemCallIDValue(json.RawMessage(s), false)
-		}
-		return s
-	case '[':
-		var parts []any
-		if json.Unmarshal(b, &parts) != nil || len(parts) < 2 {
-			return ""
-		}
-		p0, ok0 := parts[0].(string)
-		if !ok0 {
-			return ""
-		}
-		p0 = strings.TrimSpace(p0)
-		if p0 == "" {
-			return ""
-		}
-		if p1, ok1 := parts[1].(string); ok1 {
-			p1 = strings.TrimSpace(p1)
-			if p1 == "" || p0 == "request_user_input" || strings.HasSuffix(p0, ".request_user_input") {
-				return ""
-			}
-			return p1
-		}
-		if len(parts) == 2 {
-			if _, ok1 := parts[1].(float64); ok1 && !isCodexAskToolName(p0) {
-				return p0
-			}
-		}
-		return ""
-	case '{':
-		var m object
-		if json.Unmarshal(b, &m) != nil {
-			return ""
-		}
-		return firstNonEmpty(
-			strings.TrimSpace(str(m["call_id"])),
-			strings.TrimSpace(str(m["callId"])),
-			strings.TrimSpace(str(m["id"])),
-		)
-	default:
-		return ""
+		b = []byte(s)
 	}
+	switch b[0] {
+	case '[':
+		var parts []json.RawMessage
+		if json.Unmarshal(b, &parts) != nil || (len(parts) != 2 && len(parts) != 3) {
+			return "", nil
+		}
+		var id string
+		if json.Unmarshal(parts[0], &id) != nil {
+			return "", nil
+		}
+		id = strings.TrimSpace(id)
+		tool := id[strings.LastIndexByte(id, '.')+1:]
+		if tool == "request_user_input_async" {
+			var call string
+			if json.Unmarshal(parts[1], &call) != nil {
+				return "", nil
+			}
+			id = strings.TrimSpace(call)
+			if len(parts) == 2 {
+				return id, nil
+			}
+		} else if len(parts) != 2 || tool == "request_user_input" {
+			return "", nil
+		}
+		var index *int
+		if json.Unmarshal(parts[len(parts)-1], &index) != nil || index == nil || *index < 0 {
+			return "", nil
+		}
+		return id, index
+	case '{':
+		var ids map[string]json.RawMessage
+		if json.Unmarshal(b, &ids) != nil {
+			return "", nil
+		}
+		var id string
+		for _, key := range []string{"call_id", "callId", "id"} {
+			raw, ok := ids[key]
+			if !ok {
+				continue
+			}
+			var call string
+			if json.Unmarshal(raw, &call) != nil {
+				return "", nil
+			}
+			call = strings.TrimSpace(call)
+			if call == "" || id != "" && id != call {
+				return "", nil
+			}
+			id = call
+		}
+		return id, nil
+	}
+	return "", nil
+}
+
+// An explicit item ID can coexist with a legacy call ID. Both must agree,
+// and a malformed item must never fall back to a whole-call acknowledgement.
+func codexReplyTarget(item map[string]json.RawMessage) (id string, index *int, scoped bool) {
+	for _, key := range []string{"questionItemId", "question_item_id", "call_id", "callId"} {
+		raw, ok := item[key]
+		if !ok {
+			continue
+		}
+		call, i := codexQuestionItemID(raw)
+		if call == "" || (scoped && id != call) || (index != nil && i != nil && *index != *i) {
+			return "", nil, true
+		}
+		id, scoped = call, true
+		if i != nil {
+			index = i
+		}
+	}
+	return id, index, scoped
 }
 
 type codexQuestionReply struct {
@@ -3721,79 +3740,45 @@ func decodeCodexQuestionReply(body string) (codexQuestionReply, string, bool) {
 	return codexQuestionReply{}, tail, closed
 }
 
-func (r codexQuestionReply) matches(ask *model.Ask, at time.Time) bool {
+// A single native call can ask several questions. Match the call and index
+// together so a duplicate or malformed item cannot retire the whole batch.
+// Return the original snapshot when nothing changed.
+func (r codexQuestionReply) remaining(ask *model.Ask, at time.Time) *model.Ask {
 	if ask == nil || !ask.Async {
-		return false
+		return ask
 	}
-	if r.plain {
-		return at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)
-	}
-	return codexReplyItemsMatchAsk(ask, r.items, at)
-}
-
-// A single native call can ask several questions. Modern Codex emits a
-// separate message for each answer; retransmissions must not advance twice.
-func (r codexQuestionReply) remaining(ask *model.Ask) *model.Ask {
-	if len(ask.Items) < 2 {
-		return nil
-	}
-	next := *ask
-	next.Items = slices.Clone(ask.Items)
-	indexed := false
+	next := ask
+	scoped, hasAnswer := false, r.plain
 	for _, item := range r.items {
-		raw := item["questionItemId"]
-		if len(raw) == 0 {
-			raw = item["question_item_id"]
-		}
-		var encoded string
-		if json.Unmarshal(raw, &encoded) == nil {
-			raw = json.RawMessage(encoded)
-		}
-		var parts []json.RawMessage
-		if json.Unmarshal(raw, &parts) != nil || len(parts) != 3 || codexQuestionItemCallID(raw) != ask.ID {
+		hasAnswer = hasAnswer || len(item) > 0
+		id, index, hasID := codexReplyTarget(item)
+		scoped = scoped || hasID
+		if id == "" || id != ask.ID {
 			continue
 		}
-		indexed = true
-		var i *int
-		if json.Unmarshal(parts[2], &i) == nil && i != nil && *i >= 0 && *i < len(next.Items) {
-			next.Items[*i].Answered = true
+		if index == nil || (len(ask.Items) == 0 && *index == 0) {
+			return nil
 		}
+		if *index >= len(next.Items) || next.Items[*index].Answered {
+			continue
+		}
+		if next == ask {
+			updated := *ask
+			updated.Items = slices.Clone(ask.Items)
+			next = &updated
+		}
+		next.Items[*index].Answered = true
 	}
-	// Older replies address the call as a whole.
-	if !indexed {
+	if !scoped && hasAnswer && (at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)) {
 		return nil
+	}
+	if next == ask {
+		return ask
 	}
 	if _, _, n := next.AsyncItem(); n == 0 {
 		return nil
 	}
-	return &next
-}
-
-func codexReplyItemsMatchAsk(ask *model.Ask, items []map[string]json.RawMessage, at time.Time) bool {
-	if len(items) == 0 {
-		return false
-	}
-	hasScopedID := false
-	hasAnyKeys := false
-	for _, item := range items {
-		if len(item) > 0 {
-			hasAnyKeys = true
-		}
-		for _, key := range []string{"questionItemId", "question_item_id", "call_id", "callId"} {
-			raw, ok := item[key]
-			if !ok {
-				continue
-			}
-			hasScopedID = true
-			if id := codexQuestionItemCallID(raw); id != "" && ask.ID != "" && id == ask.ID {
-				return true
-			}
-		}
-	}
-	if hasScopedID || !hasAnyKeys {
-		return false
-	}
-	return at.IsZero() || ask.At.IsZero() || !at.Before(ask.At)
+	return next
 }
 
 func codexResultError(result object) (string, bool) {

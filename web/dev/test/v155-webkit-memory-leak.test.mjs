@@ -529,7 +529,7 @@ test('loom-agent.js clears _lastAriaSnapshot in finally, adapts refInfo pruning 
 //      inline style --darkreader-* non-requeue)
 // ============================================================================
 
-test('real Chromium: loom-observe.js bounds show(), skips getters/host objects/SSE/huge XHR, gates on active, guards re-entrancy, and flushes non-held prefix', async () => {
+test('real Chromium: loom-observe.js bounds show(), skips getters/host objects/SSE/huge XHR, gates on active, guards re-entrancy, and flushes non-held prefix', async t => {
   const stub = `
     window.__batches = [];
     window.__hitsBeforeNativeLog = null;
@@ -560,6 +560,7 @@ test('real Chromium: loom-observe.js bounds show(), skips getters/host objects/S
     '/api/stall-4xx': { status: 502, type: 'application/json', body: '{"err":"slow"', hold: true },
     '/api/ok': { status: 200, type: 'application/json', body: '{"ok":true}' },
   });
+  t.after(() => server.close());
   const page = await openPage({ pageScripts: [stub, script('loom-observe.js')] });
   try {
     await page.goto(server.origin + '/');
@@ -716,11 +717,10 @@ test('real Chromium: loom-observe.js bounds show(), skips getters/host objects/S
     assert.deepEqual(await take(100), []);
   } finally {
     await page.close();
-    await server.close();
   }
 });
 
-test('real Chromium: darkreader.js + loom-dark.js skips proxy injection, survives null CustomEvent.detail, stops adoptedStyleSheet error loops, and coalesces CSS-in-JS updates', async () => {
+test('real Chromium: darkreader.js + loom-dark.js skips proxy injection, survives null CustomEvent.detail, stops adoptedStyleSheet error loops, and coalesces CSS-in-JS updates', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>dark</title>
       <style id="dyn">.card { background-color: #ffffff; color: #111111; }</style>
@@ -728,6 +728,7 @@ test('real Chromium: darkreader.js + loom-dark.js skips proxy injection, survive
         <div id="inline-el" style="color: rgb(20, 30, 40);">hello</div>
       </div>`,
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -841,16 +842,16 @@ test('real Chromium: darkreader.js + loom-dark.js skips proxy injection, survive
     assert.equal(summary.hasRecursiveDRVar, false, `inline style must not recurse on --darkreader-* props: ${summary.styleAttr}`);
   } finally {
     await page.close();
-    await server.close();
   }
 });
 
-test('real Chromium: darkreader.js throttles RAF watchers (~250ms), cleans imageSelectorQueue & typeChangeSubscriptions across re-renders, and handles >4500 unique colors', async () => {
+test('real Chromium: darkreader.js throttles RAF watchers (~250ms), cleans imageSelectorQueue & typeChangeSubscriptions across re-renders, and handles >4500 unique colors', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>stress</title>
       <style id="s">.missing-bg { background-image: url("data:image/gif;base64,R0lGODlhAQABAAAAACw="); } .var-bg { background: var(--unknown-v1); }</style>
       <div id="root" style="min-height:200px;background:#fff;color:#111;">ok</div>`,
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -912,11 +913,10 @@ test('real Chromium: darkreader.js throttles RAF watchers (~250ms), cleans image
     assert.equal(res.renderedRuleCount, 4500, 'all 4500 unique color rules rendered cleanly under bounded caches');
   } finally {
     await page.close();
-    await server.close();
   }
 });
 
-test('real Chromium: darkreader.js cleans deleted CSS rules, unmounted inline-style var subscriptions, and detached ShadowRoot adoptedStyleSheets', async () => {
+test('real Chromium: darkreader.js cleans deleted CSS rules, unmounted inline-style var subscriptions, and detached ShadowRoot adoptedStyleSheets', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>cleanup</title>
       <style id="s">
@@ -926,6 +926,7 @@ test('real Chromium: darkreader.js cleans deleted CSS rules, unmounted inline-st
       </style>
       <div id="mount" style="min-height:200px;background:#fff;color:#111;"></div>`,
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -1067,6 +1068,5 @@ test('real Chromium: darkreader.js cleans deleted CSS rules, unmounted inline-st
     assert.deepEqual(res.afterDisable.typeSubs, []);
   } finally {
     await page.close();
-    await server.close();
   }
 });

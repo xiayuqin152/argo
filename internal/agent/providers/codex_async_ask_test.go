@@ -222,6 +222,15 @@ func TestCodexAsyncReplyScopingAndParallelSyncOutputs(t *testing.T) {
 			wantAsync: false,
 		},
 		{
+			name: "out of range index does not close a single question",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r2", wrapReply(`[{"answer":"blue","questionItemId":["request_user_input_async","q2",1]}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
 			name: "matching q2 double-encoded reply clears q2",
 			lines: []any{
 				ask("q1", "request_user_input_async", "First?", 2),
@@ -255,6 +264,31 @@ func TestCodexAsyncReplyScopingAndParallelSyncOutputs(t *testing.T) {
 			lines: []any{
 				ask("q2", "request_user_input_async", "Second?", 4),
 				replyMsg("r2", wrapReply(`[{"answer":"blue","questionItemId":{"id":"q2"}}]`), 6),
+			},
+		},
+		{
+			name: "nested conflicting call IDs keep q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-conflicting-ids", wrapReply(`[{"answer":"blue","questionItemId":{"call_id":"q2","callId":"q1"}}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "nested conflicting legacy ID keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-conflicting-id", wrapReply(`[{"answer":"blue","questionItemId":{"call_id":"q2","id":"q1"}}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "nested matching call IDs clear q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-matching-ids", wrapReply(`[{"answer":"blue","questionItemId":{"call_id":"q2","callId":"q2","id":"q2"}}]`), 6),
 			},
 		},
 		{
@@ -641,9 +675,12 @@ func TestCodexAsyncIndividualRepliesAdvanceByOriginalIndex(t *testing.T) {
 	}{
 		{`["request_user_input_async","batch",null]`, "一", 0, 3},
 		{`["request_user_input_async","batch",4]`, "一", 0, 3},
+		{`["batch",4]`, "一", 0, 3},
 		{`["request_user_input_async","batch",0]`, "二", 1, 2},
 		{`["request_user_input_async","batch",0]`, "二", 1, 2},
+		{`["batch",0]`, "二", 1, 2},
 		{`["request_user_input_async","other",1]`, "二", 1, 2},
+		{`["batch",2]`, "二", 1, 1},
 		{`["request_user_input_async","batch",2]`, "二", 1, 1},
 		{`["request_user_input_async","batch",1]`, "", 0, 0},
 	} {
@@ -670,5 +707,67 @@ func TestCodexAsyncIndividualRepliesAdvanceByOriginalIndex(t *testing.T) {
 	}
 	if first, _, n := initial.AsyncItem(); n != 3 || first.Text != "一" {
 		t.Fatal("answer mutated a prior snapshot")
+	}
+}
+
+func TestCodexAsyncMixedReplyTargets(t *testing.T) {
+	t.Parallel()
+	ask := &model.Ask{ID: "batch", Async: true, Items: []model.AskItem{{Text: "A"}, {Text: "B"}, {Text: "C"}}}
+	for _, tc := range []struct {
+		body string
+		left int
+	}{
+		{`[{"question_item_id":["batch",0]},{"questionItemId":["batch",2]},{"questionItemId":["batch",9]}]`, 1},
+		{`{"questionItemId":"[\"batch\",1]","call_id":"batch"}`, 2},
+		{`{"questionItemId":["batch",1],"call_id":"other"}`, 3},
+		{`{"questionItemId":["batch",null],"call_id":"batch"}`, 3},
+		{`{"questionItemId":["request_user_input_async","batch",-1]}`, 3},
+		{`{"questionItemId":["other_tool","batch",1]}`, 3},
+		{`{"questionItemId":["functions.request_user_input_async","batch",1]}`, 2},
+		{`{"questionItemId":["request_user_input_async","batch"]}`, 0},
+	} {
+		r, _, ok := decodeCodexQuestionReply(tc.body + codexQuestionReplyClose)
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		got := r.remaining(ask, time.Time{})
+		left := 0
+		if got != nil {
+			_, _, left = got.AsyncItem()
+		}
+		if left != tc.left || (tc.left == 3 && got != ask) {
+			t.Errorf("%s: %d left, want %d, unchanged=%t", tc.body, left, tc.left, got == ask)
+		}
+	}
+}
+
+func TestCodexAsyncQuestionPreservesVisibleLabels(t *testing.T) {
+	t.Parallel()
+	// Codex 0.177.3 numbers the options before wrapping them. Spacing
+	// inside the row (including after "1. ") matters for an exact match.
+	long := strings.Repeat("a", maxOptionLabel+1)
+	path := filepath.Join(t.TempDir(), "root.jsonl")
+	writeLines(t, path, codexMeta("root", "", ""), native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+		call("q", "request_user_input_async", object{"questions": []any{
+			object{"title": "选哪个？", "options": []string{"  保留  草稿", long, "下\n一项"}},
+		}}, 2))
+	c := newCodexCollector(model.Agent{ID: "root", Status: model.Unknown})
+	if err := c.parse(path, "root"); err != nil {
+		t.Fatal(err)
+	}
+	ask := c.agents["root"].Ask
+	if ask == nil || !ask.Async {
+		t.Fatal("missing async question")
+	}
+	item, _, n := ask.AsyncItem()
+	rows := []string{"• Queued follow-up inputs", "选哪个？", "› 1.   保留  草稿",
+		"2. " + long[:71], long[71:142], long[142:], "3. 下", "一项", "4. Other",
+		"enter submit   ^] skip   shift+→ main prompt"}
+	if !CodexAsyncPanel(rows, item, n, "") {
+		t.Fatalf("visible options did not match: %q", item.Options)
+	}
+	rows[2] = "› 1.   保留 草稿"
+	if CodexAsyncPanel(rows, item, n, "") {
+		t.Fatal("accepted an option with different internal spacing")
 	}
 }

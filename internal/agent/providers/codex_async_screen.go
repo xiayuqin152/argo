@@ -56,10 +56,11 @@ func CodexAsyncPanel(lines []string, q model.AskItem, remaining int, draft strin
 		rows = rows[1:]
 		footer += " shift+← next question"
 	}
-	if strings.Join(strings.Fields(rows[len(rows)-1]), " ") != footer {
-		return false
+	// In a split pane Codex wraps the shortcut groups across several rows.
+	// Only normalize the footer after consuming the exact question and answer.
+	atFooter := func() bool {
+		return strings.Join(strings.Fields(strings.Join(rows, " ")), " ") == footer
 	}
-	rows = rows[:len(rows)-1]
 	// Match complete rows, allowing only the whitespace at a wrap boundary
 	// to disappear. Keep internal spaces in labels and in user text.
 	take := func(want string) bool {
@@ -80,7 +81,7 @@ func CodexAsyncPanel(lines []string, q model.AskItem, remaining int, draft strin
 		if draft == "" {
 			draft = "Type your answer"
 		}
-		return take(draft) && len(rows) == 0
+		return take(draft) && atFooter()
 	}
 	highlight := 0
 	for i := 0; i <= len(q.Options); i++ {
@@ -93,15 +94,21 @@ func CodexAsyncPanel(lines []string, q model.AskItem, remaining int, draft strin
 			}
 			highlight, rows[0] = i+1, rest
 		}
+		prefix := strconv.Itoa(i+1) + ". "
 		label := "Other"
 		if i < len(q.Options) {
-			label = q.Options[i]
+			// Codex 0.177.3 omits tabs and may drop the entire leading
+			// indent. Any visible indent and all internal spaces must match.
+			label = strings.ReplaceAll(q.Options[i], "\t", "")
+			if !strings.HasPrefix(rows[0], prefix+" ") {
+				label = strings.TrimLeft(label, " ")
+			}
 		} else if draft != "" {
 			label = draft
 		}
-		if !take(strconv.Itoa(i+1) + ". " + label) {
+		if !take(prefix + label) {
 			return false
 		}
 	}
-	return len(rows) == 0 && highlight > 0 && (draft == "" || highlight == len(q.Options)+1)
+	return highlight > 0 && (draft == "" || highlight == len(q.Options)+1) && atFooter()
 }

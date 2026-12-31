@@ -1388,7 +1388,7 @@ class TerminalPane {
     this._hostRect = null;
     this.fit?.setMeasuredRect?.(null);
     this.unbindTermTheme?.(); this.unbindTermTheme = null;
-    this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null;
+    this.term?.dispose(); this.term = null; this.fit = null; this.flow = null; this.searchAddon = null;
     this.opened = false; this.released = true; this._gridCache = null; this._linkBlockCache = null;
     if (!(this.chat?.active && this.chat?.visible)) this.chat?.cancelRead();
     this.unwatchSetup?.();
@@ -2840,6 +2840,9 @@ class TerminalPane {
         this.sendViewerReady?.();
       });
       this.ro.observe(this.host);
+      // The callback shares openTerm's scope with the font listeners. Tie it
+      // to this renderer so an evicted pane cannot retain its scrollback.
+      core._register({ dispose: () => { this.ro.disconnect(); this.ro = null; } });
     }
     if (!this._viewerOpen) this.sendViewerReady?.();
   }
@@ -3194,7 +3197,8 @@ class TerminalPane {
     if (!g) return;
     g.cancelled = !!g.waiter || !this.geometryInputReady();
     g.waiter?.cancel();
-    g.fit = null; g.remote = null;
+    // Keep the cancelled/grid state for queued input, without retaining xterm's scrollback.
+    g.term = null; g.fit = null; g.remote = null;
   }
   // The grid stays left-aligned like Orca: a sub-cell remainder belongs wholly
   // on the right. Only the external composer needs that remainder so its box
@@ -4102,7 +4106,7 @@ class TerminalPane {
     return out;
   }
   deactivate() { leaveImage(); leavePath(true); }
-  dispose({ closed = false } = {}) { const dropDraft = !!arguments[0]?.dropDraft; switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed, dropDraft }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose({ saveDraft: !dropDraft }); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof bg !== 'undefined') { bg.shown.delete(this); if (bg.started.delete(this) && typeof bgPump === 'function') bgPump(); } if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
+  dispose({ closed = false } = {}) { const dropDraft = !!arguments[0]?.dropDraft; switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed, dropDraft }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose({ saveDraft: !dropDraft }); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.fit = null; this.flow = null; this.searchAddon = null; this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof bg !== 'undefined') { bg.shown.delete(this); if (bg.started.delete(this) && typeof bgPump === 'function') bgPump(); } if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);

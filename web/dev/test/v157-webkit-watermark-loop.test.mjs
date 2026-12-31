@@ -171,7 +171,7 @@ test('loom-dark.js caches positive CSS text fetches in-world with 32-entry LRU a
 // 2. Real Chromium: anti-tamper watermark MutationObserver -> 0 ping-pong, 0 canvas
 // ============================================================================
 
-test('real Chromium: anti-tamper watermark MutationObserver causes 0 ping-pong iterations and 0 canvas allocations', async () => {
+test('real Chromium: anti-tamper watermark MutationObserver causes 0 ping-pong iterations and 0 canvas allocations', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>watermark-overlay</title>
       <body style="min-height:400px;background-color:#ffffff;background-image:url('${SVG_WATERMARK_DATA_URL}');">
@@ -181,6 +181,7 @@ test('real Chromium: anti-tamper watermark MutationObserver causes 0 ping-pong i
         <div id="abs-watermark" style="position:absolute;inset:0;pointer-events:none;background-image:url('${SVG_WATERMARK_DATA_URL}');"></div>
       </body>`,
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -320,7 +321,6 @@ test('real Chromium: anti-tamper watermark MutationObserver causes 0 ping-pong i
     assert.equal(summary.resetPropAfterInitial, 'initial', 'transitioning an already-overridden element to initial must update its custom property');
   } finally {
     await page.close();
-    await server.close();
   }
 });
 
@@ -328,7 +328,7 @@ test('real Chromium: anti-tamper watermark MutationObserver causes 0 ping-pong i
 // 3. Real Chromium: WebKit cross-world microtask ordering & bounded teardown
 // ============================================================================
 
-test('real Chromium: teardown detection survives WebKit cross-world microtask ordering and caps anti-tamper loops at 4', async () => {
+test('real Chromium: teardown detection survives WebKit cross-world microtask ordering and caps anti-tamper loops at 4', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>teardown-order</title>
       <body style="min-height:300px;background:#ffffff;color:#111111;">
@@ -336,6 +336,7 @@ test('real Chromium: teardown detection survives WebKit cross-world microtask or
         <div id="loop-container"></div>
       </body>`,
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -471,7 +472,6 @@ test('real Chromium: teardown detection survives WebKit cross-world microtask or
     assert.equal(res.finalNodeUntouched, true, '5th recreated node is not mutated by DarkReader');
   } finally {
     await page.close();
-    await server.close();
   }
 });
 
@@ -479,11 +479,12 @@ test('real Chromium: teardown detection survives WebKit cross-world microtask or
 // 4. Real Chromium: analyzeImage zeroes temporary canvas dimensions immediately
 // ============================================================================
 
-test('real Chromium: analyzeImage zeroes canvas dimensions to 0x0 after reading pixels and still analyzes consecutive images accurately', async () => {
+test('real Chromium: analyzeImage zeroes canvas dimensions to 0x0 after reading pixels and still analyzes consecutive images accurately', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>canvas-cleanup</title>
       <body style="min-height:200px;background:#fff;color:#111;">ok</body>`,
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -536,7 +537,6 @@ test('real Chromium: analyzeImage zeroes canvas dimensions to 0x0 after reading 
     assert.deepEqual(res.dimsAfterRemove, [{ w: 0, h: 0 }], 'removeCanvas leaves canvas at 0x0');
   } finally {
     await page.close();
-    await server.close();
   }
 });
 
@@ -544,7 +544,7 @@ test('real Chromium: analyzeImage zeroes canvas dimensions to 0x0 after reading 
 // 5. Real Chromium: WebKit retention & churn fixes in darkreader.js
 // ============================================================================
 
-test('real Chromium: darkreader.js gates :not(:defined), strips Safari !important, guards large handleEmptyShorthand, removes re-wrapped adopted sheets, caps parsedURLCache at 1024, and records corsCopiesTextLengths', async () => {
+test('real Chromium: darkreader.js gates :not(:defined), strips Safari !important, guards large handleEmptyShorthand, removes re-wrapped adopted sheets, caps parsedURLCache at 1024, and records corsCopiesTextLengths', async t => {
   const server = await serve({
     '/': `<!doctype html><meta charset="utf-8"><title>webkit-churn</title>
       <style id="safari-style">
@@ -560,6 +560,7 @@ test('real Chromium: darkreader.js gates :not(:defined), strips Safari !importan
       body: '.ext-box { color: #222222; background-color: #ffffff; }',
     },
   });
+  t.after(() => server.close());
   const page = await openPage({});
   try {
     await page.goto(server.origin + '/');
@@ -736,6 +737,5 @@ test('real Chromium: darkreader.js gates :not(:defined), strips Safari !importan
     assert.equal(res.corsReplaceSyncCalls, 1, 'second CORS copy update with identical text length must skip redundant replaceSync');
   } finally {
     await page.close();
-    await server.close();
   }
 });

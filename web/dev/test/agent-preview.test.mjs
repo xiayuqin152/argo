@@ -51,6 +51,8 @@ test('preview is one readable line, truncated with a longer hover title, and avo
   assert.ok(Array.from(pv.full).length <= 240);
   // Same as the title, state text or hint: never shown twice.
   assert.equal(previewOf({ ...card, reply: '自定义名称' }).text, '');
+  assert.equal(previewOf({ ...card, reply: ' a b  c\u0001\u001f d\u00a0\u3000e\n ' }).text, 'a b c d e');
+  assert.equal(previewOf({ ...card, reply: ' a b c d e ' }).text, 'a b c d e');
   assert.equal(previewOf({ ...card, reply: '已完成', stateText: '已完成' }).text, '');
   // latestTitle appears only when it differs from the custom title/preview.
   const withHint = previewOf({ ...card, title: '我的名称', latestTitle: '修复 | 新一轮任务', reply: '完成了' });
@@ -84,6 +86,19 @@ test('unreadReplies is optional, only used when > 0 and unread, and old cards st
   assert.match(previewOf({ ...base, state: 'waiting' }).wait, /^等了 /);
 });
 
+test('preview caps long Unicode questions without splitting emoji or repeating the same title', () => {
+  const card = { run: 'r', terminal: 't', state: 'waiting', title: '项目' };
+  for (const n of [63, 64, 65, 239, 240, 241, 32768]) {
+    const text = '🚀'.repeat(n);
+    const p = previewOf({ ...card, ask: { text }, latestTitle: text });
+    assert.equal(p.text, n > 64 ? '🚀'.repeat(63) + '…' : text);
+    assert.equal(p.full, n > 240 ? '🚀'.repeat(239) + '…' : text);
+    assert.equal(p.hint, '', 'compare before clipping the question');
+  }
+  const p = previewOf({ ...card, ask: { text: '开始 ' + '🚀'.repeat(512) }, latestTitle: '开始 ' + '🚀'.repeat(511) + '新' });
+  assert.ok(p.hint, 'a different ending still distinguishes two long lines');
+});
+
 test('building a preview never mutates the card or changes unread state', () => {
   const card = Object.freeze({
     run: 'r', terminal: 't', title: '任务', profile: 'claude', engine: 'claude', state: 'done', unread: true,
@@ -105,6 +120,10 @@ test('multi-host same id: previews never pull a foreign host card or terminal', 
   });
   const workspaces = [{ id: 'w', name: 'W', hostID: 'host-a', context: 'root:/a' }];
   const terminalsA = [{ id: 'same-term', ws: 'w', hostID: 'host-a', alive: true, agent: { run: 'same-run' }, context: 'root:/a' }];
+  const mismatched = { ...terminalsA[0], agent: card('host-b', '其他主机的回复') };
+  assert.equal(agentRows('w', [], [mismatched], NOW).length, 0, 'foreign metadata cannot become a local row or seen target');
+  const [same] = agentRows('w', [], [{ ...terminalsA[0], agent: card('HOST-A', '同一主机') }], NOW);
+  assert.equal(same.agent.hostID, 'host-a');
   const mixed = new Map([['w', [card('host-b', '其他主机的回复')]]]);
   const rowsA = switcherAgentRows({ q: '同名', workspaces, wsId: 'w', agentsByWs: mixed, terminals: terminalsA, hostID: 'host-a', now: NOW });
   assert.equal(rowsA.length, 1);
