@@ -172,7 +172,7 @@ test('a reply acknowledges one exact question in a late response and preserves a
   const old = deferred();
   setup(t, () => old.promise);
   const reading = apiFor(A).agents();
-  questionAnswered('same-run', 'q1', A);
+  questionAnswered('same-run', { id: 'q1', status: 'sent' }, A);
   old.resolve(json([question(['q1', 'new-permission'])]));
   const [got] = await reading;
   assert.deepEqual(got.waitingIDs, ['new-permission']);
@@ -378,3 +378,24 @@ for (const [name, call, payload, cardOf] of [
     await seen;
   });
 }
+
+for (const foreground of [true, false]) test('one review receipt updates only its host and refreshes once, foreground=' + foreground, async t => {
+  const { bus } = await import('../../js/util.js');
+  const old = deferred();
+  setup(t, () => old.promise);
+  const reading = apiFor(A).agents();
+  const card = question(['q1', 'review', 'q2']);
+  app.agents.set(card.run, card);
+  const changes = [], seen = [];
+  t.after(bus.on('agent-seen', data => seen.push(data)));
+  for (const name of ['agents-changed', 'agents-host']) t.after(bus.on(name, data => changes.push([name, data?.hostID])));
+  if (!foreground) setActiveHost(B);
+  questionAnswered(card.run, { status: 'sent', id: 'q1', submittedID: 'review' }, A);
+  old.resolve(json([question(['q1', 'review', 'q2'])]));
+  const [late] = await reading;
+  assert.deepEqual(card.waitingIDs, ['q2']);
+  assert.deepEqual(late.waitingIDs, ['q2']);
+  assert.deepEqual(app.agents.bound(B).get(card.run).waitingIDs, ['q1']);
+  assert.deepEqual(seen, [{ run: card.run, hostID: A, waitingIDs: ['q1', 'review'], state: 'waiting' }]);
+  assert.deepEqual(changes, foreground ? [['agents-changed', undefined]] : [['agents-host', A]]);
+});

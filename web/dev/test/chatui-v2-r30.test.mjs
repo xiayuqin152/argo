@@ -19,6 +19,7 @@ import * as clip from '../../js/clip-model.js';
 import * as xfer from '../../js/xfer-format.js';
 import * as usage from '../../js/usage.js';
 import * as chatModelModel from '../../js/chat-model-model.js';
+import { questionFields, sendQuestionReply } from '../../js/agent-reply.js';
 import { askChoices, askLabels } from '../../js/ask-model.js';
 import { messageQuote } from '../../js/quote-model.js';
 import { MAX_CODE_CONTEXTS } from '../../js/code-context-model.js';
@@ -121,7 +122,7 @@ function createChatFixture(t, { managed = true, engine = 'claude', isMac = true 
     CHAT_WORKING_ENTER_KEY, readWorkingEnterMode, writeWorkingEnterMode,
     isSlashCommandText, chatSlashMatches, resolveChatSendMode,
     reconcileChatReceipts, CHAT_DELIVERED_GRACE_MS, chatReceiptStatus, capChatReceipts, chatScope, nearChatBottom,
-    projectChat, ChatWindow, askChoices, askLabels, messageQuote, MAX_CODE_CONTEXTS,
+    projectChat, ChatWindow, askChoices, askLabels, questionFields, sendQuestionReply, messageQuote, MAX_CODE_CONTEXTS,
     slashTable: async (eng) => (eng === 'codex' ? CODEX_SLASH_TABLE : CLAUDE_SLASH_TABLE),
     chatElapsed: () => '12 秒', resolveToolFile: (_it, p) => ({ path: p, open: true }),
     chatToolNode: (it) => context.h('div.chat-tool', it.text || ''),
@@ -1649,4 +1650,59 @@ for (const change of ['edited', 'retyped', 'next', 'next-edited']) test('direct 
     assert.equal(chat.notice.textContent, '第二题');
     assert.equal(role('opt').disabled, false);
   }
+});
+
+for (const engine of ['claude', 'codex']) test(engine + ' changing options keep the live IME and bind Enter to the visible question', async t => {
+  const { chat, card, role, dom, replies, receipt } = await waitingChat(t, engine);
+  const input = role('input'), oldOption = role('opt');
+  input.focus();
+  input.value = '正在输入';
+  input.setSelectionRange(1, 3);
+  dom.dispatch(input, 'compositionstart');
+  card.ask = { ...card.ask, options: ['C', 'D'], optionNotes: ['最新说明', ''], count: 2 };
+  chat.renderQuestion();
+  assert.ok(input === role('input'), 'do not detach an in-progress composition when the same question updates');
+  assert.ok(input === dom.document.activeElement);
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [1, 3]);
+  assert.equal(role('opt').textContent, 'C');
+  oldOption.click();
+  dom.dispatch(input, 'keydown', { key: 'Enter' });
+  assert.equal(replies.length, 0, 'neither a stale button nor the IME confirmation can answer');
+  dom.dispatch(input, 'compositionend');
+  dom.dispatch(input, 'keydown', { key: 'Enter' });
+  assert.equal(replies.length, 0, 'the WebKit Enter redispatch still belongs to the IME');
+  input.value = '中文回答';
+  dom.dispatch(input, 'keydown', { key: 'Enter' });
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].body.text, '中文回答');
+  receipt.resolve({ status: 'sent', id: 'q1' });
+  await flush();
+  assert.equal(chat.answeredQuestion, 'q1');
+});
+
+test('a redrawn confirmation-only step cannot inherit the free-answer field', async t => {
+  const { chat, card, role, dom, replies } = await waitingChat(t, 'claude');
+  const old = role('input');
+  old.value = '还没发送';
+  old.focus();
+  card.ask = { ...card.ask, options: ['提交答案'] };
+  chat.renderQuestion();
+  assert.equal(role('input') === old, true, 'a normal option with this name still allows custom text');
+  card.ask = { ...card.ask, count: 2, index: 1, questionID: 'batch#2' };
+  chat.renderQuestion();
+  assert.equal(role('input'), null);
+  dom.dispatch(old, 'keydown', { key: 'Enter' });
+  assert.equal(replies.length, 0);
+});
+
+test('a preview step takes the visible choice without offering text the CLI will refuse', async t => {
+  const { chat, card, role, replies, receipt } = await waitingChat(t, 'claude');
+  card.ask = { ...card.ask, preview: true, optionPreviews: ['+example', ''] };
+  chat.renderQuestion();
+  assert.equal(role('input') === null, true);
+  role('opt').click();
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].body.text, 'A');
+  receipt.resolve({ status: 'sent', id: card.ask.questionID });
+  await flush();
 });

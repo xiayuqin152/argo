@@ -213,9 +213,14 @@ try {
   ok(await clickWs(page, REMOTE_ID, rshared.workspace.id), 'a cached remote workspace can be opened while the remote is down');
   await wait(() => ev(page, `__loom.activeHostID() === ${J(REMOTE_ID)} && __loom.app.wsId === ${J(rshared.workspace.id)}`), 'cached remote workspace focused');
   await sleep(800);
-  const misplaced = rec.slice(fallbackMark).filter(r => !r.url.includes(REMOTE_ID) &&
-    /\/api\/(terminals|workspaces\/|agents)/.test(new URL(r.url).pathname))
-    .map(r => `${r.method} ${new URL(r.url).pathname}`);
+  // The local catalog becomes a background host. Its read-only summary
+  // is expected even with a cached workspace on the disconnected host.
+  const misplaced = rec.slice(fallbackMark).filter(({ method, url }) => {
+    const u = new URL(url);
+    if (url.includes(REMOTE_ID) || url.includes(rshared.workspace.id) || url.includes(rshared.terminal.id)) return true;
+    if (u.origin === local.base && method === 'GET' && u.pathname === '/api/agents' && u.search === '?members=summary') return false;
+    return /\/api\/(terminals|workspaces\/|agents)/.test(u.pathname);
+  }).map(r => `${r.method} ${new URL(r.url).pathname}`);
   ok(misplaced.length === 0, 'while the remote is the focused host and down, no terminal or agent request went to the local daemon in its place' +
     (misplaced.length ? ' ' + misplaced.join(', ') : ''));
   // the dialog refuses a host that is down

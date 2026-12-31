@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { File } from 'node:buffer';
 import { createDOM } from './support/overlay-dom.mjs';
+import * as agentReply from '../../js/agent-reply.js';
 import * as delivery from '../../js/delivery-model.js';
 import * as receipts from '../../js/agent-chat-model.js';
 import * as ime from '../../js/ime.js';
@@ -143,7 +144,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
 
   let deliverResult = () => ({ ok: true, delivered: true });
   const context = vm.createContext({
-    ...dom, ...delivery, ...receipts, ...ime, ...tools, ...quotes, ...railModel,
+    ...dom, ...delivery, ...agentReply, ...receipts, ...ime, ...tools, ...quotes, ...railModel,
     checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths,
     pastedImages, unsupportedImagesText, isRemoteDrag, readRemoteDrag,
     isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createDOM } from './support/overlay-dom.mjs';
+import { sendQuestionReply } from '../../js/agent-reply.js';
 import * as M from '../../js/delivery-model.js';
 import { deliverEach, sendSummary } from '../../js/multisend-model.js';
 
@@ -32,8 +33,10 @@ function composerPage(ev) {
   const hostID='host-a', run=ev.after.run, ws='ws', id='receipt-review-terminal';
   const app={ui:{}, wsId:ws, terms:new Map([[id,{agent:{run}}]]), agents:new Map([[run,{run,terminal:id,queued:0,nativeHistory:0}]])};
   const pane={id,hostID,ws,agent:{run},info:{cwd:'/synthetic'}};
-  const calls=[], notices=[], gate=deferred(); let first=true;
-  let linkPaused=ev.requestError==='context canceled';
+  const calls=[], notices=[], answered=[], gate=deferred(), link=deferred(); let first=true;
+  const card = app.agents.get(run);
+  const question = { kind: 'question', agent: 'private-agent', questionID: 'private-question', text: '哪一个？', options: ['A', 'B'], async: true };
+  let linkPaused=ev.waitForLink || ev.requestError==='context canceled';
   const response=data=>({ok:true,status:200,headers:{get:()=>''},text:async()=>JSON.stringify(data)});
   const client={hostID, async fetch(path,init) {
     calls.push({method:init.method,path,attempt:init.headers?.['X-Loom-Attempt']||'',signal:!!init.signal,body:init.body});
@@ -50,9 +53,9 @@ function composerPage(ev) {
     return response(ev.replay);
   }};
   const state={lastView:{at:1,text:ta.value},attempt:null};
-  const context={...dom,...nodes,ta,state,app,M,performance,Blob,FormData,Date,console,AbortController,AbortSignal,TextDecoder,setTimeout,clearTimeout,
+  const context={...dom,...nodes,ta,state,app,M,sendQuestionReply,performance,Blob,FormData,Date,console,AbortController,AbortSignal,TextDecoder,setTimeout,clearTimeout,
     REQUEST_TIMEOUT_MS:15000,READ_IDLE_MS:30000,SLOW_READ:{timeoutMs:120000},
-    keyHeaders:x=>x,linkState:()=> 'live',linkUnknown:()=>linkPaused,waitLinkLive:async()=>true,
+    keyHeaders:x=>x,linkState:()=> 'live',linkUnknown:()=>linkPaused,waitLinkLive:async()=>ev.waitForLink ? link.promise : true,
     ApiError,HostError:class extends Error {},noted:x=>x,isDiskCode:()=>false,
     bus:{emit(){}},fetchDown:false,updateConn(){},noteAnswer(){},clearAuthFailed(){},reportUnauthorized(){},pageHostID:()=>hostID,activeHostID:()=>hostID,
     waitingSeenRead:(_host,fn)=>fn(),enc:encodeURIComponent,URLSearchParams,
@@ -60,7 +63,7 @@ function composerPage(ev) {
     confirmHanded:async()=>{linkPaused=false;return true;},agentName:x=>x,setQueued(){},toast:x=>notices.push(x),toastError:(prefix,e)=>notices.push(prefix+e.message),errorLine:e=>e.message,
     setTime(){},writesPaused:()=>false,deliverEach,sendSummary,currentSendOwner:()=>true,
     LINK_WAIT_MS:20000,setBusy:busy=>{state.sending=busy;},finishCodeContext(){},finishPins(){},addons:[],settleOwnedDraft:()=>{ta.value='';return null;},draftOwner:{},drops:[],
-    pinnedCodeContexts:()=>[],codeContextFor:()=>null,imagesOf:()=>[],questionAnswered(){},newAttemptID:()=>'receipt-review-answer-attempt',hideList(){},
+    pinnedCodeContexts:()=>[],codeContextFor:()=>null,imagesOf:()=>[],questionAnswered(...args){answered.push(args);},newAttemptID:()=>'receipt-review-answer-attempt',hideList(){},
   };
   const ctx=vm.createContext(context);
   vm.runInContext([
@@ -80,10 +83,10 @@ function composerPage(ev) {
   const originalText=ta.value;
   const attempt={id:'receipt-review-attempt',at:1,draft:originalText,textFor:()=>originalText,submit:true,when:'now',images:[],pins:[],done:new Map(),targets:[{terminal:id,run}]};
   state.attempt=attempt;
-  return {state,nodes,ta,calls,notices,gate,app,pane,addons:context.addons,
+  return {state,nodes,ta,calls,notices,gate,app,pane,answered,link,card,ctx,addons:context.addons,
     cancel(){state.attempt.wait?.abort();gate.resolve();},
     send:()=>ctx.production.perform(attempt),async retry(){ctx.production.retry();await settle();},
-    answer:()=>ctx.production.answer({terminal:id,ask:{agent:'private-agent',questionID:'private-question'}}),
+    answer:()=>ctx.production.answer(Object.assign(card, {state:'waiting',ask:question})),
     async refresh(){const q=await hostApi.queue(run);app.agents.set(run,{...app.agents.get(run),queued:q.pending,nativeHistory:q.nativeHistory});await ctx.production.checkSteer();return q;},
   };
 }
@@ -146,6 +149,38 @@ test('composer answers retain a valid receipt and refuse a changed owner before 
   assert.equal(stale.ta.value,'synthetic receipt/cancellation question');
   assert.equal(stale.state.lastView.run,ev.after.run);assert.equal(stale.state.lastView.questionID,'private-question');
 });
+
+for (const change of ['host', 'workspace', 'terminal', 'run', 'question', 'mode', 'text', 'options', 'agent', 'followUp', 'terminalOnly', 'metadata']) {
+  test('composer binds a delayed reply to its original question: ' + change, async () => {
+    const ev = evidence('direct-success-deadline');
+    ev.waitForLink = true;
+    ev.replyReceipt = { status: 'sent', id: 'private-question', submittedID: 'review' };
+    const p = composerPage(ev), pending = p.answer();
+    await settle();
+    assert.equal(p.calls.length, 0, 'the transport is waiting for the link');
+    const { card } = p;
+    if (change === 'host') p.ctx.activeHostID = () => 'other-host';
+    if (change === 'workspace') p.app.wsId = 'other-ws';
+    if (change === 'terminal') card.terminal = 'other-terminal';
+    if (change === 'run') p.pane.agent.run = 'other-run';
+    if (change === 'mode') card.state = 'working';
+    if (change === 'question') card.ask.questionID = 'q2';
+    if (change === 'text') card.ask.text = '新问题';
+    if (change === 'options') card.ask.options.reverse();
+    if (change === 'agent') card.ask.agent = 'other-agent';
+    if (change === 'followUp') card.ask.followUp = true;
+    if (change === 'terminalOnly') card.ask.terminalOnly = '请在终端回答';
+    if (change === 'metadata') Object.assign(card.ask, { changedSince: 1, unread: false });
+    p.link.resolve(true);
+    p.gate.resolve();
+    await pending;
+    const valid = change === 'metadata';
+    assert.equal(p.calls.filter(c => c.method === 'POST').length, valid ? 1 : 0);
+    assert.equal(p.state.lastView.kind, valid ? 'delivered' : 'failed');
+    assert.equal(p.ta.value, valid ? '' : 'synthetic receipt/cancellation question');
+    assert.deepEqual(structuredClone(p.answered), valid ? [[ev.after.run, ev.replyReceipt, 'host-a']] : []);
+  });
+}
 
 // Reuse the repository's complete production dialog/API/agents-feed fixture.
 // Only extend the HTTP boundary to return the real Go unknown-resend refusal.

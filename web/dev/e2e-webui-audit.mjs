@@ -282,7 +282,7 @@ try {
   });
 
   // ---------- #8 侧栏计数不重复 ----------
-  scenario(8, '#8 侧栏：无「N 个 Agent」分组头，项目行只留等你回答/出错', async () => {
+  scenario(8, '#8 侧栏：数量只出现一次，折叠项目时保留等你回答提示', async () => {
     const { ev, load, until, shot, resize, api, click, q, sleep, ensureProject } = ctx;
     const p = await ensureProject();
     const cwd = repoA;
@@ -290,16 +290,21 @@ try {
     const a = await mk(); await mk();
     for (let i = 0; i < 2; i++) { await api('POST', `/api/terminals/${a.id}/input`, { data: 'x\r' }); await sleep(900); }
     await resize(1440, 900); await load();
-    await until(`document.querySelectorAll('#sidebar .agent-row').length >= 2 && !!document.querySelector('.project-row .needs-you')`, '两个 Agent 行，项目行出现「等你回答」', 15000);
+    await until(`document.querySelectorAll('#sidebar .agent-row').length >= 2 && document.querySelector('.ws-row .needs-you')?.textContent === '1 等你回答'`, '两个 Agent 行，工作区行出现「等你回答」', 15000);
     ok(await ev(`!document.querySelector('#sidebar .agent-summary-row') && !document.querySelector('#sidebar [data-kind=agents]')`), '没有「N 个 Agent」分组头');
-    ok(await ev(`!document.querySelector('.project-row .count-pill') && document.querySelector('.project-row .needs-you').textContent === '1 等你回答'`), '项目行只有「等你回答」徽标，没有总数');
+    ok(await ev(`!document.querySelector('.project-row .count-pill, .project-row .needs-you') && document.querySelector('.project-row').getAttribute('aria-label').includes('1 等你回答')`), '展开时项目行不重复显示徽标，无障碍标签保留待答数');
     const n = await ev(`document.querySelectorAll('#sidebar .agent-row').length`);
-    ok(await ev(`document.querySelector('.ws-row').closest('.ws-card').querySelector('.ws-agents-toggle')?.textContent === '${n} agents'`), `数量只在工作区行出现一次（${n}）`);
+    ok(await ev(`document.querySelectorAll('.ws-card .ws-agents-toggle').length === 1 && document.querySelector('.ws-card .ws-agents-toggle span')?.textContent === '${n}'`), `数量只在工作区行出现一次（${n}）`);
     ok(await ev(`[...document.querySelectorAll('#sidebar .agent-row')].every((r) => r.getAttribute('aria-level') === '3')`), 'Agent 行直接挂在工作区下（aria-level 3）');
     await shot('08-sidebar-1440');
     await click(q('.ws-card .ws-agents-toggle')); await until(`document.querySelectorAll('#sidebar .agent-row').length === 0`, '点工作区 Agent 数量行箭头折叠 Agent');
     ok(await ev(`document.querySelector('.ws-row').getAttribute('aria-expanded') === 'false'`), '折叠状态写在工作区行上');
     await click(q('.ws-card .ws-agents-toggle')); await until(`document.querySelectorAll('#sidebar .agent-row').length === ${n}`, '再次展开');
+    await click(q('.project-row'));
+    await until(`!document.querySelector('#sidebar .ws-row') && document.querySelector('.project-row .needs-you')?.textContent === '1 等你回答'`, '折叠时待答数显示在项目行');
+    ok(await ev(`!document.querySelector('.project-row .count-pill')`), '项目行只有「等你回答」徽标，没有总数');
+    await click(q('.project-row'));
+    await until(`document.querySelectorAll('#sidebar .agent-row').length === ${n}`, '展开项目后恢复全部会话');
     await resize(900, 700); await sleep(200); await shot('08-sidebar-900');
   });
 

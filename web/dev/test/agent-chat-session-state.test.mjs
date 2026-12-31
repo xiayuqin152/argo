@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
+import { questionFields, sendQuestionReply } from '../../js/agent-reply.js';
 import { askChoices, askLabels } from '../../js/ask-model.js';
 import { cleanText, preview, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE } from '../../js/delivery-model.js';
 import { checkFiles, mention, safeForTerminal } from '../../js/drop-format.js';
@@ -30,10 +31,10 @@ function fixture() {
   const values = new Map(), cards = new Map(), answered = [], events = [];
   const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
   const context = { window: { localStorage: storage, removeEventListener() {} }, document: { querySelector: () => true, removeEventListener() {} }, ChatWindow, AbortController, clearTimeout, setTimeout, projectChat,
-    FormData, createImeGuard, bindImeGuard, askChoices, askLabels, cleanText, preview, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE, quoteDraftFits, checkFiles, mention, safeForTerminal,
+    FormData, createImeGuard, bindImeGuard, askChoices, askLabels, questionFields, sendQuestionReply, cleanText, preview, draftKey, isImageType, loadDrafts, setDraft, UNKNOWN_DELIVERY_MESSAGE, quoteDraftFits, checkFiles, mention, safeForTerminal,
     activeHostID: () => 'host', visiblePane: () => true, app: { wsId: 'workspace', agents: { bound: () => cards } }, bus: { emit: (...args) => events.push(args) },
     h: element, icon: () => element(), chatElapsed: () => '1 秒', newAttemptID: () => 'attempt', LINK_WAIT_MS: 1, chatReceiptStatus: () => 'sent',
-    questionAnswered: (...args) => answered.push(args) };
+    questionAnswered: (run, receipt, host) => answered.push([run, receipt.id, host]) };
   vm.runInNewContext(`${source}\nglobalThis.AgentChat = AgentChat;globalThis.setChatDelivery = setChatDelivery;`, context);
   const c = Object.create(context.AgentChat.prototype);
   const identity = { engine: 'claude', session: 'one' };

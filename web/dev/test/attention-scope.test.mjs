@@ -55,7 +55,7 @@ function page({ beforeHostOpen = async () => {}, afterHostOpen = async () => {} 
     + cut(source('agents.js'), 'export async function refreshWs(', 'async function loadFollowDetail(')
     + cut(source('agents.js'), 'let switchCli = null;', '// ---------- live elapsed time')
     + '\n({ refreshWs, noteAutoResume, setSwitchCli });', {
-    app, apiFor, hostFocused, stampHost, HostScopedMap, activeHostID, workspaceKey, agentsEtags: new Map(), autoResumeNote, prepareAgentMembers,
+    app, apiFor, hostFocused, stampHost, HostScopedMap, activeHostID, workspaceKey, AbortController, agentsEtags: new Map(), autoResumeNote, prepareAgentMembers,
     keepUnread: (list) => keepUnread(new Map(), list), catalogOf: () => ({ workspaces: app.workspaces }),
     autoLimitNotified: new HostScopedMap(), SWITCH_CLI_LABEL: '换 CLI 接着做…',
     inspector: null, allPanes: () => [], confirmAgents() {}, scheduleExpiry() {}, updateBadge() {}, bus: { emit() {} },

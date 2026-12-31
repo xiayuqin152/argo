@@ -33,7 +33,7 @@ async function agentsFixture() {
   let agentResponder = async (_hostID, _wsID, _opts) => ({ notModified: false, etag: '', data: [] });
 
   const context = vm.createContext({
-    console,
+    console, AbortController,
     navigator: { platform: 'Linux', userAgent: 'Node' },
     window: { loomNative: { hostID: A }, addEventListener() {} },
     document: { visibilityState: 'visible', hidden: false, hasFocus: () => true, addEventListener() {} },

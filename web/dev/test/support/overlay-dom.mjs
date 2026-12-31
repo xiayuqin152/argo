@@ -141,5 +141,5 @@ export function createDOM() {
     }
     return { visibility: 'visible' };
   }
-  return { document, window, Node, dispatch, storage, getComputedStyle };
+  return { document, window, Node, dispatch, storage, getComputedStyle, AbortController };
 }

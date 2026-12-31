@@ -55,7 +55,7 @@ try {
       if (url.pathname === '/api/usage/summary') {
         counts.usage++;
         usageURLs.push(event.request.url);
-        payload = { days: 7, scanning: true };
+        payload = { days: Number(url.searchParams.get('days')), scanning: true };
       } else if (url.pathname === '/api/tasks/task-hidden/transcript') {
         counts.transcript++;
         payload = { generation: 1, next: 0, text: '', status: 'running', ended: false };
@@ -124,7 +124,11 @@ try {
     throw new Error(`等待超时：${what}（计数：${JSON.stringify(counts)}）`);
   };
   await waitCounts(initial.usage + 2, initial.transcript + 2, '两个轮询周期');
-  ok(new URL(usageURLs.at(-1)).searchParams.get('refresh') === '1', 'usage 扫描周期继续带 refresh=1');
+  const progressOnly = (raw) => {
+    const params = new URL(raw).searchParams;
+    return params.get('days') === '1' && !params.has('refresh');
+  };
+  ok(usageURLs.slice(initial.usage).every(progressOnly), '状态栏轮询只读当天进度，不强制重新扫描');
 
   await ev('window.__setPollingHidden(true)');
   await sleep(250); // 让已经在途的响应完成；它不得开启新周期。
@@ -134,7 +138,7 @@ try {
 
   await ev('window.__setPollingHidden(false)');
   await waitCounts(hidden.usage + 1, hidden.transcript + 1, 'visible 后立即各补读一次', 1000);
-  ok(true, 'visible 后 usage 与 transcript 立即恢复');
+  ok(usageURLs.slice(hidden.usage).every(progressOnly), 'visible 后立即恢复，不强制重新扫描');
 
   await ev('(async () => { await __loom.term.newTerminal(); return true; })()');
   await until(`!__loom.term.visiblePane('transcript:task-hidden')`, '切到另一个终端标签');

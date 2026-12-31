@@ -4,6 +4,8 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
+import { sendQuestionReply } from '../../../js/agent-reply.js';
+import { UNKNOWN_DELIVERY_MESSAGE } from '../../../js/delivery-model.js';
 import { askChoices, askLabels } from '../../../js/ask-model.js';
 import { createImeGuard, bindImeGuard } from '../../../js/ime.js';
 import { FOCUSABLE, captureFocusTarget, findFocusTarget } from '../../../js/focus.js';
@@ -15,7 +17,7 @@ const fixtureURL = new URL('../agents-reply-draft.test.mjs', import.meta.url);
 const tests = fs.readFileSync(fixtureURL, 'utf8');
 const prelude = tests.slice(0, tests.indexOf('\ntest('))
   .replace(/^import .*;\n/gm, '').replaceAll('import.meta.url', 'fixtureURL');
-const adapter = { fs, vm, assert, URL, fixtureURL, askChoices, askLabels, createImeGuard, bindImeGuard, FOCUSABLE, captureFocusTarget, findFocusTarget, saidParts, queueMicrotask, console, AbortController };
+const adapter = { fs, vm, assert, URL, fixtureURL, askChoices, askLabels, sendQuestionReply, UNKNOWN_DELIVERY_MESSAGE, createImeGuard, bindImeGuard, FOCUSABLE, captureFocusTarget, findFocusTarget, saidParts, queueMicrotask, console, AbortController };
 vm.runInNewContext(prelude + '\nglobalThis.makeFixture = fixture;', adapter);
 const source = fs.readFileSync(new URL('../../../js/agents.js', import.meta.url), 'utf8');
 const util = fs.readFileSync(new URL('../../../js/util.js', import.meta.url), 'utf8');

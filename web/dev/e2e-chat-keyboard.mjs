@@ -53,6 +53,7 @@ function setupFixture(AgentChat, app, loadDrafts, setDraft) {
   window.fixture = {
     chat, calls, seen: () => seen,
     ask(id) { card = { run, state: 'waiting', unread: true, waitingIDs: [id], ask: { questionID: id, kind: 'question', text: 'Private free answer?', options: ['Continue', 'Pause'] } }; app.agents.set(run, card); chat.answeredQuestion = null; chat.renderQuestion(); },
+    updateOptions(options) { card.ask = { ...card.ask, options }; chat.renderQuestion(); },
     state(state) { card = { run, state }; app.agents.set(run, card); chat.renderQuestion(); },
     settleReply(ok) { const pending = pendingReply; pendingReply = null; pending[ok ? 'resolve' : 'reject'](); },
     holdRead() { pendingRead = {}; }, releaseRead(ok = true) { pendingRead[ok ? 'resolve' : 'reject'](); },
@@ -132,16 +133,21 @@ try {
     pass('free-answer Ctrl/Meta+F reach Chat; platform search opens, while composition keeps its shortcut ownership');
     for (const language of ['中文回答', '日本語回答']) {
       await free.fill(language);
-      const prevented = await free.evaluate((el, keyupFirst) => {
+      const result = await free.evaluate((el, keyupFirst) => {
         el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        el.setSelectionRange(1, 3);
         el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true }));
+        fixture.updateOptions([keyupFirst ? '再确认' : '确认', '等待']);
+        const preserved = el.isConnected && document.activeElement === el && el.selectionStart === 1 && el.selectionEnd === 3;
         el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
         if (keyupFirst) el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
         const bare = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }); el.dispatchEvent(bare);
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true })); return bare.defaultPrevented;
+        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+        return { preserved, prevented: bare.defaultPrevented, text: el.value };
       }, language === '日本語回答');
-      assert.equal(prevented, true); assert.equal(await page.evaluate(() => fixture.calls.length), 0); await frames();
+      assert.deepEqual(result, { preserved: true, prevented: true, text: language }); assert.equal(await page.evaluate(() => fixture.calls.length), 0); await frames();
     }
+    pass('live option changes preserve the composing input, focus, selection and Enter guard');
     await free.fill('keyboard answer'); await free.press('Enter');
     await page.waitForFunction(() => fixture.calls.length === 1);
     await free.press('Enter'); await free.press('Enter'); assert.equal(await page.evaluate(() => fixture.calls.length), 1);

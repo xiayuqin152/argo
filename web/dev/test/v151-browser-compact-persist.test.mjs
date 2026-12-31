@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { questionFields } from '../../js/agent-reply.js';
 
 const read = (name) => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
 const section = (source, start, end) => {
@@ -305,6 +306,7 @@ test('unmanaged plain-text endsAsking hides redundant 等你回答/去终端回�
   const agentChatSrc = read('agent-chat.js');
   const env = {
     h: makeEl,
+    questionFields,
     askLabels: (ask) => ask?.kind === 'permission' ? { title: '等你批准', go: '去终端批准' } : { title: '等你回答', go: '去终端回答' },
     askChoices: (ask) => ({ options: (ask?.options || []).map((label) => ({ label, note: '' })), note: '', step: '' }),
     UNKNOWN_DELIVERY_MESSAGE: '接收结果未知',

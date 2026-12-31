@@ -10,6 +10,7 @@ import { visiblePane, notePaneFocus, windowActive, centerOccluded } from './term
 import { renderMarkdown, renderInlineRichText, renderPersonaRelay } from './session-markdown.js';
 import { inNativeShell } from './bridge.js';
 import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
+import { questionFields, sendQuestionReply } from './agent-reply.js';
 import { askChoices, askLabels } from './ask-model.js';
 import { CAP, hasCap } from './caps.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
@@ -5121,12 +5122,6 @@ export class AgentChat {
     this.questionForm?.unbindIme?.();
     this.questionForm = null;
   }
-  // Share the displayed question and its actions with the reconnect check.
-  // Read markers and changed-file counts can update while the user types.
-  questionFields(ask) {
-    return [ask.questionID, ask.agent, ask.kind, ask.text, ask.options, ask.optionNotes, ask.optionPreviews,
-      ask.index, ask.count, ask.questions, ask.multi, ask.preview, ask.plan, ask.terminalOnly, ask.async, ask.followUp];
-  }
   renderQuestion() {
     this.syncRun();
     if (!this.canRender()) return;
@@ -5222,15 +5217,13 @@ export class AgentChat {
     }
     const answered = ask?.questionID && (ask.questionID === this.answeredQuestion || ask.questionID === this.answeredReviewID);
     const unknown = ask?.questionID && ask.questionID === this.unknownQuestion;
-    const key = JSON.stringify([this.identityKey, this.p.agent?.run, this.questionFields(ask),
+    const key = JSON.stringify([this.identityKey, this.p.agent?.run, questionFields(ask),
       answered, unknown, screenMenu, this.answeredDialog?.fingerprint]);
     if (key === this.askKey) return;
     this.askKey = key;
     const previous = this.questionForm;
-    const draft = previous && previous.questionID === ask.questionID && previous.agent === ask.agent
-      && this.sameSession(previous.context) ? previous.free.value : '';
-    this.clearQuestionForm();
-    this.cards.replaceChildren();
+    const sameQuestion = previous && previous.questionID === ask.questionID && previous.agent === ask.agent
+      && this.sameSession(previous.context);
     const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
     const labels = askLabels(ask), choices = askChoices(ask);
     if (((ask.kind === 'permission' && !ask.plan) || !this.p?.agent?.run) && screenMenu && typeof this.api?.answerTerminalDialog === 'function') {
@@ -5243,7 +5236,8 @@ export class AgentChat {
         detailText ? h('pre.chat-ask-detail', detailText) : null,
         h('p', { dataset: { askRole: 'prompt' } }, promptText));
       this.appendScreenDialogButtons(block, screenMenu, canEsc, '去终端查看', ask);
-      this.cards.append(block);
+      this.clearQuestionForm();
+      this.cards.replaceChildren(block);
       return;
     }
     const promptRich = (txt, interactive = true) => (
@@ -5251,7 +5245,7 @@ export class AgentChat {
         ? renderInlineRichText(txt, interactive ? this.markdownBaseOpts() : { interactive: false })
         : [txt]
     );
-    const block = h('div.chat-question',
+    let block = h('div.chat-question',
       h('b', labels.title, choices.step ? h('span.chat-ask-step', choices.step) : null),
       h('p', { dataset: { askRole: 'prompt' } }, ...promptRich(ask.text || '问题内容见终端', true)));
     const run = this.p.agent?.run;
@@ -5294,8 +5288,11 @@ export class AgentChat {
     if (run && ask.questionID && !choices.note && !answered && !unknown) {
       const context = this.sessionContext();
       const buttons = [];
-      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…', dataset: { askRole: 'input', questionId: ask.questionID } });
-      if (draft) free.value = draft;
+      const keepInput = sameQuestion && previous.free.isConnected && !choices.optionsOnly;
+      if (!keepInput) this.clearQuestionForm();
+      const free = keepInput ? previous.free
+        : h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…', dataset: { askRole: 'input', questionId: ask.questionID } });
+      if (sameQuestion && !keepInput && !choices.optionsOnly) free.value = previous.free.value;
       const form = this.questionForm = {
         context, questionID: ask.questionID, agent: ask.agent, free,
         setBusy(busy) {
@@ -5329,19 +5326,31 @@ export class AgentChat {
         }
       });
       if (optsContainer) block.append(optsContainer);
-      const reviewConfirmOnly = choices.options.length === 1 && choices.options[0].label === '提交答案';
-      if (!reviewConfirmOnly) {
-        const reply = h('button.btn.sm', { type: 'button', dataset: { askRole: 'reply' }, onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
+      if (!choices.optionsOnly) {
+        const reply = form.reply = h('button.btn.sm', { type: 'button', dataset: { askRole: 'reply' }, onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
         buttons.push(reply);
-        const ime = createImeGuard(); form.unbindIme = bindImeGuard(free, ime);
-        free.addEventListener('keydown', (e) => {
-          if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
-          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); reply.click(); }
-        });
-        block.append(free, reply);
+        if (keepInput) {
+          // Detaching a composing input terminates the native IME. Replace
+          // its siblings in place, including every old option handler.
+          const mounted = free.parentNode;
+          for (const child of [...mounted.childNodes]) if (child !== free) child.remove();
+          mounted.prepend(...block.childNodes);
+          block = mounted;
+          form.unbindIme = previous.unbindIme;
+        } else {
+          const ime = createImeGuard();
+          form.unbindIme = bindImeGuard(free, ime);
+          free.addEventListener('keydown', (e) => {
+            if (this.questionForm?.free !== free) return;
+            if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); this.questionForm.reply.click(); }
+          });
+          block.append(free);
+        }
+        block.append(reply);
       }
       if (this.pendingQuestionReply) form.setBusy(true);
-    }
+    } else this.clearQuestionForm();
     if (ask.kind === 'permission' && this.dialogProbeKey) {
       block.append(h('p', { dataset: { askRole: 'note' } }, retryDialog ? '暂时没读到 Claude 的确认选项' : '正在读取 Claude 的确认选项…'));
       if (retryDialog) block.append(retryDialog);
@@ -5372,7 +5381,7 @@ export class AgentChat {
     if (!(ask.async || ask.followUp) || choices.note || !run || !ask.questionID) {
       block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, labels.go));
     }
-    this.cards.append(block);
+    if (block.parentNode !== this.cards) this.cards.replaceChildren(block);
   }
   async resumeErroredRun(card) {
     const run = this.p?.agent?.run || '';
@@ -5559,7 +5568,7 @@ export class AgentChat {
   async replyToQuestion(ask, text, fromComposer = false) {
     const context = this.sessionContext();
     const { run } = context;
-    const { questionID, agent = '', followUp = false } = ask;
+    const { questionID, agent = '' } = ask;
     if (!run || !questionID || !text?.trim() || this.pendingQuestionReply) return;
     const current = (id = questionID) => {
       if (!this.sameSession(context)) return null;
@@ -5567,28 +5576,16 @@ export class AgentChat {
       return card?.state === 'waiting' && card.ask?.questionID === id && (card.ask.agent || '') === agent ? card.ask : null;
     };
     if (!current()) return;
-    const target = JSON.stringify(this.questionFields(ask));
     const pending = this.pendingQuestionReply = { fromComposer, edited: false };
     const original = fromComposer ? this.input.value : '';
     this.questionForm?.setBusy(true);
     this.updateComposer();
-    let dispatched = false;
     try {
-      const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent, questionID, text, ...(followUp ? { followUp: true } : {}) }, {
-        attempt: newAttemptID(),
-        waitLink: LINK_WAIT_MS,
-        onDispatch: () => {
-          const live = current();
-          if (this.pendingQuestionReply !== pending || !live || live.terminalOnly || activeHostID() !== context.hostID
-            || JSON.stringify(this.questionFields(live)) !== target) {
-            throw Object.assign(new Error('问题已变化或已切换会话，没有发送'), { notSent: true });
-          }
-          dispatched = true;
-        },
+      const receipt = await sendQuestionReply(this.api, { run, terminal: this.p.id, ask, text }, {
+        attempt: newAttemptID(), waitLink: LINK_WAIT_MS,
+        currentAsk: () => this.pendingQuestionReply === pending && activeHostID() === context.hostID ? current() : null,
       });
-      dispatched = true;
       if (this.pendingQuestionReply !== pending || !this.sameSession(context)) return;
-      if (receipt?.status !== 'sent' || receipt.id !== questionID) throw new Error('回复状态未知，请到终端查看');
       // The next question can arrive before the HTTP receipt. Clear only
       // the submitted draft, including when it is no longer on the same step.
       if (fromComposer && !pending.edited && !this.ime?.composing && this.input.value === original) {
@@ -5601,14 +5598,13 @@ export class AgentChat {
       if (!current() && !(receipt.submittedID && current(receipt.submittedID))) return;
       this.answeredQuestion = questionID;
       this.answeredReviewID = receipt.submittedID || null;
-      questionAnswered(run, questionID, context.hostID);
-      if (receipt.submittedID) questionAnswered(run, receipt.submittedID, context.hostID);
+      questionAnswered(run, receipt, context.hostID);
       if (fromComposer && !pending.edited) this.notice.textContent = '已回复问题 · 等待 Agent 更新';
       this.renderQuestion();
     } catch (e) {
       if (this.pendingQuestionReply !== pending || !current()) return;
       if (e?.status === 409) bus.emit('agents-changed');
-      if (e?.notSent || (!dispatched && !e?.mayHaveBeenDelivered)) {
+      if (e?.notSent || !e?.mayHaveBeenDelivered) {
         this.notice.textContent = `回答未发送：${e.message}`;
       } else {
         this.unknownQuestion = questionID;

@@ -19,6 +19,11 @@ export function askChoices(ask) {
     if (previews[i]) opt.preview = previews[i];
     return opt;
   });
+  // Claude has no free-text row on previews or its final review.
+  // Multi-question IDs use #0…#(count-1) for items (first suffix
+  // omitted) and #count for review. Option labels are user content.
+  const review = ask.count > 1 && ask.questionID?.endsWith('#' + ask.count);
+  if (options.length && (ask.preview || review)) return { options, note: '', step, optionsOnly: true };
   return { options, note: '', step };
 }
 

@@ -326,6 +326,7 @@ REAL_SCRIPTS=(
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs
   e2e-chat-claude-dialog.mjs
+  e2e-chat-codex-async.mjs
   e2e-simulator.mjs
   e2e-dependencies.mjs
   e2e-term-qol.mjs
@@ -661,8 +662,8 @@ run_script() {
   if [[ "$name" == "e2e-browser-agent-engines.mjs" ]]; then
     if ((WEBKIT)); then extra=(--engine both); else extra=(--engine chromium); fi
   fi
-  # Session Vault uses the requested engine; --webkit checks both.
-  if [[ "$name" == "e2e-session-vault.mjs" ]] && ! ((WEBKIT)); then extra=(--engine chromium); fi
+  # Session Vault and Agent approvals default to both engines. Only --webkit needs both here.
+  if [[ "$name" == "e2e-session-vault.mjs" || "$name" == "e2e-agent-approvals.mjs" ]] && ! ((WEBKIT)); then extra=(--engine chromium); fi
   # A hand-started CLI is an Agent target in the multi-send, quote, conflict and drop menus: both engines.
   if [[ "$name" == "e2e-manual-targets.mjs" ]] && ((WEBKIT)); then extra=(--engine both); fi
   # The checkpoint image comparison runs Chromium by default; --webkit drives
@@ -786,7 +787,8 @@ run_script() {
 if ((JOBS > ${#SCRIPTS[@]})); then JOBS=${#SCRIPTS[@]}; fi
 host_has_headroom() {
   local idle total used
-  idle="$(LC_ALL=C top -bn1 | sed -n '3p' | awk '{ for (i=1;i<=NF;i++) if ($i == "id," || $i == "id") { print $(i-1); exit } }')"
+  # At 100% idle, top can print "ni,100.0 id" with no space after the comma.
+  idle="$(LC_ALL=C top -bn1 | awk -F '[,[:space:]]+' 'NR == 3 { for (i=2;i<=NF;i++) if ($i == "id") { print $(i-1); exit } }')"
   read -r total used < <(LC_ALL=C free -b | awk '/^Mem:/ { print $2, $3 }')
   awk -v idle="$idle" -v total="$total" -v used="$used" 'BEGIN { exit !(idle ~ /^[0-9.]+$/ && total > 0 && idle >= 15 && used <= total / 2) }'
 }

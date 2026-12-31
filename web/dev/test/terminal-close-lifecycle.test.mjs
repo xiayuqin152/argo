@@ -194,6 +194,20 @@ test('shared close keeps source history and leaves the destination workspace lay
   assert.equal(f.original[0].disposed, 1);
 });
 
+test('a late tab close refreshes the original host even when the new host reuses both IDs', async () => {
+  const f = closeFixture();
+  f.original[0].info.agent = { run: 'source-run', engine: 'codex' };
+  const closing = f.close('terminal:a');
+  f.enter('host-b', 'ws-a');
+  const [other] = f.split(['a']);
+  f.requests[0].resolve();
+  await closing;
+  assert.equal(other.disposed, 0);
+  assert.deepEqual(f.events.filter(e => e.name === 'remote-terminal-closed'), [{
+    name: 'remote-terminal-closed', hostID: 'host-a', wsID: 'ws-a', terminalId: 'a', run: 'source-run',
+  }]);
+});
+
 test('A to B to A shares the old instance and removes it once from the restored layout', async () => {
   const f = closeFixture(), first = f.close('terminal:a');
   f.enter('host-a', 'ws-b'); f.split(['keep']); f.enter('host-a', 'ws-a');
@@ -288,4 +302,23 @@ test('visible and Agent panes still suppress command completion notices', async 
     const f = completionFixture(t, 'host-a', options);
     assert.deepEqual(f.posts, []); assert.equal(f.p.cmdNews, undefined);
   });
+});
+
+for (const host of ['host-a', 'host-b']) test('a floating close targets the original workspace after a switch to ' + host, async () => {
+  const f = closeFixture(), pane = f.original[0];
+  f.env.hostFocused = id => f.env.activeHostID() === id;
+  f.env.visited = new HostScopedMap(f.env.activeHostID);
+  pane.ws = 'ws-a';
+  pane.info.agent = { run: 'source-run', engine: 'codex' };
+  const closing = f.env.closeFloatingPane(pane);
+  f.enter(host, 'ws-b');
+  const [other] = f.split(['keep']);
+  f.requests[0].resolve();
+  await closing;
+  assert.equal(other.disposed, 0);
+  assert.equal(f.records('ws-a', 'host-a').length, 1);
+  assert.equal(f.events.some(e => e.name === 'agents-changed'), false);
+  assert.deepEqual(f.events.filter(e => e.name === 'remote-terminal-closed'), [{
+    name: 'remote-terminal-closed', hostID: 'host-a', wsID: 'ws-a', terminalId: 'a', run: 'source-run',
+  }]);
 });

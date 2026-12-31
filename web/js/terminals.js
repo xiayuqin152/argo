@@ -8062,6 +8062,7 @@ async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emp
     // touch the new place's layout or terminal map.
     p.dispose({ closed: true });
     forgetTerminal(p.id, p.hostID);
+    if (closedRec) bus.emit('remote-terminal-closed', { hostID: p.hostID, wsID: closedWs, terminalId: p.id, run: closedRec.run });
     return !!closedRec;
   }
   if (panes.get(key) !== p) return !!closedRec; // a concurrent close already updated the page
@@ -8117,12 +8118,8 @@ async function closeFloatingPane(p) {
       } else {
         p.dispose({ closed: true });
         forgetTerminal(p.id, hostID);
-        if (hostFocused(hostID)) {
-          bus.emit('agents-changed');
-          bus.emit('terminals-changed', { terminalListChanged: true });
-        } else {
-          bus.emit('remote-terminal-closed', { hostID, wsID: closedWs, terminalId: p.id, run: a?.run || '' });
-        }
+        bus.emit('remote-terminal-closed', { hostID, wsID: closedWs, terminalId: p.id, run: closedRec.run });
+        if (hostFocused(hostID)) bus.emit('terminals-changed', { terminalListChanged: false });
       }
       return true;
     })().finally(() => closingPanes.delete(p));

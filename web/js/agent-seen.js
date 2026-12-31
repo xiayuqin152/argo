@@ -18,9 +18,17 @@ function copies(run, hostID, card) {
   return found;
 }
 
-export function questionAnswered(run, questionID, hostID) {
-  waitingSeenReceipt(hostID, [questionID])(true);
-  for (const a of copies(run, hostID)) acknowledgeWaiting(a, [questionID]);
+// A single reply can also submit Claude's review. Reconcile both IDs
+// before notifying the UI so it never observes a half-applied receipt.
+export function questionAnswered(run, { id, submittedID }, hostID) {
+  const ids = submittedID ? [id, submittedID] : [id];
+  waitingSeenReceipt(hostID, ids)(true);
+  for (const a of copies(run, hostID)) acknowledgeWaiting(a, ids);
+  bus.emit('agent-seen', { run, hostID, waitingIDs: ids, state: 'waiting' });
+  if (hostID !== activeHostID()) {
+    bus.emit('agents-host', { hostID });
+    return;
+  }
   bus.emit('agents');
   bus.emit('agents-changed');
 }

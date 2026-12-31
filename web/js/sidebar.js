@@ -15,7 +15,7 @@ import { inNativeShell } from './bridge.js';
 import { activeSlot, storageSlot } from './host-storage.js';
 import { buildTree, rootKey, allContexts, searchContexts, focusPaths, focusFilter as treeFocus, contextDetail, repoHintFolders, repoHintText, directoryRows, switcherContexts, switcherKey, CTX_MRU_KEY } from './contexts.js';
 import { modal, pickFolder, contextMenu, confirmDialog, toast, promptDialog, toastError } from './ui.js';
-import { agentsByContext, renameAgentDialog, syncBackgroundHostAgents } from './agents.js';
+import { agentsByContext, queueAgentEvent, renameAgentDialog, syncBackgroundHostAgents } from './agents.js';
 import { writeClipboard } from './clipboard.js';
 import { openPlan } from './agentplan.js';
 import { showError } from './error-detail.js';
@@ -190,9 +190,8 @@ let navSeq = 0;
 // Every workspace's terminals, used only to render Agent rows. The active
 // workspace's terminal lifecycle stays owned by terminals.js.
 const agentTerminalCache = new HostScopedMap(); // 'all' -> every workspace's terminals, per host
-let terminalMissed = false;
-let terminalSeq = 0;
-let terminalRead = null;
+const terminalMissed = new Set(); // hosts changed while this window was hidden
+const terminalReads = new Map(); // host -> one read loop, across focus changes
 bus.on('terminal-will-focus', () => { navSeq++; });
 bus.on('terminal-focus', () => { navSeq++; pickedAgent = null; });
 bus.on('workspace', () => { pickedAgent = null; });
@@ -568,7 +567,9 @@ export function initSidebar(node, hk) {
   bus.on('workspace-updated', hints);
   bus.on('hosts-removed', ids => {
     for (const id of ids) {
-      bgTerminalReads.delete(id);
+      terminalReads.get(id)?.controller.abort();
+      terminalReads.delete(id);
+      terminalMissed.delete(id);
       repoHints.bound(id).clear();
       agentTerminalCache.bound(id).clear();
       seenRows.bound(id).clear();
@@ -718,7 +719,8 @@ export function initSidebar(node, hk) {
     if (manualTimer !== null) clearInterval(manualTimer);
     manualTimer = null;
     if (document.hidden) return;
-    if (terminalMissed || agentTerminals().some((t) => t.alive && !t.agent && t.unmanaged?.engine)) refreshAgentTerminals();
+    if (agentTerminals().some((t) => t.alive && !t.agent && t.unmanaged?.engine)) refreshAgentTerminals();
+    for (const id of terminalMissed) void readHostTerminals(id);
     manualTimer = setInterval(refreshManual, 1000);
   };
   document.addEventListener('visibilitychange', observeVisibility);
@@ -731,8 +733,17 @@ export function initSidebar(node, hk) {
   bus.on('hosts', () => hydrateBackgroundHosts());
   bus.on('host', () => hydrateBackgroundHosts());
   bus.on('hosts-catalog', (hostID) => hydrateBackgroundHosts(typeof hostID === 'string' ? hostID : null));
-  bus.on('remote-terminal-closed', ({ hostID } = {}) => {
-    if (hostID && !hostFocused(hostID)) void refreshBackgroundHostTerminals(hostID);
+  bus.on('terminal-closed', ({ hostID }) => {
+    // The normal pane refresh is debounced. A pre-close snapshot must
+    // not be displayed in the meantime, even if focus moves again.
+    if (terminalReads.has(hostID)) void readHostTerminals(hostID, { afterClose: true });
+  });
+  bus.on('remote-terminal-closed', ({ hostID, wsID, run } = {}) => {
+    if (!hostID) return;
+    void readHostTerminals(hostID, { afterClose: true });
+    // Managed rows are also present in the originating workspace summary.
+    // A plain shell close needs only the terminal list.
+    if (wsID && run) queueAgentEvent(hostID, wsID, { run });
   });
   initBgTasks();
 }
@@ -749,56 +760,16 @@ export function focusTree() {
 }
 export function setLoadError(message, retry = null, { silent = false } = {}) { loadError = message ? { message, retry } : null; if (!silent) render(); }
 
-const bgTerminalReads = new Map(); // hostID -> { pending, promise }
-async function refreshBackgroundHostTerminals(hostID) {
-  if (!hostID || hostFocused(hostID) || document.hidden) return;
-  if (!hostViews().some((v) => v.id === hostID && v.online)) return;
-  const existing = bgTerminalReads.get(hostID);
-  if (existing) { existing.pending = true; return existing.promise; }
-  const read = { pending: false };
-  bgTerminalReads.set(hostID, read);
-  read.promise = (async () => {
-    do {
-      read.pending = false;
-      try {
-        const cache = agentTerminalCache.bound(hostID);
-        const prev = cache.get('all');
-        const sentEtag = prev?._etag || '';
-        const startedAt = Date.now();
-        const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: sentEtag } });
-        if (bgTerminalReads.get(hostID) !== read) return;
-        if (res?.notModified) {
-          if (sentEtag && prev && prev._etag !== sentEtag) { read.pending = true; continue; }
-          if (res.etag && prev && prev._etag !== res.etag) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
-          continue;
-        }
-        const list = res && 'notModified' in res ? res.data : res;
-        if (!Array.isArray(list)) return;
-        const observed = stampHost(list, hostID);
-        if (res?.etag) Object.defineProperty(observed, '_etag', { value: res.etag, configurable: true });
-        const nextJson = JSON.stringify(observed);
-        const prevJson = prev?._json ?? JSON.stringify(prev);
-        if (prevJson === nextJson) {
-          if (res?.etag && prev) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
-          if (prev && !prev._json) Object.defineProperty(prev, '_json', { value: nextJson, configurable: true });
-          continue;
-        }
-        Object.defineProperty(observed, '_json', { value: nextJson, configurable: true });
-        Object.defineProperty(observed, '_startedAt', { value: startedAt, configurable: true });
-        cache.set('all', observed);
-        bus.emit('agent-terminals', observed, hostID);
-        if (treeEl) renderSoon();
-      } catch { /* retried on next catalog/periodic tick */ }
-    } while (read.pending && bgTerminalReads.get(hostID) === read && !document.hidden && !hostFocused(hostID));
-  })();
-  try { await read.promise; } finally { if (bgTerminalReads.get(hostID) === read) bgTerminalReads.delete(hostID); }
+function refreshBackgroundHostTerminals(hostID) {
+  if (!hostID || hostFocused(hostID)) return;
+  return readHostTerminals(hostID);
 }
 function hydrateBackgroundHosts(targetHostID = null) {
   if (document.hidden) return;
   for (const v of hostViews()) {
     if (!v.online || v.id === activeHostID()) continue;
     if (targetHostID && v.id !== targetHostID) continue;
-    if (!agentTerminalCache.bound(v.id).has('all')) void refreshBackgroundHostTerminals(v.id);
+    if (!agentTerminalCache.bound(v.id).has('all') && !terminalReads.has(v.id)) void refreshBackgroundHostTerminals(v.id);
     if (typeof syncBackgroundHostAgents === 'function') void syncBackgroundHostAgents(v.id);
   }
 }
@@ -807,53 +778,75 @@ function hydrateBackgroundHosts(targetHostID = null) {
 // managed agent metadata and recognised unmanaged CLIs. A failed read keeps
 // the previous rows instead of inventing an empty workspace.
 export async function refreshAgentTerminals() {
-  if (document.hidden) { terminalMissed = true; return; }
-  terminalMissed = false;
-  const hostID = activeHostID();
-  // An event arriving during a GET must cause one read after it finishes.
-  // Otherwise HTTP in-flight dedupe gives the newest event an old snapshot.
-  if (terminalRead?.hostID === hostID) { terminalRead.pending = true; return terminalRead.promise; }
-  const my = ++terminalSeq, read = { hostID, pending: false };
-  terminalRead = read;
-  read.promise = (async () => {
+  return readHostTerminals(activeHostID());
+}
+
+// Both views share the same /terminals cache. A close or a focus change
+// during a GET needs one read started after that GET, not a second consumer
+// of the HTTP layer's in-flight promise.
+function readHostTerminals(hostID, { afterClose = false } = {}) {
+  const current = terminalReads.get(hostID);
+  if (current) {
+    current.pending = true;
+    if (afterClose) current.obsolete = true;
+    return current.promise;
+  }
+  if (document.hidden) { terminalMissed.add(hostID); return; }
+  terminalMissed.delete(hostID);
+  const read = { controller: new AbortController(), pending: false, obsolete: false };
+  terminalReads.set(hostID, read);
+  read.promise = loadHostTerminals(hostID, read);
+  return read.promise;
+}
+
+async function loadHostTerminals(hostID, read) {
+  const { signal } = read.controller;
+  try {
     do {
-      read.pending = false;
+      read.pending = read.obsolete = false;
+      const focused = hostFocused(hostID);
+      if (!focused && !hostViews().some(v => v.id === hostID && v.online)) return;
+      const cache = agentTerminalCache.bound(hostID);
+      const prev = cache.get('all');
+      const sentEtag = prev?._etag || '';
+      const prevJson = prev?._json ?? JSON.stringify(prev);
+      const startedAt = Date.now();
+      let res;
       try {
-        const cache = agentTerminalCache.bound(hostID);
-        const prev = cache.get('all');
-        const sentEtag = prev?._etag || '';
-        const startedAt = Date.now();
-        const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: sentEtag } });
-        if (my !== terminalSeq) return;
-        if (res?.notModified) {
-          if (sentEtag && prev && prev._etag !== sentEtag) {
-            read.pending = true;
-            continue;
-          }
-          if (res.etag && prev && prev._etag !== res.etag) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
-          continue;
-        }
-        const list = res && 'notModified' in res ? res.data : res;
-        if (!Array.isArray(list)) return;
-        const observed = stampHost(list, hostID);
-        if (res?.etag) Object.defineProperty(observed, '_etag', { value: res.etag, configurable: true });
-        const nextJson = JSON.stringify(observed);
-        const prevJson = prev?._json ?? JSON.stringify(prev);
-        if (prevJson === nextJson) {
-          if (res?.etag && prev) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
-          if (prev && !prev._json) Object.defineProperty(prev, '_json', { value: nextJson, configurable: true });
-          continue;
-        }
-        Object.defineProperty(observed, '_json', { value: nextJson, configurable: true });
-        Object.defineProperty(observed, '_startedAt', { value: startedAt, configurable: true });
-        cache.set('all', observed);
-        bus.emit('agent-terminals', observed, hostID);
-        if (hostFocused(hostID) && treeEl) renderSoon();
-      } catch { /* the next agents/terminals/bus tick retries */ }
-    } while (read.pending && my === terminalSeq && !document.hidden);
-    if (read.pending && my === terminalSeq && document.hidden) terminalMissed = true;
-  })();
-  try { await read.promise; } finally { if (terminalRead === read) terminalRead = null; }
+        res = await apiFor(hostID).allTerminals({ quiet: true, signal, conditional: { etag: sentEtag } });
+      } catch { continue; } // Keep the last snapshot until a lifecycle event or the next tick.
+      if (signal.aborted) return;
+      if (read.obsolete || (read.pending && focused !== hostFocused(hostID))) continue;
+      // Local edits during a read invalidate the old representation even
+      // when a 200 response was already on its way before the edit.
+      if ((sentEtag && prev._etag !== sentEtag) || (prev && !prev._json && JSON.stringify(prev) !== prevJson)) {
+        read.pending = true;
+        continue;
+      }
+      if (res?.notModified) {
+        if (res.etag && prev && prev._etag !== res.etag) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+        continue;
+      }
+      const list = res && 'notModified' in res ? res.data : res;
+      if (!Array.isArray(list)) return;
+      const observed = stampHost(list, hostID);
+      if (res?.etag) Object.defineProperty(observed, '_etag', { value: res.etag, configurable: true });
+      const nextJson = JSON.stringify(observed);
+      if (prevJson === nextJson) {
+        if (res?.etag && prev) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+        if (prev && !prev._json) Object.defineProperty(prev, '_json', { value: nextJson, configurable: true });
+        continue;
+      }
+      Object.defineProperty(observed, '_json', { value: nextJson, configurable: true });
+      Object.defineProperty(observed, '_startedAt', { value: startedAt, configurable: true });
+      cache.set('all', observed);
+      bus.emit('agent-terminals', observed, hostID);
+      if (treeEl) renderSoon();
+    } while (read.pending && !signal.aborted && !document.hidden);
+    if (read.pending && !signal.aborted && document.hidden) terminalMissed.add(hostID);
+  } finally {
+    if (terminalReads.get(hostID) === read) terminalReads.delete(hostID);
+  }
 }
 
 export function currentTree(ws = app.ws, { query = '', includeRetired = false, focus = true } = {}) {
@@ -944,9 +937,9 @@ export async function retireIdleAgents() {
   const chosen = list.filter((_, i) => boxes[i].checked);
   if (!chosen.length) return false;
   const r = await retireConfirmed(chosen, { current: (run) => liveCard(run, byWs), close: (id) => hostApi.deleteTerminal(id) });
-  if (hostFocused(hostID)) {
-    refreshAgentTerminals();
-    bus.emit('agents-changed');
+  if (r.closed.length) {
+    void readHostTerminals(hostID, { afterClose: true });
+    for (const { ws, run } of r.closed) queueAgentEvent(hostID, ws, { run });
   }
   const parts = [`已退役 ${r.closed.length} 个`, r.skipped.length && `${r.skipped.length} 个已不再空闲，未关闭`, r.failed.length && `${r.failed.length} 个关闭失败：${r.failed[0].error}`].filter(Boolean);
   toast(parts.join('；'), r.failed.length ? 'err' : r.skipped.length ? 'warn' : undefined);
@@ -2117,8 +2110,8 @@ export async function closeAgentTerminal(ws, item, title) {
   if (!(await confirmDialog(q, body, { ok, danger: true, navigationIntent: intent }))) return;
   try { await hostApi.deleteTerminal(item.terminalId); }
   catch (e) { if (e.status !== 404) { if (hostFocused(origin.hostID)) toastError('关闭失败：', e); return; } }
-  if (hostFocused(hostID)) {
-    refreshAgentTerminals();
+  if (hostFocused(hostID) && ws.id === app.wsId) {
+    void readHostTerminals(hostID, { afterClose: true });
     bus.emit('agents-changed');
   } else {
     bus.emit('remote-terminal-closed', { hostID, wsID: ws.id, terminalId: item.terminalId, run: item.run || '' });

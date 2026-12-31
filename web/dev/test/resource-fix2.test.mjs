@@ -192,6 +192,23 @@ if(process.argv[2]==='--watch'&&JSON.parse(read(require('node:path').join(proces
   assert.equal(fs.existsSync(f.dir),false);
 });
 
+test('the suite admits a fully idle host when top prints ni,100.0 id without a space', { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  const probe = path.join(f.dir, 'idle.mjs');
+  fs.writeFileSync(probe, '');
+  fs.writeFileSync(path.join(f.dir, 'top'), `#!/bin/sh
+echo top
+echo Tasks
+echo '%Cpu(s):  0.0 us,  0.0 sy,  0.0 ni,100.0 id,  0.0 wa'
+`, { mode: 0o700 });
+  fs.writeFileSync(path.join(f.dir, 'free'), "#!/bin/sh\necho 'Mem: 1000 500 500'\n", { mode: 0o700 });
+  const c = f.start(['bash', path.join(dev, 'run-e2e.sh'), '--loomd', f.binary, '-j1', probe], { PATH: f.dir + ':' + f.env.PATH });
+  await until(() => /waiting for CPU idle|PASS=/.test(c.output()), 'headroom check did not finish');
+  assert.doesNotMatch(c.output(), /waiting for CPU idle/);
+  assert.equal((await c.wait).code, 0, c.output());
+  assert.match(c.output(), /PASS=1 FAIL=0/);
+});
+
 test('suite KILL reclaims the unpublished HOME and releases the port lease',{timeout:60000},async t=>{
   const f=fixture(t),ready=path.join(f.dir,'window.json');
   // Hold the actual binary-copy operation, after HOME exists and before controller startup.

@@ -37,3 +37,11 @@ test('a permission request is titled 等你批准 and sends you to the terminal 
   assert.deepEqual(askLabels({ kind: 'permission', plan: 'toolu_p1' }), { title: '等你批准', go: '去终端批准' });
   assert.deepEqual(askLabels({ kind: 'question', terminalOnly: '请在终端里回答' }), { title: '等你回答', go: '去终端回答' });
 });
+
+test('only preview and review steps require an option, independent of translated labels', () => {
+  const normal = { kind: 'question', questionID: 'id#1', count: 2, index: 1, options: ['提交答案'] };
+  assert.equal(!!askChoices(normal).optionsOnly, false);
+  assert.equal(askChoices({ ...normal, questionID: 'id#2', options: ['Submit'] }).optionsOnly, true);
+  assert.equal(askChoices({ kind: 'question', questionID: 'q', preview: true, options: ['A', 'B'] }).optionsOnly, true);
+  assert.equal(!!askChoices({ ...normal, terminalOnly: '终端' }).optionsOnly, false);
+});

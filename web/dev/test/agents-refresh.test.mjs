@@ -18,7 +18,7 @@ function harness() {
   // Member selection reads focus and containment even when render is observed.
   const { document } = combinationFixture();
   const requests = [], publications = [], notices = [], followed = [], confirms = [], leafWrites = [], timers = new Map();
-  const state = { hostID: 'a' };
+  const state = { hostID: 'a' }, listeners = new Map();
   const app = {
     wsId: 'w1', workspaces: [{ id: 'w1' }, { id: 'w2' }], ui: { follow: {} },
     agentsByWs: new HostScopedMap(() => state.hostID), agents: new HostScopedMap(() => state.hostID),
@@ -29,18 +29,21 @@ function harness() {
     hostFocused: (hostID) => state.hostID === hostID, catalogOf: (hostID) => catalogs.get(hostID),
     stampHost: (rows, hostID) => rows.map((row) => ({ ...row, hostID })), keepUnread: (rows) => rows,
     noteAutoResume() {}, confirmAgents: (wsId) => confirms.push(wsId), autoLimitNotified: { bound: () => new Map() },
-    updateBadge() {}, scheduleExpiry() {}, startClock() {}, feed: null,
+    updateBadge() {}, scheduleExpiry() {}, startClock() {}, feed: null, feedHost: null,
+    followSeen: new HostScopedMap(), followSynced: new HostScopedMap(), followLoading: new HostScopedMap(), modelDrafts: new HostScopedMap(),
     inspector: { onAgents: (runs) => notices.push(runs === undefined ? null : [...runs]) },
     loadFollowDetail: (run) => followed.push(run),
-    bus: { emit: (event, payload) => publications.push({ event, payload, rows: clone([...app.agentsByWs.bound(payload?.hostID || state.hostID).entries()]) }) },
+    bus: { on: (name, fn) => listeners.set(name, fn), emit: (event, payload) => publications.push({ event, payload, rows: clone([...app.agentsByWs.bound(payload?.hostID || state.hostID).entries()]) }) },
     setTimeout(fn) { const id = timers.size + 1; timers.set(id, fn); return id; }, clearTimeout: (id) => timers.delete(id),
   });
   vm.runInContext(apiSource.slice(apiSource.indexOf('const inflightReads'), apiSource.indexOf('// One GET attempt')) + '\nthis.dedupeRead=dedupeRead;', context);
-  function request(hostID, type, run, id, fallback) {
-    return context.dedupeRead(JSON.stringify([hostID, type, run, id]), () => {
+  function request(hostID, type, run, id, fallback, signal) {
+    const send = () => {
       if (fallback !== undefined) { requests.push({ hostID, type, run, id }); return Promise.resolve(fallback); }
-      return new Promise((resolve, reject) => requests.push({ hostID, type, run, id, resolve, reject }));
-    });
+      return new Promise((resolve, reject) => requests.push({ hostID, type, run, id, resolve, reject, ...(signal && { signal }) }));
+    };
+    // api.request does not share a GET with a caller-supplied AbortSignal.
+    return signal ? send() : context.dedupeRead(JSON.stringify([hostID, type, run, id]), send);
   }
   const detail = { id: 'lead', members: Array.from({ length: 20 }, (_, i) => ({ id: `m${i}` })) };
   const service = { detail, detailError: null, holdDetail: false, holdArtifacts: false };
@@ -56,7 +59,7 @@ function harness() {
       const key = `${hostID}:${wsID}`;
       const sent = opts?.conditional?.etag || '';
       agentValidators.push(sent);
-      return request(hostID, 'agents', wsID).then((data) => {
+      return request(hostID, 'agents', wsID, undefined, undefined, opts?.signal).then((data) => {
         if ((agent304.has(key) && sent) || agentForce304.has(key)) return { notModified: true, etag: sent || `etag-${key}-forced`, data: null };
         return { notModified: false, etag: `etag-${key}-${agentValidators.length}`, data };
       });
@@ -97,7 +100,7 @@ function harness() {
     document.body.append(p.body);
     return { p, draws };
   }
-  return { app, state, catalogs, context, requests, publications, notices, followed, confirms, leafWrites, timers, service, pane, refresh: context.refresh, queue: context.queue, invalidate: context.invalidate, clearHost: context.clearHost, agent304, agentForce304, agentValidators };
+  return { app, state, catalogs, context, listeners, requests, publications, notices, followed, confirms, leafWrites, timers, service, pane, refresh: context.refresh, queue: context.queue, invalidate: context.invalidate, clearHost: context.clearHost, agent304, agentForce304, agentValidators };
 }
 
 async function selectedPane(h, id = 'm1') {
@@ -729,4 +732,112 @@ test('durationNode ticks with null siblings without re-sorting', async () => {
   node._tick(Date.now() + 60e3);
   assert.equal(calls.length, 2);
   assert.equal(calls[1], null, '1s tick callback passes null siblings');
+});
+
+
+for (const batch of [false, true]) test('re-pairing a host owns a fresh ' + (batch ? 'summary' : 'workspace') + ' read', async () => {
+  const h = harness();
+  const read = host => batch ? h.context.refreshAllWorkspaces(['w1'], host) : h.refresh('w1', undefined, host);
+  const first = read('b'), local = read('a');
+  h.context.closeHost('b');
+  h.listeners.get('hosts')([{ id: 'a' }, { id: 'b' }]);
+  const latest = read('b');
+  assert.equal(h.requests.length, 3, 'a new pairing must not join the old HTTP snapshot');
+  const [old, other, fresh] = h.requests;
+  assert.equal(old.signal.aborted, true);
+  assert.equal(other.signal.aborted, false);
+  // A transport may resolve despite aborting. A late old read also must
+  // not release the new pairing's in-flight lock.
+  old.resolve([{ run: 'removed', ws: 'w1', state: 'waiting' }]);
+  await first;
+  assert.equal(h.app.agentsByWs.bound('b').size, 0);
+  const repeat = read('b');
+  assert.equal(h.requests.length, 3);
+  other.resolve([{ run: 'local', ws: 'w1' }]);
+  await local;
+  fresh.resolve([{ run: 'current', ws: 'w1' }]);
+  await tick();
+  if (!batch) {
+    assert.equal(h.requests.length, 4, 'one fresh read for the queued workspace event');
+    h.requests[3].resolve([{ run: 'current', ws: 'w1' }]);
+  } else assert.equal(h.requests.length, 3, 'catalog readers share one in-flight summary');
+  await Promise.all([latest, repeat]);
+  assert.equal(h.app.agentsByWs.bound('b').get('w1')[0].run, 'current');
+  assert.equal(h.app.agents.get('local').hostID, 'a');
+  assert.equal(h.publications.some(p => JSON.stringify(p.rows).includes('removed')), false);
+});
+
+test('a removed host cannot invalidate the new summary validator when its old read finishes last', async () => {
+  const h = harness();
+  const read = () => h.context.refreshAllWorkspaces(['w1'], 'b');
+  const first = read();
+  h.context.closeHost('b');
+  h.listeners.get('hosts')([{ id: 'b' }]);
+  const next = read();
+  assert.equal(h.requests.length, 2);
+  h.requests[1].resolve([{ run: 'new', ws: 'w1' }]);
+  await next;
+  h.requests[0].resolve([{ run: 'old', ws: 'w1' }]);
+  await first;
+  assert.equal(h.app.agentsByWs.bound('b').get('w1')[0].run, 'new');
+  const final = read();
+  assert.ok(h.agentValidators.at(-1));
+  h.requests[2].resolve([]);
+  await final;
+});
+
+for (const first of ['workspace', 'summary']) test('a repeated catalog read cannot promote a pre-event snapshot: ' + first + ' finishes first', async () => {
+  const h = harness();
+  const catalog = () => h.context.refreshAllWorkspaces(['w1', 'w2'], 'b');
+  const initial = catalog();
+  const workspace = h.refresh('w1', new Set(['r']), 'b');
+  if (first === 'workspace') {
+    h.requests[1].resolve([{ run: 'r', ws: 'w1', state: 'waiting' }]);
+    await workspace;
+  }
+  const follow = catalog();
+  h.requests[0].resolve([{ run: 'r', ws: 'w1', state: 'working' }]);
+  await initial;
+  if (first === 'summary') {
+    h.requests[1].resolve([{ run: 'r', ws: 'w1', state: 'waiting' }]);
+    await workspace;
+  }
+  h.requests[2]?.resolve([{ run: 'r', ws: 'w1', state: 'waiting' }]);
+  await follow;
+  assert.equal(h.app.agentsByWs.bound('b').get('w1')[0].state, 'waiting');
+  assert.equal(h.publications.some(p => JSON.stringify(p.rows).includes('working')), false);
+});
+
+test('disjoint catalogs opening concurrently keep their own workspace coverage', async () => {
+  const h = harness();
+  const a = h.context.refreshAllWorkspaces(['w1'], 'b');
+  const b = h.context.refreshAllWorkspaces(['w2'], 'b');
+  h.requests[0].resolve([{ run: 'first', ws: 'w1' }]);
+  h.requests[1]?.resolve([{ run: 'other', ws: 'w2' }]);
+  await Promise.all([a, b]);
+  assert.equal(h.app.agentsByWs.bound('b').get('w1')[0]?.run, 'first');
+  assert.equal(h.app.agentsByWs.bound('b').get('w2')[0]?.run, 'other');
+});
+
+for (const stale304 of [true, false]) test('an older catalog response keeps the latest validator, 304=' + stale304, async () => {
+  const h = harness();
+  const read = () => h.context.refreshAllWorkspaces(['w1'], 'b');
+  const prime = read();
+  h.requests[0].resolve([{ run: 'r', ws: 'w1', state: 'working' }]);
+  await prime;
+  const older = read();
+  h.invalidate('b', 'w1');
+  const newer = read();
+  h.requests[2].resolve([{ run: 'r', ws: 'w1', state: 'waiting' }]);
+  await newer;
+  if (stale304) h.agent304.add('b:undefined');
+  h.requests[1].resolve([{ run: 'r', ws: 'w1', state: 'working' }]);
+  await tick();
+  assert.equal(h.requests.length, 3, 'no recovery read after a superseding summary');
+  await older;
+  assert.equal(h.app.agentsByWs.bound('b').get('w1')[0].state, 'waiting');
+  const next = read();
+  assert.equal(h.agentValidators.at(-1), 'etag-b:undefined-3');
+  h.requests[3].resolve([]);
+  await next;
 });
