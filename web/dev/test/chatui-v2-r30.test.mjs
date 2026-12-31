@@ -105,7 +105,7 @@ function createChatFixture(t, { managed = true, engine = 'claude', isMac = true 
       terminalModels.push({ id, body });
       return { switched: true, model: body.model, message: `Set model to ${body.model}` };
     },
-    cancelTerminalDialog: async (id, target) => {
+    cancelTerminalDialog: async (id, { target }) => {
       cancelDialogCalls.push({ id, target });
       return cancelDialogResult;
     },
@@ -989,17 +989,17 @@ test('r30 review regressions: unbound draft handoff/carry, queued Codex /new gua
   assert.equal(cl.chat.input.value, 'my unsent multi-line prompt', 'native /status from menu preserves non-slash draft');
   assert.ok(cl.chat.inlineCardHost.querySelector('.chat-inline-card[data-card="status"]'));
 
-  // 4. Waiting question unknownQuestion prevents duplicate Enter /reply and composerReplying disables sendBtn.
+  // 4. Waiting question unknownQuestion prevents duplicate Enter /reply and pendingQuestionReply disables sendBtn.
   cl.cards.get('run-1').state = 'waiting';
   cl.cards.get('run-1').ask = { kind: 'question', questionID: 'q-unk', text: 'Proceed?', options: ['Yes', 'No'] };
   cl.chat.unknownQuestion = 'q-unk';
   cl.chat.input.value = 'Yes';
   cl.chat.updateComposer();
   assert.equal(cl.chat.currentSendDecision().enter, 'auto', 'unknownQuestion must not allow duplicate direct reply');
-  cl.chat.composerReplying = true;
+  cl.chat.pendingQuestionReply = true;
   cl.chat.updateComposer();
-  assert.equal(cl.chat.sendBtn.disabled, true, 'composerReplying disables sendBtn while replyAgent is in flight');
-  cl.chat.composerReplying = false;
+  assert.equal(cl.chat.sendBtn.disabled, true, 'pendingQuestionReply disables sendBtn while replyAgent is in flight');
+  cl.chat.pendingQuestionReply = false;
 
   // 5. Case-insensitive slash receipt clearing on post-boundary event.
   const id = { run: 'r1', engine: 'claude', session: 's1' };
@@ -1491,4 +1491,162 @@ test('Codex async questions offer options and free text in ChatUI without a term
   assert.equal(f.replies[1].body.followUp, true);
   assert.equal(f.replies[1].body.questionID, 'q-after');
   assert.equal(f.replies[1].body.text, '添加回归测试');
+});
+
+async function waitingChat(t, engine = 'codex') {
+  const f = createChatFixture(t, { engine });
+  await f.chat.load('latest');
+  const card = f.cards.get('run-1');
+  card.state = 'waiting';
+  card.ask = { kind: 'question', questionID: 'q1', text: '选哪个？', options: ['A', 'B'], async: engine === 'codex', unread: true };
+  f.chat.renderQuestion();
+  f.chat.input.value = 'A';
+  f.chat.updateComposer();
+  const receipt = Promise.withResolvers();
+  f.api.replyAgent = (run, body, opts) => {
+    f.replies.push({ run, body, opts });
+    opts.onDispatch();
+    return receipt.promise;
+  };
+  const role = name => f.chat.cards.querySelector('[data-ask-role="' + name + '"]');
+  return { ...f, card, receipt, role };
+}
+
+test('Codex option buttons keep leading and repeated spaces and the full wrapped label', async t => {
+  const { chat, card, role, receipt, replies } = await waitingChat(t);
+  const label = '  保留  草稿 ' + 'a'.repeat(201);
+  card.ask = { ...card.ask, options: [label, 'B'] };
+  chat.renderQuestion();
+  assert.equal(role('opt').textContent, label);
+  role('opt').click();
+  assert.equal(replies[0].body.text, label);
+  receipt.resolve({ status: 'sent', id: card.ask.questionID });
+  await flush();
+});
+
+for (const engine of ['claude', 'codex']) test(engine + ' metadata refresh keeps the live answer input, selection and IME', async t => {
+  const { chat, card, role, dom, replies } = await waitingChat(t, engine);
+  const input = role('input');
+  input.focus();
+  input.value = '正在输入';
+  input.setSelectionRange(1, 3);
+  dom.dispatch(input, 'compositionstart');
+  card.ask = { ...card.ask, unread: false, changedSince: 1 };
+  chat.renderQuestion();
+  assert.ok(role('input') === input, 'refresh replaced the input node');
+  assert.ok(dom.document.activeElement === input);
+  assert.equal(input.value, '正在输入');
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [1, 3]);
+  dom.dispatch(input, 'keydown', { key: 'Enter' });
+  assert.equal(replies.length, 0);
+  card.ask = { ...card.ask, questionID: 'q2' };
+  chat.renderQuestion();
+  assert.equal(role('input').value, '', 'an identical next question starts fresh');
+});
+
+for (const first of ['composer', 'card']) test('question controls share one pending reply starting from ' + first, async t => {
+  const { chat, card, role, receipt, replies, delivered } = await waitingChat(t);
+  if (first === 'card') role('opt').click();
+  else void chat.send();
+  card.ask = { ...card.ask, unread: false, changedSince: 2 };
+  chat.renderQuestion();
+  role('opt').click();
+  void chat.send();
+  assert.equal(replies.length, 1, 'a refresh and a second entry point cannot send again');
+  assert.equal(delivered.length, 0);
+  assert.equal(role('reply').disabled, true);
+  assert.equal(role('input').readOnly, true);
+  receipt.reject(new Error('link dropped after dispatch'));
+  await flush();
+  assert.equal(chat.unknownQuestion, 'q1');
+  assert.equal(role('opt'), null);
+  assert.equal(chat.input.value, 'A');
+});
+
+for (const change of ['options', 'followUp', 'metadata']) test('revalidate the answer after reconnect: ' + change, async t => {
+  const { chat, card, api, role, replies, receipt } = await waitingChat(t);
+  api.replyAgent = async (run, body, opts) => {
+    await receipt.promise;
+    opts.onDispatch();
+    replies.push({ run, body });
+    return { status: 'sent', id: body.questionID };
+  };
+  role('input').value = '我自己填';
+  role('reply').click();
+  const update = change === 'followUp' ? { async: false, followUp: true }
+    : change === 'options' ? { options: ['C', 'D'] } : { unread: false, changedSince: 2 };
+  card.ask = { ...card.ask, ...update };
+  chat.renderQuestion();
+  receipt.resolve();
+  await flush();
+  if (change !== 'metadata') {
+    assert.equal(replies.length, 0, 'the user must see changed choices or a new delivery mode first');
+    assert.match(chat.notice.textContent, /未发送/);
+    assert.equal(role('input').value, '我自己填');
+    assert.equal(role('reply').disabled, false);
+    role('reply').click();
+    await flush();
+  }
+  assert.equal(replies.length, 1);
+  assert.equal(!!replies[0].body.followUp, change === 'followUp');
+  assert.equal(replies[0].body.text, '我自己填');
+  assert.equal(chat.answeredQuestion, 'q1');
+});
+
+test('a new session owns its reply lock even when an earlier attempt finishes', async t => {
+  const { chat, role, receipt, api, setPage } = await waitingChat(t);
+  const old = chat.send();
+  setPage({ identity: { run: 'run-1', engine: 'codex', session: 's-2' }, source: 'src-2', fresh: true, items: [], start: 0, end: 0, newer: false });
+  await chat.load('latest');
+  chat.renderQuestion();
+  const later = Promise.withResolvers();
+  api.replyAgent = (_run, _body, opts) => { opts.onDispatch(); return later.promise; };
+  role('opt').click();
+  receipt.resolve({ status: 'sent', id: 'q1' });
+  await old;
+  assert.equal(role('opt').disabled, true);
+  assert.ok(!chat.answeredQuestion);
+  later.reject(Object.assign(new Error('try again'), { notSent: true, status: 409 }));
+  await flush();
+  assert.equal(role('opt').disabled, false);
+  assert.ok(!chat.unknownQuestion);
+});
+
+test('Claude review visible before the last reply receipt cannot be submitted again', async t => {
+  const { chat, card, role, receipt } = await waitingChat(t, 'claude');
+  role('opt').click();
+  card.ask = { ...card.ask, questionID: 'review', text: '确认提交？', options: ['提交答案'], questions: 2 };
+  chat.renderQuestion();
+  receipt.resolve({ status: 'sent', id: 'q1', submittedID: 'review' });
+  await flush();
+  assert.equal(chat.answeredReviewID, 'review');
+  assert.equal(role('opt'), null);
+  assert.match(role('status').textContent, /已回答/);
+});
+
+for (const change of ['edited', 'retyped', 'next', 'next-edited']) test('direct answer receipt owns only its original draft: ' + change, async t => {
+  const { chat, card, dom, receipt, role } = await waitingChat(t);
+  const sending = chat.send();
+  if (change.startsWith('next')) {
+    card.ask = { ...card.ask, questionID: 'q2' };
+    chat.renderQuestion();
+    role('input').value = '另一个答案';
+    chat.notice.textContent = '第二题';
+  }
+  if (change !== 'next') {
+    chat.input.value = '新的草稿';
+    dom.dispatch(chat.input, 'input');
+    if (change === 'retyped') {
+      chat.input.value = 'A';
+      dom.dispatch(chat.input, 'input');
+    }
+  }
+  receipt.resolve({ status: 'sent', id: 'q1' });
+  await sending;
+  assert.equal(chat.input.value, change === 'next' ? '' : change === 'retyped' ? 'A' : '新的草稿');
+  if (change.startsWith('next')) {
+    assert.equal(role('input').value, '另一个答案');
+    assert.equal(chat.notice.textContent, '第二题');
+    assert.equal(role('opt').disabled, false);
+  }
 });

@@ -30,7 +30,7 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, agentPreview, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
+import { agentPreview, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, sidebarAgentIndex, rowTrailingSignal } from './sidebar-model.js';
 import { unseenIn, markSeen } from './seen-all.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
 import { leadBadge } from './lead-badge-model.js';
@@ -110,6 +110,15 @@ function sidebarHostLists(views = hostViews()) {
   }
   return lists;
 }
+// Host lists are local to a render or a fresh click on “全部已读”.
+function sidebarAgents(list) {
+  if (!list.agents) {
+    const { view, focused, workspaces } = list;
+    const terms = focused ? agentTerminals() : (agentTerminalCache.bound(view.id).get('all') || []);
+    list.agents = sidebarAgentIndex(workspaces, agentsByWsFor(view.id, focused), terms);
+  }
+  return list.agents;
+}
 // Persona sidebar treats finished-unseen managed Agents as `unread-done`
 // indefinitely (without attention()'s 30-minute UNREAD_FOR expiry).
 const isUnseenDoneCard = (a) => !!a && agentDisplayStatus(a) === 'done' && a.unread === true
@@ -118,25 +127,7 @@ function unseenFocusedCards(lists = sidebarHostLists()) {
   const candidates = [];
   for (const l of lists) {
     if (!l.focused && !l.view?.online) continue;
-    const byWsMap = agentsByWsFor(l.view.id, l.focused);
-    const hostTerms = l.focused ? agentTerminals() : (agentTerminalCache.bound(l.view.id).get('all') || []);
-    const byWs = new Map();
-    for (const t of hostTerms || []) {
-      if (!t || !t.alive || !t.ws) continue;
-      if (!t.agent?.run && !t.unmanaged?.engine) continue;
-      let list = byWs.get(t.ws);
-      if (!list) { list = []; byWs.set(t.ws, list); }
-      list.push(t);
-    }
-    for (const ws of l.workspaces || []) {
-      if (!ws?.id) continue;
-      const managed = byWsMap?.get(ws.id) || [];
-      const terms = byWs.get(ws.id) || [];
-      if (!managed.length && !terms.length) continue;
-      for (const r of agentRows(ws.id, managed, terms)) {
-        if (r.managed && r.agent?.run && sidebarRowIndicator(r) === 'unread-done') candidates.push(r.agent);
-      }
-    }
+    for (const card of sidebarAgents(l).unseenCards) candidates.push(card);
   }
   if (typeof unseenIn === 'function') return unseenIn(candidates, { match: isUnseenDoneCard });
   return candidates;
@@ -1156,9 +1147,7 @@ export function render() {
   const counts = { unseen: 0, working: 0, attention: 0 };
   let pinnedCount = 0;
   for (const l of lists) {
-    const hostTerms = l.focused ? agentTerminals() : (agentTerminalCache.bound(l.view.id).get('all') || []);
-    const byWs = agentsByWsFor(l.view.id, l.focused);
-    const c = summarizeSidebarCounts(l.workspaces, byWs || new Map(), hostTerms);
+    const c = sidebarAgents(l).counts;
     counts.unseen += c.unseen;
     counts.working += c.working;
     counts.attention += c.attention;
@@ -1367,7 +1356,8 @@ function renderPinned({ view, focused, workspaces, layout }, { projectMap, multi
 // The projects of one host with their workspaces. Every host keeps its own
 // expanded projects, workspaces, pinned items and session rows across host
 // switches; opening one on another host moves the page to that host first.
-function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
+function renderProjects(list, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
+  const { view, focused, projects, workspaces, layout } = list;
   const hostID = view.id;
   const now = Date.now();
   // A cached project or workspace skips agentRowEl. Refresh only the mounted
@@ -1390,19 +1380,7 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const showHost = multi || view.kind === 'remote';
   const rid = (kind, id) => (multi ? `${kind}:${hostID}:${id}` : `${kind}:${id}`);
-  const terminalsByWs = new Map();
-  const orphanUnmanaged = [];
-  const hostTerminals = focused ? agentTerminals() : (agentTerminalCache.bound(hostID).get('all') || []);
-  for (const t of hostTerminals) {
-    if (!t || !t.alive) continue;
-    if (t.ws) {
-      let bucket = terminalsByWs.get(t.ws);
-      if (!bucket) { bucket = []; terminalsByWs.set(t.ws, bucket); }
-      bucket.push(t);
-    } else if (!t.agent && t.unmanaged?.engine) {
-      orphanUnmanaged.push(t);
-    }
-  }
+  const { terminalsByWs, orphanUnmanaged, rowsByWs } = sidebarAgents(list);
   const activityCache = new Map();
   const activityOf = (ws) => {
     let a = activityCache.get(ws.id);
@@ -1506,7 +1484,7 @@ function renderProjects({ view, focused, projects, workspaces, layout }, { multi
     const collapsed = collapsedWorkspaces(hostID);
     const decorate = (entry) => {
       const ws = entry.ws;
-      const items = holdRows(holdKeyOf(hostID, ws.id), agentItems(ws, terminalsByWs.get(ws.id) || [], hostID, focused));
+      const items = holdRows(holdKeyOf(hostID, ws.id), agentItems(ws, rowsByWs.get(ws.id) || [], focused));
       const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
       const statusMatched = statusFiltering ? items.filter((it) => matchesStatusFilter(it, activeFilter)) : items;
       const query = !projectHit && !wsHit ? needle : '';
@@ -1837,9 +1815,7 @@ function sshDropRows(ws) {
   })];
 }
 
-function agentItems(ws, terminals = agentTerminals(), hostID = ws.hostID || activeHostID(), focused = hostFocused(hostID)) {
-  const managed = agentsByWsFor(hostID, focused)?.get(ws.id) || [];
-  const rows = agentRows(ws.id, managed, terminals);
+function agentItems(ws, rows, focused) {
   const tags = agentNameTags(ws.id, rows, { cli: cliLabel, clock: startClock });
   for (const r of rows) r.nameTag = tags.get(r.terminalId) || '';
   if (focused) setRunTags(ws.id, tagsByRun(rows, tags));

@@ -26,6 +26,16 @@ function fixture(fetch) {
   const api = createApi({ hostID: 'self', async fetch(path, init) { calls.push({ path, ...init }); return fetch(path, init); } });
   return { api, calls };
 }
+test('cancel carries the selected session, permission and menu in one idempotent request', async () => {
+  const { api, calls } = fixture(() => response({ sent: true }));
+  const dialog = { target: identity, questionID: 'approval', agent: 'child', fingerprint: 'menu' };
+  await api.cancelTerminalDialog('private-terminal', dialog, { attempt: 'cancel-once' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/api/terminals/private-terminal/cancel-dialog');
+  assert.deepEqual(JSON.parse(calls[0].body), dialog);
+  assert.equal(calls[0].headers['X-Loom-Attempt'], 'cancel-once');
+});
+
 function createDeliver(api) {
   const source = read('delivery.js'), a = source.indexOf('export async function deliver('), b = source.indexOf('// Where a target Agent', a);
   return vm.runInNewContext(`${source.slice(a, b).replace('export ', '')}; deliver`, {

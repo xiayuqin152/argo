@@ -99,7 +99,6 @@ def await_tree(seconds, waited):
 
 
 rows = []
-owned_roots_before = set(Path(tempfile.gettempdir()).glob('node-test-child-owner-*'))
 with tempfile.TemporaryDirectory(prefix='node-child-lifecycle-') as temporary:
     root = Path(temporary)
     driver, legacy, leaf = [root / name for name in ['driver.mjs', 'legacy.mjs', 'leaf.mjs']]
@@ -129,7 +128,10 @@ with tempfile.TemporaryDirectory(prefix='node-child-lifecycle-') as temporary:
         with socket.socket(socket.AF_UNIX) as server, (root / 'output.log').open('w+') as output:
             server.bind(str(endpoint)); server.listen(1); server.settimeout(8)
             try:
-                env = dict(os.environ, NODE_TEST_CONTEXT='child-v8', PROBE_SOCKET=str(endpoint), PROBE_TERM=str(term))
+                # Parallel test files create and remove their own owner directories.
+                # Only this fixture's children belong in the cleanup assertion.
+                env = dict(os.environ, TMPDIR=str(root), NODE_TEST_CONTEXT='child-v8',
+                           PROBE_SOCKET=str(endpoint), PROBE_TERM=str(term))
                 if 'stubborn' in case:
                     env['PROBE_STUBBORN'] = '1'
                 proc = subprocess.Popen(['/usr/bin/node', str(legacy if case.startswith('legacy') else driver),
@@ -185,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix='node-child-lifecycle-') as temporary:
                 rows.append(row)
             assert not row['residuals'], row
             assert case.startswith('legacy') or not row['rescue'], row
-            assert set(Path(tempfile.gettempdir()).glob('node-test-child-owner-*')) == owned_roots_before
+            assert not list(root.glob('node-test-child-owner-*'))
 os.close(wake_read)
 signal.set_wakeup_fd(-1)
 os.close(wake_write)

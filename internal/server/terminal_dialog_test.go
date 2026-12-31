@@ -149,6 +149,44 @@ func TestTerminalDialogBindsScrollablePermissionToCurrentAsk(t *testing.T) {
 	waitNotificationInput(t, e, m.ID, "2")
 }
 
+func TestCancelDialogBindsVisiblePermission(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnv(t)
+	root, _ := e.repos()
+	term, manifest := notificationAgent(t, e, e.workspace(root), root)
+	showScreen(t, ptyd.Screen{Lines: []string{
+		" │ echo demo", strings.Repeat("╌", 80), " Do you want to proceed?",
+		" ❯ 1. Yes", "   2. No", " Esc to cancel",
+	}})
+	notificationHook(t, manifest, "PermissionRequest", map[string]any{
+		"tool_name": "Bash", "tool_input": map[string]any{"command": "echo demo"},
+	})
+	q := waitingQuestion(t, e, manifest.ID)
+	base := "/api/terminals/" + term.ID
+	var view struct{ Menu providers.ClaudeMenu }
+	e.api(http.MethodGet, base+"/dialog", nil, &view)
+	if view.Menu.Fingerprint == "" {
+		t.Fatal("missing menu fingerprint")
+	}
+	path := base + "/cancel-dialog"
+	for _, body := range []map[string]any{
+		{"questionID": "previous", "agent": q.Agent, "fingerprint": view.Menu.Fingerprint},
+		{"questionID": q.QuestionID, "agent": q.Agent, "fingerprint": "different menu"},
+	} {
+		w := e.do(http.MethodPost, path, body, bearer)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("stale cancel %v: %d %s", body, w.Code, w.Body)
+		}
+		assertNotSent(t, w, true)
+	}
+	e.api(http.MethodPost, path, map[string]any{
+		"questionID": q.QuestionID, "agent": q.Agent, "fingerprint": view.Menu.Fingerprint,
+	}, nil)
+	waitNotificationInput(t, e, manifest.ID, "\x1b")
+}
+
 func TestTerminalDialogAttemptReplaysUncertainWrite(t *testing.T) {
 	dialogScreen := ptyd.Screen{
 		Lines: []string{

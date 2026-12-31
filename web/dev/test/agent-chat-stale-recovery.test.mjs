@@ -126,7 +126,7 @@ function createChatFixture(t, {
       },
     } : {}),
     ...(withCancelDialogAPI ? {
-      cancelTerminalDialog: async (id, target) => {
+      cancelTerminalDialog: async (id, { target }) => {
         cancelDialogCalls.push({ id, target });
         return { sent: true };
       },

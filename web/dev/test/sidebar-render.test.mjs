@@ -27,6 +27,7 @@ import { sparseRoots, sparseLabel, sparseTitle } from '../../js/sparse-model.js'
 import { hasDetails, detailsText } from '../../js/workspace-notes-model.js';
 import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import { createDOM } from './support/overlay-dom.mjs';
+import { unseenOf, markAllSeen } from '../../js/seen-all-model.js';
 
 const read = name => fs.readFileSync(new URL(`../../js/${name}`, import.meta.url), 'utf8');
 const script = source => source.replace(/^import [^;]*;\n/gm, '').replace(/^export \{[^\n]*\n/gm, '').replace(/^export /gm, '');
@@ -119,7 +120,7 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null, dep
       render, getTree: () => treeEl, getSearch: () => searchEl, bus,
       addAgentRowExtra, refreshAgentExtras, refreshRepoHints, chooseProjectRepos, renameWorkspace,
       collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
-      terminals: rows => agentTerminalCache.set('all', rows),
+      terminals: (rows, hostID = activeHostID()) => agentTerminalCache.bound(hostID).set('all', rows),
     };
   `, Object.assign(context, { calls }), { filename: 'sidebar-render.fixture.js' });
   const fixture = sandbox.fixture;
@@ -133,6 +134,82 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null, dep
     card: ws => fixture.getTree().querySelector(`[data-ws-card="${ws}"]`),
   };
 }
+
+test('one fresh agent index per host serves counts, mark seen and workspace rows', () => {
+  const snapshots = [];
+  const p = page({ workspaces: 1, sessions: 1, deps: {
+    sidebarAgentIndex(...args) {
+      const result = model.sidebarAgentIndex(...args);
+      snapshots.push(result);
+      return result;
+    },
+  } });
+  snapshots.length = 0;
+  const agent = p.app.agentsByWs.get('w0')[0];
+  Object.assign(agent, { state: 'done', unread: true, stateStartedAt: '2026-12-08T11:55:00Z' });
+  p.render();
+  assert.equal(snapshots.length, 1);
+  assert.deepEqual(snapshots[0].unseenCards, [agent]);
+  agent.unread = false;
+  p.render();
+  assert.equal(snapshots.length, 2);
+  assert.equal(snapshots[1].counts.unseen, 0);
+  assert.deepEqual(snapshots[1].unseenCards, []);
+});
+
+test('mark seen keeps a background terminal fallback bound to its own host before summaries arrive', async () => {
+  const requests = [], snapshots = [];
+  const p = page({ workspaces: 1, sessions: 1,
+    hosts: [
+      { id: 'host', name: 'Local', kind: 'local', online: true },
+      { id: 'remote-b', name: 'Remote', kind: 'remote', online: true },
+    ],
+    catalogs: new Map([['remote-b', {
+      projects: [{ id: 'p', name: 'Remote Project', path: '/remote', hostID: 'remote-b' }],
+      workspaces: [{ id: 'w0', name: 'Remote Workspace', projectId: 'p', path: '/remote/w0', roots: [], hostID: 'remote-b' }],
+    }]]),
+    deps: {
+      sidebarAgentIndex(...args) {
+        const index = model.sidebarAgentIndex(...args);
+        snapshots.push(index);
+        return index;
+      },
+      unseenIn: (cards, opts) => unseenOf(cards, (_run, card) => card, Date.now(), opts?.match),
+      markSeen: (cards, opts) => markAllSeen(cards, {
+        live: (_run, card) => card,
+        seen: async (run, card) => { requests.push([card.hostID || 'host', run]); },
+        emit: noop, say: noop, match: opts?.match,
+        onMarked: items => p.bus.emit('seen-marked', { items }),
+      }),
+    },
+  });
+  await Promise.resolve();
+  const local = p.app.agentsByWs.get('w0')[0];
+  const at = new Date(Date.now() - 60e3).toISOString();
+  Object.assign(local, { state: 'done', unread: true, stateStartedAt: at, reply: 'Local reply' });
+  // The real terminal response stamps its outer record; embedded Agent
+  // metadata has no hostID, and may share both run and terminal IDs.
+  const remote = { id: local.terminal, ws: 'w0', hostID: 'remote-b', alive: true,
+    agent: { run: local.run, title: 'Remote session', state: 'done', unread: true,
+      stateStartedAt: at, reply: 'Remote reply' } };
+  p.terminals([remote], 'remote-b');
+  snapshots.length = 0;
+  p.render();
+  assert.equal(snapshots.length, 2, 'each host builds exactly one shared render index');
+  assert.equal(snapshots.reduce((n, index) => n + index.counts.unseen, 0), 2);
+  const remoteRow = p.getTree().querySelector('[data-ws-card-host="remote-b"] .agent-row');
+  assert.match(remoteRow.getAttribute('title'), /Remote reply/);
+  assert.doesNotMatch(remoteRow.getAttribute('title'), /Local reply/);
+  assert.equal(p.document.body.querySelector('.sb-agent-seen-count').textContent, '2 个完成未看');
+  p.document.body.querySelector('.sb-agent-seen-btn').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [['host', local.run], ['remote-b', local.run]]);
+  assert.equal(local.unread, false);
+  assert.equal(remote.agent.unread, false, 'seen-marked updates the background terminal cache');
+  p.render();
+  assert.equal(p.document.body.querySelector('[data-filter="unseen"] .sb-agent-filter-count').textContent, '');
+  assert.equal(p.document.body.querySelector('.sb-agent-seen-bar').hidden, true);
+});
 
 test('one session update builds only its workspace, preserving unrelated rows and listeners', () => {
   const costs = [];

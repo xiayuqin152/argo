@@ -607,6 +607,215 @@ test('a Claude permission retries missing frames and transient failures, then re
   assert.equal(answers.length, 1, 'returning to a permission never resends the previous choice');
 });
 
+async function confirmationCards(t, pendingScreen) {
+  const { chat, api, cards, context } = createChatFixture(t);
+  chat.active = true;
+  await chat.load('latest');
+  const card = cards.get('run-1');
+  Object.assign(card, { state: 'waiting', ask: { kind: 'permission', questionID: 'p', text: 'Run?', terminalOnly: '去终端批准' } });
+  const sent = [], receipt = deferred();
+  let reads = 0;
+  api.terminalDialog = async () => ++reads === 1 && pendingScreen ? pendingScreen.promise : permissionMenu('menu');
+  api.answerTerminalDialog = (_id, body, opts) => { opts.onDispatch(); sent.push(body.label); return receipt.promise; };
+  api.cancelTerminalDialog = async () => { sent.push('Esc'); return { sent: true }; };
+  chat.renderQuestion();
+  chat.showTerminalDialogCard();
+  await flush();
+  const screen = () => chat.cards.querySelectorAll('[data-ask-role="opt"]');
+  const inline = () => chat.inlineCardHost.querySelectorAll('[data-ask-role="opt"]');
+  return { chat, api, card, context, screen, inline, sent, receipt };
+}
+
+for (const first of ['screen', 'inline']) test('Claude confirmation has one pending choice across both cards: ' + first, async t => {
+  const { chat, card, screen, inline, sent, receipt } = await confirmationCards(t);
+  (first === 'screen' ? screen() : inline())[1].click();
+  card.ask = { ...card.ask, text: 'Run test?' };
+  chat.renderQuestion();
+  assert.ok(screen()[0].disabled && inline()[0].disabled, 'both copies are busy after a redraw');
+  screen()[0]?.click();
+  inline()[0]?.click();
+  await chat.cancelTerminalDialog();
+  assert.deepEqual(sent, ['No']);
+  receipt.resolve({ sent: true });
+  await flush();
+  assert.equal(inline().length + screen().length, 0, 'both copies of the submitted permission are retired');
+  assert.match(chat.cards.textContent, /已发送选择/);
+});
+
+test('unknown delivery retires both Claude controls until a different permission arrives', async t => {
+  const { chat, card, inline, screen, receipt, sent } = await confirmationCards(t);
+  inline()[1].click();
+  receipt.reject(Object.assign(new Error('lost receipt'), { mayHaveBeenDelivered: true }));
+  await flush();
+  chat.showTerminalDialogCard();
+  await flush();
+  assert.equal(screen().length + inline().length, 0);
+  assert.match(chat.cards.textContent, /状态未知/);
+  card.ask = { ...card.ask, questionID: 'next-permission' };
+  chat.renderQuestion();
+  await flush();
+  assert.equal(screen().length, 2, 'a new permission may have identical options and fingerprint');
+  assert.ok(!screen()[0].disabled);
+  assert.deepEqual(sent, ['No']);
+});
+
+test('pending Esc blocks choices and its receipt leaves a newer inline card alone', async t => {
+  const { chat, api, screen, inline, sent, receipt } = await confirmationCards(t);
+  api.cancelTerminalDialog = () => { sent.push('Esc'); return receipt.promise; };
+  const cancelling = chat.cancelTerminalDialog();
+  inline()[0].click();
+  screen()[1].click();
+  chat.showInlineCard('status', '会话状态', []);
+  receipt.resolve({ sent: true });
+  await cancelling;
+  assert.deepEqual(sent, ['Esc']);
+  assert.ok(!chat.inlineCardHost.hidden);
+  assert.match(chat.inlineCardHost.textContent, /会话状态/);
+  assert.equal(screen().length, 0);
+});
+
+test('a reconnected Claude confirmation cannot dispatch after switching hosts', async t => {
+  const { chat, context, api } = await confirmationCards(t);
+  const link = deferred();
+  let writes = 0;
+  api.answerTerminalDialog = async (_id, _body, opts) => {
+    await link.promise;
+    opts.onDispatch();
+    writes++;
+    return { sent: true };
+  };
+  chat.cards.querySelector('[data-ask-role="opt"]').click();
+  context.activeHostID = () => 'other';
+  link.resolve();
+  await flush();
+  assert.equal(writes, 0);
+});
+
+for (const lost of [false, true]) test('a late screen read cannot reopen a choice already made inline, lost=' + lost, async t => {
+  const probe = deferred();
+  const { chat, screen, inline, receipt, sent } = await confirmationCards(t, probe);
+  assert.equal(screen().length, 0);
+  inline()[1].click();
+  if (lost) receipt.reject(Object.assign(new Error('lost receipt'), { mayHaveBeenDelivered: true }));
+  else receipt.resolve({ sent: true });
+  await flush();
+  probe.resolve(permissionMenu('menu'));
+  await flush();
+  assert.equal(screen().length + inline().length, 0);
+  assert.match(chat.cards.textContent, lost ? /状态未知/ : /已发送选择/);
+  assert.deepEqual(sent, ['No']);
+});
+
+test('closing an inline card after dispatch does not reactivate the same permission', async t => {
+  const { chat, screen, inline, receipt, sent } = await confirmationCards(t);
+  inline()[0].click();
+  chat.showInlineCard('status', '会话状态', []);
+  receipt.resolve({ sent: true });
+  await flush();
+  assert.equal(screen().length, 0);
+  assert.match(chat.inlineCardHost.textContent, /会话状态/);
+  assert.deepEqual(sent, ['Yes']);
+});
+
+test('stale Esc buttons cannot dismiss a consecutive permission with identical choices', async t => {
+  const { chat, card, sent, api, inline } = await confirmationCards(t);
+  const esc = host => host.querySelector('[data-ask-role="esc"]');
+  const old = [esc(chat.cards), esc(chat.inlineCardHost)];
+  card.ask = { ...card.ask, questionID: 'next', agent: 'child' };
+  chat.renderQuestion();
+  await flush();
+  for (const button of old) button.click();
+  await flush();
+  assert.deepEqual(sent, []);
+  assert.equal(inline().length, 0, 'old inline menu removed');
+  let request;
+  api.cancelTerminalDialog = async (_id, body) => { request = body; return { sent: true }; };
+  esc(chat.cards).click();
+  await flush();
+  assert.equal(request.target.session, 's-1');
+  assert.equal(request.questionID, 'next');
+  assert.equal(request.agent, 'child');
+  assert.equal(request.fingerprint, 'menu');
+});
+
+test('a lost Esc receipt holds both sets of controls until the next permission', async t => {
+  const { chat, card, api, screen, inline, receipt } = await confirmationCards(t);
+  api.cancelTerminalDialog = () => receipt.promise;
+  const cancelling = chat.cancelTerminalDialog();
+  receipt.reject(Object.assign(new Error('socket closed'), { mayHaveBeenDelivered: true }));
+  await cancelling;
+  assert.equal(inline().length + screen().length, 0);
+  assert.match(chat.cards.textContent, /状态未知/);
+  card.ask = { ...card.ask, questionID: 'next' };
+  chat.renderQuestion();
+  await flush();
+  assert.equal(screen().length, 2);
+});
+
+test('choosing from the screen retires the pending inline probe and its Esc control', async t => {
+  const { chat, api, screen, receipt } = await confirmationCards(t);
+  const probe = deferred();
+  let signal;
+  api.terminalDialog = (_id, s) => { signal = s; return probe.promise; };
+  chat.showTerminalDialogCard();
+  screen()[1].click();
+  receipt.resolve({ sent: true });
+  await flush();
+  assert.ok(signal.aborted);
+  assert.ok(chat.inlineCardHost.hidden);
+  probe.resolve(permissionMenu('menu'));
+  await flush();
+  assert.equal(screen().length, 0);
+});
+
+test('Esc in the waiting card leaves an unrelated inline status open', async t => {
+  const { chat, screen } = await confirmationCards(t);
+  chat.showInlineCard('status', '会话状态', []);
+  await chat.cancelTerminalDialog();
+  assert.ok(!chat.inlineCardHost.hidden);
+  assert.match(chat.inlineCardHost.textContent, /会话状态/);
+  assert.equal(screen().length, 0);
+});
+
+test('Esc after a dialog closes refreshes stale choices without writing a second key', async t => {
+  const { chat, api, screen, inline, sent } = await confirmationCards(t);
+  api.cancelTerminalDialog = async () => ({ sent: false, reason: 'no_dialog' });
+  api.terminalDialog = async () => ({ open: false });
+  await chat.cancelTerminalDialog();
+  await flush();
+  assert.equal(inline().length + screen().length, 0);
+  assert.deepEqual(sent, []);
+});
+
+for (const withAsk of [false, true]) test('lost Esc without screen options belongs to just one Codex wait, ask=' + withAsk, async t => {
+  const { chat, api, cards } = createChatFixture(t, { engine: 'codex' });
+  chat.active = true;
+  await chat.load('latest');
+  const card = cards.get('run-1');
+  Object.assign(card, { state: 'waiting', stateStartedAt: 'first', activity: 'Permission' });
+  if (withAsk) card.ask = { kind: 'permission', questionID: 'p', terminalOnly: '请到终端操作' };
+  let writes = 0;
+  api.cancelTerminalDialog = async () => {
+    writes++;
+    throw Object.assign(new Error('lost'), { mayHaveBeenDelivered: true });
+  };
+  const esc = () => chat.cards.querySelector('[data-ask-role="esc"]');
+  chat.renderQuestion();
+  const old = esc();
+  old.click();
+  await flush();
+  chat.renderQuestion();
+  old.click();
+  await flush();
+  assert.equal(writes, 1);
+  assert.equal(esc(), null);
+  assert.match(chat.cards.textContent, /状态未知/);
+  if (withAsk) card.ask = { ...card.ask, questionID: 'next' };
+  else card.stateStartedAt = 'second';
+  chat.renderQuestion();
+  assert.ok(esc() && !esc().disabled);
+});
+
 test('waiting dialog retries stop when hidden or replaced by a plan', async (t) => {
   const { chat, cards, api, timers } = createChatFixture(t);
   chat.active = true;

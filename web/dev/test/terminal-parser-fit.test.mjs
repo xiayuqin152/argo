@@ -276,6 +276,8 @@ for (const stop of ['release', 'dispose', 'revive']) {
     const oldTerm = p.term;
     size(p, 40); const key = p.sendNow(bytes('K'));
     p[stop === 'revive' ? 'release' : stop]();
+    assert.ok(!p.fit, 'a parked pane must drop the addon that owns the old xterm');
+    assert.ok(!p.geometry?.term, 'the cancelled resize must not retain scrollback');
     if (stop === 'revive') { p.revive(); p.opened = true; }
     h.parse();
     assert.equal(await key, false);

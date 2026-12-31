@@ -1298,7 +1298,9 @@ export class AgentChat {
     this.renderBackgroundStatus?.(null);
     this.interruptSeq = (this.interruptSeq || 0) + 1;
     this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; if (this.stopAction) this.stopAction.disabled = false; this.answeredQuestion = this.answeredReviewID = this.answeredDialog = this.unknownQuestion = this.askKey = null;
-    this.composerReplying = false;
+    this.clearQuestionForm();
+    this.pendingQuestionReply = null;
+    this.pendingDialogAction = null;
     this.resumingError = false;
     this.queueView = null; this.queueExpanded = false; this.queueRenderKey = '';
     if (this.queuePanel) { this.queuePanel.hidden = true; this.queuePanel.replaceChildren(); }
@@ -1459,7 +1461,7 @@ export class AgentChat {
   updateComposer() {
     const ready = this.isComposerReady();
     if (ready && this.composer && document.activeElement === this.composer) this.focus();
-    const sendDisabled = !ready || !!this.uploading || !!this.composerReplying || (!this.input.value.trim() && !this.attachments.length);
+    const sendDisabled = !ready || !!this.uploading || !!this.pendingQuestionReply || (!this.input.value.trim() && !this.attachments.length);
     const attachDisabled = !ready || !!this.uploading;
     const attachBusy = String(!!this.uploading);
     if (this.sendBtn.disabled !== sendDisabled) this.sendBtn.disabled = sendDisabled;
@@ -1489,7 +1491,7 @@ export class AgentChat {
     const isSlash = fallbackIsSlashText(text);
     const mac = typeof isMac !== 'undefined' && isMac;
     const qid = card?.ask?.questionID || '';
-    const settledQuestion = qid && (this.answeredQuestion === qid || this.unknownQuestion === qid) ? qid : this.answeredQuestion;
+    const settledQuestion = qid && (this.answeredQuestion === qid || this.answeredReviewID === qid || this.unknownQuestion === qid) ? qid : null;
     if (typeof resolveChatSendMode === 'function') {
       return resolveChatSendMode({
         managed: !!run,
@@ -1562,7 +1564,7 @@ export class AgentChat {
     if (!this.interjectBtn && !this.interruptSendBtn && !this.keyboardHint) return;
     const ready = this.isComposerReady();
     const hasPayload = !!(this.input?.value?.trim() || this.attachments?.length);
-    const canSend = ready && !this.uploading && hasPayload;
+    const canSend = ready && !this.uploading && !this.pendingQuestionReply && hasPayload;
     const decision = this.currentSendDecision(card);
     this.syncStopControl();
     this.contextRingCtl?.update(card?.usage || null);
@@ -4717,6 +4719,7 @@ export class AgentChat {
   // An explicit recovery binds one failed message to the composer. Editing,
   // even away and back to identical content, starts a new logical message.
   editDraft() {
+    if (this.pendingQuestionReply?.fromComposer) this.pendingQuestionReply.edited = true;
     this.retryIntent = null;
     if (this.pendingDraftTarget() || this.unboundWritable) this.pendingUserEdited = true;
     // Edits (including clearing) cancel recovery only for this draft slot.
@@ -4899,21 +4902,25 @@ export class AgentChat {
     this.dialogProbeKey = '';
     this.screenDialog = null;
   }
+  dialogKey(card = this.currentCard()) {
+    const ask = card?.ask;
+    return JSON.stringify([this.p.id, this.p.agent?.run, this.identityKey, card?.state, ask?.agent, ask?.kind, ask?.plan, ask?.multi,
+      ask?.questionID || [card?.stateStartedAt || card?.stateAt, card?.activity || card?.stateText]]);
+  }
   syncScreenDialogProbe(card, ask, retry = 0) {
     const waiting = card?.state === 'waiting' && !this.isDead();
     const wantScreen = waiting && this.currentEngine() === 'claude' && !ask?.plan && !ask?.multi
       && (!ask || ask.kind === 'permission' || !this.p?.agent?.run)
       && typeof this.api?.terminalDialog === 'function'
       && (!this.p?.hostID || this.p.hostID !== activeHostID() || hasCap(CAP.terminalDialog));
+    const probeKey = (wantScreen || this.inlineDialogKey || this.answeredDialog) && this.dialogKey(card);
+    if (this.inlineDialogKey && this.inlineDialogKey !== probeKey) this.dismissInlineCard();
+    if (this.answeredDialog?.key !== probeKey) this.answeredDialog = null;
     if (!wantScreen) {
       this.clearScreenDialog();
-      this.answeredDialog = null;
       return;
     }
-    const probeKey = JSON.stringify([this.p.id, this.p.agent?.run, this.identityKey,
-      ask?.questionID || [card.stateStartedAt || card.stateAt, card.activity || card.stateText]]);
-    if (probeKey === this.dialogProbeKey && !retry) return;
-    if (this.answeredDialog?.key !== probeKey) this.answeredDialog = null;
+    if (this.answeredDialog?.unknown || (probeKey === this.dialogProbeKey && !retry)) return;
     this.clearScreenDialog();
     this.dialogProbeKey = probeKey;
     const ctl = this.dialogProbe = new AbortController();
@@ -4978,75 +4985,129 @@ export class AgentChat {
       }
     }, context.run ? 1100 : 260);
   }
+  // A terminal permission can appear in the waiting card and the inline
+  // command result at once. A redraw must not create another send path.
+  dialogButton(selector, role, label, onclick, tone = '') {
+    const key = this.dialogKey();
+    return h(selector, {
+      type: 'button', disabled: !!this.pendingDialogAction,
+      onclick: () => { if (key === this.dialogKey()) return onclick(); },
+      dataset: { dialogAction: '1', askRole: role, ...(tone ? { tone } : {}) },
+    }, label);
+  }
+  setDialogAction(action) {
+    this.pendingDialogAction = action;
+    for (const host of [this.cards, this.inlineCardHost]) {
+      for (const button of host?.querySelectorAll?.('[data-dialog-action]') || []) button.disabled = !!action;
+    }
+  }
+  dialogTarget(context, ask, menu) {
+    const target = context.identity ? { target: context.identity } : {};
+    if (menu?.fingerprint) target.fingerprint = menu.fingerprint;
+    if (context.run && ask?.kind === 'permission' && !ask.plan && ask.questionID) {
+      target.questionID = ask.questionID;
+      target.agent = ask.agent || '';
+    }
+    return target;
+  }
+  retireInlineDialog(key, menu) {
+    if (this.inlineDialogKey !== key || (this.inlineDialogMenu && this.inlineDialogMenu.fingerprint !== menu?.fingerprint)) return;
+    this.dismissInlineCard();
+  }
+  refreshStaleDialog(key, menu) {
+    this.retireInlineDialog(key, menu);
+    if (menu && this.screenDialog?.fingerprint === menu.fingerprint) {
+      this.dialogProbeKey = '';
+      this.renderQuestion();
+    }
+    bus.emit('agents-changed');
+  }
+  finishScreenDialog(menu, status, unknown) {
+    if (this.currentCard()?.state !== 'waiting') return;
+    if (menu && this.screenDialog && this.screenDialog.fingerprint !== menu.fingerprint) return;
+    if (!menu && !unknown) return;
+    // A screen read started before an inline choice may arrive after its
+    // receipt. Retire that read and its retry timer with the old controls.
+    const key = this.dialogKey();
+    this.clearScreenDialog();
+    this.answeredDialog = { key, fingerprint: menu?.fingerprint, status, unknown };
+    if (!this.canRender()) return;
+    this.dialogProbeKey = key;
+    this.screenDialog = menu;
+    this.askKey = null;
+    this.renderQuestion();
+  }
   async sendDialogChoice(context, ask, menu, index, current) {
-    const questionID = ask?.questionID;
-    const permission = context.run && ask?.kind === 'permission' && !ask.plan && questionID
-      ? { questionID, agent: ask.agent || '' } : null;
-    const res = await this.api.answerTerminalDialog(this.p.id, {
-      ...(context.identity ? { target: context.identity } : {}),
-      ...permission,
-      fingerprint: menu.fingerprint, index, label: menu.options[index],
-    }, {
-      attempt: newAttemptID(), waitLink: LINK_WAIT_MS,
-      onDispatch: () => {
-        // A reconnect may outlive both the card and the permission hook.
-        if (!current() || this.currentCard()?.ask?.questionID !== questionID) {
-          throw new Error('终端确认请求已变化，请核对当前选项');
+    if (this.pendingDialogAction || !current() || this.answeredDialog?.fingerprint === menu.fingerprint) return;
+    const key = this.dialogKey(), fingerprint = menu.fingerprint;
+    const target = this.dialogTarget(context, ask, menu);
+    const pending = {};
+    this.setDialogAction(pending);
+    // After dispatch the request belongs to the permission, even if the
+    // user closed the inline card that started it.
+    const owns = () => this.pendingDialogAction === pending && this.sameSession(context) && this.dialogKey() === key;
+    let unknown = false;
+    try {
+      const res = await this.api.answerTerminalDialog(this.p.id, {
+        ...target, index, label: menu.options[index],
+      }, {
+        attempt: newAttemptID(), waitLink: LINK_WAIT_MS,
+        onDispatch: () => {
+          const live = this.currentCard()?.ask;
+          if (!owns() || !current() || activeHostID() !== context.hostID
+            || (target.questionID && (live?.kind !== 'permission' || live.plan))) {
+            throw Object.assign(new Error('终端确认请求已变化，请核对当前选项'), { notSent: true });
+          }
+        },
+      });
+      if (!owns()) return;
+      unknown = !res?.sent;
+    } catch (e) {
+      if (!owns()) return;
+      if (!e?.mayHaveBeenDelivered) {
+        if (e?.status === 409) this.refreshStaleDialog(key, menu);
+        this.notice.textContent = '确认未发送：' + (e?.message || e);
+        return;
+      }
+      unknown = true;
+    } finally {
+      if (this.pendingDialogAction === pending) this.setDialogAction(null);
+    }
+    const inline = this.inlineDialogMenu?.fingerprint === fingerprint;
+    this.retireInlineDialog(key, menu);
+    const status = unknown ? '选择的送达状态未知，请先到终端核对' : '已发送选择 · 等待 Claude 继续…';
+    if (unknown) this.notice.textContent = status;
+    else if (inline) this.notice.textContent = '已选择「' + menu.options[index] + '」';
+    this.finishScreenDialog(menu, status, unknown);
+    if (unknown) return;
+    this.refreshTerminalCardAfterDialog(context);
+    this.poll();
+    if (inline && typeof setTimeout === 'function') {
+      clearTimeout(this.inlineDialogPollTimer);
+      this.inlineDialogPollTimer = setTimeout(() => {
+        this.inlineDialogPollTimer = 0;
+        if (this.sameSession(context)) {
+          bus.emit('agents-changed');
+          this.poll();
         }
-      },
-    });
-    if (!res?.sent) throw Object.assign(new Error('终端未确认该选项'), { mayHaveBeenDelivered: true });
+      }, 400);
+    }
   }
   appendScreenDialogButtons(block, menu, canEsc, goLabel, ask = null) {
     const fp = menu.fingerprint;
     const answered = fp && this.answeredDialog?.fingerprint === fp;
     if (answered) {
-      block.append(h('p', { dataset: { askRole: 'status' } }, '已发送选择 · 等待 Claude 继续…'));
-      block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, goLabel));
-      return;
-    }
-    const context = this.sessionContext();
-    const current = () => this.sameSession(context) && this.screenDialog === menu;
-    const buttons = [];
-    let busy = false;
-    const choose = async (index) => {
-      if (busy || !current()) return;
-      busy = true;
-      for (const b of buttons) b.disabled = true;
-      try {
-        await this.sendDialogChoice(context, ask, menu, index, current);
-        if (!current()) return;
-        this.answeredDialog = { key: this.dialogProbeKey, fingerprint: fp };
-        this.askKey = null;
-        this.renderQuestion();
-        this.refreshTerminalCardAfterDialog(context);
-        this.poll();
-      } catch (e) {
-        if (!current()) return;
-        if (e?.mayHaveBeenDelivered) {
-          this.notice.textContent = '选择的送达状态未知，请先到终端核对';
-          return;
-        }
-        if (e?.status === 409) bus.emit('agents-changed');
-        this.notice.textContent = `确认未发送：${e?.message || e}`;
-        this.dialogProbeKey = '';
-        this.renderQuestion();
-      }
-    };
-    menu.options.forEach((label, idx) => {
-      const tone = this.optionTone(label, idx);
-      const btn = h('button.btn.sm' + (tone === 'affirm' ? '.primary' : ''), {
-        type: 'button',
-        dataset: { askRole: 'opt', ...(tone ? { tone } : {}) },
-        onclick: () => choose(idx),
-      }, label);
-      buttons.push(btn);
-      block.append(btn);
-    });
-    if (canEsc) {
-      const escBtn = h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消');
-      buttons.push(escBtn);
-      block.append(escBtn);
+      block.append(h('p', { dataset: { askRole: 'status' } }, this.answeredDialog.status));
+    } else {
+      const context = this.sessionContext();
+      const current = () => this.sameSession(context) && this.screenDialog === menu;
+      menu.options.forEach((label, idx) => {
+        const tone = this.optionTone(label, idx);
+        block.append(this.dialogButton('button.btn.sm' + (tone === 'affirm' ? '.primary' : ''), 'opt', label,
+          () => this.sendDialogChoice(context, ask, menu, idx, current), tone));
+      });
+      if (canEsc) block.append(this.dialogButton('button.btn.sm', 'esc', '发 Esc 取消',
+        () => { if (current()) return this.cancelTerminalDialog(menu); }));
     }
     block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, goLabel));
   }
@@ -5055,6 +5116,16 @@ export class AgentChat {
     if (card.ask.plainText === true) return true;
     if (card.ask.plainText === false) return false;
     return !card.ask.questionID && !(Array.isArray(card.ask.options) && card.ask.options.length);
+  }
+  clearQuestionForm() {
+    this.questionForm?.unbindIme?.();
+    this.questionForm = null;
+  }
+  // Share the displayed question and its actions with the reconnect check.
+  // Read markers and changed-file counts can update while the user types.
+  questionFields(ask) {
+    return [ask.questionID, ask.agent, ask.kind, ask.text, ask.options, ask.optionNotes, ask.optionPreviews,
+      ask.index, ask.count, ask.questions, ask.multi, ask.preview, ask.plan, ask.terminalOnly, ask.async, ask.followUp];
   }
   renderQuestion() {
     this.syncRun();
@@ -5071,6 +5142,18 @@ export class AgentChat {
     const warning = screenMenu?.warning ? `⚠ ${screenMenu.warning}` : '';
     const plainTextAsk = waiting && !screenMenu && this.isPlainTextAsk(card);
     const ask = plainTextAsk ? null : rawAsk;
+    // Esc is available even when no numbered menu can be read. Its receipt
+    // still belongs to this wait and must survive a redraw or a tab switch.
+    if (!screenMenu && this.answeredDialog?.unknown) {
+      if (this.askKey === this.answeredDialog) return;
+      this.askKey = this.answeredDialog;
+      this.clearQuestionForm();
+      this.cards.replaceChildren(h('div.chat-question',
+        h('b', rawAsk?.text || card.activity || '终端确认'),
+        h('p', { dataset: { askRole: 'status' } }, this.answeredDialog.status),
+        h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, '去终端查看')));
+      return;
+    }
     const retryDialog = !screenMenu && this.dialogProbeKey && !this.dialogProbe && !this.dialogRetryTimer
       && !plainTextAsk && (!ask || ask.kind === 'permission')
       ? h('button.btn.sm', {
@@ -5081,10 +5164,10 @@ export class AgentChat {
       if (waiting && !plainTextAsk && !this.isDead()) {
         const activity = screenMenu?.prompt || card.activity || '终端中存在待确认的弹窗或提示，回答或关闭后将继续运行。';
         const canEsc = typeof this.api?.cancelTerminalDialog === 'function';
-        const key = JSON.stringify(['waiting-fallback', this.identityKey, this.p.agent?.run || '', activity, canEsc, screenMenu, this.answeredDialog?.fingerprint]);
+        const key = JSON.stringify(['waiting-fallback', this.dialogKey(card), activity, canEsc, screenMenu, this.answeredDialog?.fingerprint]);
         if (key === this.askKey) return;
         this.askKey = key;
-        this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
+        this.clearQuestionForm();
         if (screenMenu && typeof this.api?.answerTerminalDialog === 'function') {
           const block = h('div.chat-question', { dataset: { kind: 'screen-dialog' } },
             h('b', '等你确认', lineCount),
@@ -5099,7 +5182,7 @@ export class AgentChat {
             h('b', 'Agent 正在终端等待确认'),
             h('p', { dataset: { askRole: 'prompt' } }, activity),
             retryDialog,
-            canEsc ? h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消') : null,
+            canEsc ? this.dialogButton('button.btn.sm', 'esc', '发 Esc 取消', () => this.cancelTerminalDialog()) : null,
             h('button.btn.sm.primary', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, '去终端查看'),
           ),
         );
@@ -5112,7 +5195,7 @@ export class AgentChat {
         const key = JSON.stringify(['error', this.identityKey, run, errText, card.errorAt || '', canResume, !!this.resumingError]);
         if (key === this.askKey) return;
         this.askKey = key;
-        this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
+        this.clearQuestionForm();
         this.cards.replaceChildren(
           h('div.chat-question.chat-error-card', { dataset: { kind: 'error' } },
             h('b', '上一轮出错已停止'),
@@ -5132,21 +5215,21 @@ export class AgentChat {
         return;
       }
       this.askKey = 'empty';
-      this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
+      this.clearQuestionForm();
       if (this.cards.children?.length) this.cards.replaceChildren();
       if (plainTextAsk) this.syncGhostSuggestionProbe?.(card);
       return;
     }
     const answered = ask?.questionID && (ask.questionID === this.answeredQuestion || ask.questionID === this.answeredReviewID);
     const unknown = ask?.questionID && ask.questionID === this.unknownQuestion;
-    const key = JSON.stringify([this.identityKey, this.p.agent?.run, ask, answered, unknown, screenMenu, this.answeredDialog?.fingerprint]);
+    const key = JSON.stringify([this.identityKey, this.p.agent?.run, this.questionFields(ask),
+      answered, unknown, screenMenu, this.answeredDialog?.fingerprint]);
     if (key === this.askKey) return;
     this.askKey = key;
-    this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
-    // The same question can outlive its native panel. Preserve a draft
-    // through that refresh without moving it to a different question.
-    const previousInput = (ask.async || ask.followUp) && this.cards.querySelector('[data-ask-role="input"]');
-    const draft = previousInput && previousInput.dataset.questionId === ask.questionID ? previousInput.value : '';
+    const previous = this.questionForm;
+    const draft = previous && previous.questionID === ask.questionID && previous.agent === ask.agent
+      && this.sameSession(previous.context) ? previous.free.value : '';
+    this.clearQuestionForm();
     this.cards.replaceChildren();
     const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
     const labels = askLabels(ask), choices = askChoices(ask);
@@ -5210,50 +5293,18 @@ export class AgentChat {
     else if (unknown) block.append(h('p', { dataset: { askRole: 'status' } }, unknownMsg));
     if (run && ask.questionID && !choices.note && !answered && !unknown) {
       const context = this.sessionContext();
-      const current = () => this.sameSession(context) && this.askKey === key && this.p.agent?.run === run;
       const buttons = [];
-      let answering = false;
       const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…', dataset: { askRole: 'input', questionId: ask.questionID } });
       if (draft) free.value = draft;
-      const setBusy = (busy) => {
-        answering = busy;
-        for (const b of buttons) b.disabled = busy;
-        free.readOnly = busy;
+      const form = this.questionForm = {
+        context, questionID: ask.questionID, agent: ask.agent, free,
+        setBusy(busy) {
+          for (const b of buttons) b.disabled = busy;
+          free.readOnly = busy;
+        },
       };
-      const answer = async (text) => {
-        if (answering || !current()) return;
-        setBusy(true);
-        let dispatched = false;
-        try {
-          const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text, ...(ask.followUp ? { followUp: true } : {}) }, {
-            attempt: newAttemptID(),
-            waitLink: LINK_WAIT_MS,
-            onDispatch: () => {
-              if (!current() || activeHostID() !== context.hostID) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
-              dispatched = true;
-            },
-          });
-          dispatched = true;
-          if (!current()) return;
-          if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
-          this.answeredQuestion = ask.questionID;
-          this.answeredReviewID = receipt.submittedID || null;
-          questionAnswered(run, ask.questionID, context.hostID);
-          if (receipt.submittedID) questionAnswered(run, receipt.submittedID, context.hostID);
-          this.askKey = null; this.renderQuestion();
-          this.refreshTerminalCardAfterDialog(context);
-        } catch (e) {
-          if (!current()) return;
-          if (e?.status === 409) bus.emit('agents-changed');
-          if (e?.notSent || (!dispatched && !e?.mayHaveBeenDelivered)) {
-            this.notice.textContent = `回答未发送：${e.message}`;
-            setBusy(false);
-          } else {
-            this.unknownQuestion = ask.questionID;
-            this.notice.textContent = unknownMsg;
-            this.askKey = null; this.renderQuestion();
-          }
-        }
+      const answer = (text) => {
+        if (this.questionForm === form && this.sameSession(context)) return this.replyToQuestion(ask, text);
       };
       const hasNotesOrPreviews = choices.options.some((o) => o.note || o.preview);
       const optsContainer = hasNotesOrPreviews ? h('div.chat-ask-opts') : null;
@@ -5282,13 +5333,14 @@ export class AgentChat {
       if (!reviewConfirmOnly) {
         const reply = h('button.btn.sm', { type: 'button', dataset: { askRole: 'reply' }, onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
         buttons.push(reply);
-        const ime = createImeGuard(); this.unbindQuestionIme = bindImeGuard(free, ime);
+        const ime = createImeGuard(); form.unbindIme = bindImeGuard(free, ime);
         free.addEventListener('keydown', (e) => {
           if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
           if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); reply.click(); }
         });
         block.append(free, reply);
       }
+      if (this.pendingQuestionReply) form.setBusy(true);
     }
     if (ask.kind === 'permission' && this.dialogProbeKey) {
       block.append(h('p', { dataset: { askRole: 'note' } }, retryDialog ? '暂时没读到 Claude 的确认选项' : '正在读取 Claude 的确认选项…'));
@@ -5315,7 +5367,7 @@ export class AgentChat {
       }, icon('eye'), '查看完整计划'));
     }
     if (ask.terminalOnly && typeof this.api?.cancelTerminalDialog === 'function') {
-      block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消'));
+      block.append(this.dialogButton('button.btn.sm', 'esc', '发 Esc 取消', () => this.cancelTerminalDialog()));
     }
     if (!(ask.async || ask.followUp) || choices.note || !run || !ask.questionID) {
       block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, labels.go));
@@ -5502,54 +5554,73 @@ export class AgentChat {
     if (state === 'error' || hasLiveQueueOrHeld) return this.send('now');
     return this.send('auto');
   }
-  async replyFromComposer(card, draft) {
-    const ask = card?.ask;
-    const run = this.p?.agent?.run || '';
-    if (!run || !ask?.questionID || this.composerReplying) return;
-    const answerText = typeof replyText === 'function' ? replyText(draft, ask.options) : draft;
-    if (!String(answerText || '').trim()) return;
+  // Buttons and the composer answer the same native question. Keep one
+  // in-flight attempt even if an agent update redraws the form mid-request.
+  async replyToQuestion(ask, text, fromComposer = false) {
     const context = this.sessionContext();
-    const current = () => this.sameSession(context) && this.p.agent?.run === run && this.currentCard()?.ask?.questionID === ask.questionID;
-    this.composerReplying = true;
+    const { run } = context;
+    const { questionID, agent = '', followUp = false } = ask;
+    if (!run || !questionID || !text?.trim() || this.pendingQuestionReply) return;
+    const current = (id = questionID) => {
+      if (!this.sameSession(context)) return null;
+      const card = this.currentCard();
+      return card?.state === 'waiting' && card.ask?.questionID === id && (card.ask.agent || '') === agent ? card.ask : null;
+    };
+    if (!current()) return;
+    const target = JSON.stringify(this.questionFields(ask));
+    const pending = this.pendingQuestionReply = { fromComposer, edited: false };
+    const original = fromComposer ? this.input.value : '';
+    this.questionForm?.setBusy(true);
     this.updateComposer();
     let dispatched = false;
     try {
-      const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent: ask.agent || '', questionID: ask.questionID, text: answerText, ...(ask.followUp ? { followUp: true } : {}) }, {
+      const receipt = await this.api.replyAgent(run, { terminal: this.p.id, agent, questionID, text, ...(followUp ? { followUp: true } : {}) }, {
         attempt: newAttemptID(),
         waitLink: LINK_WAIT_MS,
         onDispatch: () => {
-          if (!current() || activeHostID() !== context.hostID) throw Object.assign(new Error('已取消，没有发送'), { notSent: true });
+          const live = current();
+          if (this.pendingQuestionReply !== pending || !live || live.terminalOnly || activeHostID() !== context.hostID
+            || JSON.stringify(this.questionFields(live)) !== target) {
+            throw Object.assign(new Error('问题已变化或已切换会话，没有发送'), { notSent: true });
+          }
           dispatched = true;
         },
       });
       dispatched = true;
-      if (!current()) return;
-      if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
-      this.answeredQuestion = ask.questionID;
-      questionAnswered(run, ask.questionID, context.hostID);
-      this.draftCaret = null;
-      this.input.value = '';
-      this.resizeInput();
-      this.saveDraft();
-      this.updateComposer();
-      this.notice.textContent = '已回复问题 · 等待 Agent 更新';
-      this.askKey = null;
+      if (this.pendingQuestionReply !== pending || !this.sameSession(context)) return;
+      if (receipt?.status !== 'sent' || receipt.id !== questionID) throw new Error('回复状态未知，请到终端查看');
+      // The next question can arrive before the HTTP receipt. Clear only
+      // the submitted draft, including when it is no longer on the same step.
+      if (fromComposer && !pending.edited && !this.ime?.composing && this.input.value === original) {
+        this.draftCaret = null;
+        this.input.value = '';
+        this.resizeInput();
+        this.saveDraft();
+      }
+      // Claude may already be showing the review auto-submitted by this reply.
+      if (!current() && !(receipt.submittedID && current(receipt.submittedID))) return;
+      this.answeredQuestion = questionID;
+      this.answeredReviewID = receipt.submittedID || null;
+      questionAnswered(run, questionID, context.hostID);
+      if (receipt.submittedID) questionAnswered(run, receipt.submittedID, context.hostID);
+      if (fromComposer && !pending.edited) this.notice.textContent = '已回复问题 · 等待 Agent 更新';
       this.renderQuestion();
-      this.focus();
     } catch (e) {
-      if (!current()) return;
-      const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
+      if (this.pendingQuestionReply !== pending || !current()) return;
+      if (e?.status === 409) bus.emit('agents-changed');
       if (e?.notSent || (!dispatched && !e?.mayHaveBeenDelivered)) {
         this.notice.textContent = `回答未发送：${e.message}`;
       } else {
-        this.unknownQuestion = ask.questionID;
-        this.notice.textContent = unknownMsg;
-        this.askKey = null;
+        this.unknownQuestion = questionID;
+        this.notice.textContent = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
         this.renderQuestion();
       }
     } finally {
-      this.composerReplying = false;
-      if (!this.disposed) this.updateComposer();
+      if (this.pendingQuestionReply === pending) {
+        this.pendingQuestionReply = null;
+        this.questionForm?.setBusy(false);
+        if (!this.disposed) this.updateComposer();
+      }
     }
   }
   async send(when = undefined) {
@@ -5572,7 +5643,7 @@ export class AgentChat {
     if (when === undefined) {
       const decision = this.currentSendDecision(card);
       if (decision.enter === 'reply') {
-        await this.replyFromComposer(card, draft);
+        await this.replyToQuestion(card.ask, replyText(draft, card.ask.options), true);
         return;
       }
       mode = decision.enter || 'auto';
@@ -7781,7 +7852,7 @@ export class AgentChat {
             return;
           }
           const latestCard = this.currentCard();
-          if (!this.isComposerReady() || !deliverMessage || this.composerReplying || this.currentEngine() !== 'claude'
+          if (!this.isComposerReady() || !deliverMessage || this.pendingQuestionReply || this.currentEngine() !== 'claude'
             || latestCard?.state === 'working' || latestCard?.state === 'waiting' || latestCard?.compacting === true) {
             this.notice.textContent = '当前无法切换推理强度，请等待会话就绪后重试';
             return;
@@ -7870,6 +7941,8 @@ export class AgentChat {
     if (restoreFocus && !this.disposed) this.focus();
   }
   dismissInlineCard() {
+    this.inlineDialogKey = null;
+    this.inlineDialogMenu = null;
     this.inlineDialogProbe?.abort?.();
     this.inlineDialogProbe = null;
     this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
@@ -7878,6 +7951,8 @@ export class AgentChat {
     this.inlineCardHost.replaceChildren();
   }
   showInlineCard(kind, title, rows, actions = []) {
+    this.inlineDialogKey = kind === 'terminal-dialog' ? this.dialogKey() : null;
+    this.inlineDialogMenu = null;
     this.inlineDialogProbe?.abort?.();
     this.inlineDialogProbe = null;
     this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
@@ -7957,6 +8032,10 @@ export class AgentChat {
     this.showInlineCard('status', '会话状态（/status）', rows);
   }
   showTerminalDialogCard({ command = '', message = '' } = {}) {
+    if (this.answeredDialog?.unknown && this.answeredDialog.key === this.dialogKey()) {
+      this.notice.textContent = this.answeredDialog.status;
+      return;
+    }
     const msg = message || '终端当前存在交互对话框，本次操作未自动切到终端。';
     const makeGoTermBtn = () => h('button.btn.sm.chat-inline-action', {
       type: 'button',
@@ -7980,10 +8059,8 @@ export class AgentChat {
         this.setActive(false, true);
       },
     }, '切到终端操作');
-    const makeEscBtn = () => h('button.btn.sm.chat-inline-action', {
-      type: 'button',
-      onclick: () => { void this.cancelTerminalDialog(); },
-    }, '发 Esc 取消');
+    const makeEscBtn = () => this.dialogButton('button.btn.sm.chat-inline-action', 'esc', '发 Esc 取消',
+      () => this.cancelTerminalDialog(this.inlineDialogMenu || this.screenDialog));
     this.showInlineCard('terminal-dialog', '终端交互提示', [
       h('p.chat-inline-msg', msg),
       h('div.chat-inline-acts', makeGoTermBtn(), makeEscBtn()),
@@ -8004,55 +8081,19 @@ export class AgentChat {
       if (this.disposed || this.inlineDialogToken !== probeToken || this.inlineCardHost?.hidden || !this.sameSession(context)) return;
       const menu = res?.open && Array.isArray(res.menu?.options) && res.menu.options.length ? res.menu : null;
       if (!menu) return;
-      if (this.currentCard()?.ask?.questionID !== ask?.questionID) return;
+      if (this.dialogKey() !== this.inlineDialogKey) return;
+      if (menu.fingerprint && this.answeredDialog?.fingerprint === menu.fingerprint) {
+        this.dismissInlineCard();
+        return;
+      }
       const current = () => this.sameSession(context) && this.inlineDialogToken === cardToken;
       const acts = h('div.chat-inline-acts');
-      const btns = [];
-      let busy = false;
-      const setBusy = (v) => { busy = v; for (const b of btns) b.disabled = v; };
       menu.options.forEach((label, idx) => {
         const tone = this.optionTone(label, idx);
-        const btn = h('button.btn.sm.chat-inline-action' + (tone === 'affirm' ? '.primary' : ''), {
-          type: 'button',
-          dataset: { askRole: 'opt', ...(tone ? { tone } : {}) },
-          onclick: async () => {
-            if (busy || !current()) return;
-            setBusy(true);
-            try {
-              await this.sendDialogChoice(context, ask, menu, idx, current);
-              if (!current()) return;
-              this.dismissInlineCard();
-              this.notice.textContent = `已选择「${label}」`;
-              this.refreshTerminalCardAfterDialog(context);
-              this.poll();
-              if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') clearTimeout(this.inlineDialogPollTimer);
-              if (typeof setTimeout === 'function') {
-                this.inlineDialogPollTimer = setTimeout(() => {
-                  this.inlineDialogPollTimer = 0;
-                  if (!this.disposed && this.sameSession(context)) {
-                    bus.emit('agents-changed');
-                    this.poll();
-                  }
-                }, 400);
-              }
-            } catch (err) {
-              if (!current()) return;
-              if (err?.mayHaveBeenDelivered) {
-                this.notice.textContent = '选择的送达状态未知，请先到终端核对';
-                return;
-              }
-              this.notice.textContent = `确认未发送：${err?.message || err}`;
-              setBusy(false);
-            }
-          },
-        }, label);
-        btns.push(btn);
-        acts.append(btn);
+        acts.append(this.dialogButton('button.btn.sm.chat-inline-action' + (tone === 'affirm' ? '.primary' : ''), 'opt', label,
+          () => this.sendDialogChoice(context, ask, menu, idx, current), tone));
       });
-      const escBtn = makeEscBtn();
-      const goBtn = makeGoTermBtn();
-      btns.push(escBtn);
-      acts.append(escBtn, goBtn);
+      acts.append(makeEscBtn(), makeGoTermBtn());
       const bodyNodes = [
         h('p.chat-inline-msg', menu.prompt || msg),
         ...(menu.warning ? [h('p.chat-inline-msg', `⚠ ${menu.warning}`)] : []),
@@ -8061,27 +8102,49 @@ export class AgentChat {
         acts,
       ];
       this.showInlineCard('terminal-dialog', '终端确认选项', bodyNodes);
+      this.inlineDialogMenu = menu;
       const cardToken = this.inlineDialogToken;
     }, () => {
       if (this.inlineDialogProbe === ctl) this.inlineDialogProbe = null;
     });
   }
-  async cancelTerminalDialog() {
+  async cancelTerminalDialog(menu = this.screenDialog) {
+    if (this.pendingDialogAction || activeHostID() !== this.p.hostID) return;
     if (this.disposed || typeof this.api?.cancelTerminalDialog !== 'function') {
       this.notice.textContent = '当前服务不支持发送 Esc 取消终端对话框';
       return;
     }
-    const context = this.sessionContext();
+    const context = this.sessionContext(), pending = {};
+    const key = this.dialogKey();
+    if (this.answeredDialog?.key === key) return;
+    const target = this.dialogTarget(context, this.currentCard()?.ask, menu);
+    const current = () => this.pendingDialogAction === pending && this.sameSession(context) && this.dialogKey() === key;
+    this.setDialogAction(pending);
+    let unknown = false;
     try {
-      const res = await this.api.cancelTerminalDialog(this.p.id, this.identity || null);
-      if (!this.sameSession(context)) return;
-      this.notice.textContent = res?.sent ? '已发送 Esc 取消终端对话框' : '终端当前没有打开的对话框';
-      this.dismissInlineCard();
-      if (res?.sent) this.refreshTerminalCardAfterDialog(context);
+      const res = await this.api.cancelTerminalDialog(this.p.id, target, { attempt: newAttemptID() });
+      if (!current()) return;
+      if (res?.sent === false) {
+        this.notice.textContent = '终端当前没有打开的对话框';
+        this.refreshStaleDialog(key, menu);
+        return;
+      }
+      unknown = res?.sent !== true;
     } catch (e) {
-      if (!this.sameSession(context)) return;
-      this.notice.textContent = `发送 Esc 失败：${e?.message || e}`;
+      if (!current()) return;
+      if (!e?.mayHaveBeenDelivered) {
+        if (e?.status === 409) this.refreshStaleDialog(key, menu);
+        this.notice.textContent = `发送 Esc 失败：${e?.message || e}`;
+        return;
+      }
+      unknown = true;
+    } finally {
+      if (this.pendingDialogAction === pending) this.setDialogAction(null);
     }
+    this.retireInlineDialog(key, menu);
+    this.notice.textContent = unknown ? '取消的送达状态未知，请先到终端核对' : '已发送 Esc 取消终端对话框';
+    this.finishScreenDialog(menu, this.notice.textContent, unknown);
+    if (!unknown) this.refreshTerminalCardAfterDialog(context);
   }
   hasPendingApproval() {
     if (!this.approvalItems?.size) return false;
@@ -8098,7 +8161,7 @@ export class AgentChat {
       this.active && !this.disposed && !this.ghostUnsupported && this.ghostOverlay
       && this.ghostSuggestion && this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey
       && this.isComposerReady()
-      && !this.uploading && !this.composerReplying && !this.editingComment && !(this.sending?.size > 0)
+      && !this.uploading && !this.pendingQuestionReply && !this.editingComment && !(this.sending?.size > 0)
       && !this.ime?.composing
       && !this.slashMenuOpen && !this.effortOpen
       && !(this.input?.value?.length > 0) && !(this.attachments?.length > 0)
@@ -8416,7 +8479,7 @@ export class AgentChat {
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
-    this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
+    this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.clearQuestionForm();
     if (saveDraft && !this.dropDraft) this.saveDraft();
     else if (this.draftSaveTimer && typeof clearTimeout === 'function') { clearTimeout(this.draftSaveTimer); this.draftSaveTimer = 0; }
     this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.(); this.pendingScrollRestore = null; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
