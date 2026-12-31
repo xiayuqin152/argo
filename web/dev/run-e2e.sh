@@ -787,7 +787,8 @@ run_script() {
 if ((JOBS > ${#SCRIPTS[@]})); then JOBS=${#SCRIPTS[@]}; fi
 host_has_headroom() {
   local idle total used
-  idle="$(LC_ALL=C top -bn1 | sed -n '3p' | awk '{ for (i=1;i<=NF;i++) if ($i == "id," || $i == "id") { print $(i-1); exit } }')"
+  # At 100% idle, top can print "ni,100.0 id" with no space after the comma.
+  idle="$(LC_ALL=C top -bn1 | awk -F '[,[:space:]]+' 'NR == 3 { for (i=2;i<=NF;i++) if ($i == "id") { print $(i-1); exit } }')"
   read -r total used < <(LC_ALL=C free -b | awk '/^Mem:/ { print $2, $3 }')
   awk -v idle="$idle" -v total="$total" -v used="$used" 'BEGIN { exit !(idle ~ /^[0-9.]+$/ && total > 0 && idle >= 15 && used <= total / 2) }'
 }
